@@ -483,7 +483,7 @@ def ensure_commits(
     emit({
         "mode": MODE_SERVICE,
         "step": "ensure",
-        "source": "present" if has_commit(repo, base_sha) else "cold",
+        "source": "cold" if missing else "present",
         "reason": "ok",
         "repository": repository,
         "commit_sha": head_sha,
