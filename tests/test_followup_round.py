@@ -55,7 +55,7 @@ def _row(run_id, head, *, attempt=1):
 def _patch_history(monkeypatch, *, status="available", rows=()):
     aggregate = FUP._load_aggregate()
 
-    def fake_load(*, repository, repository_id, pr_number):
+    def fake_load(*, repository, repository_id, pr_number, current_run_id):
         prior = tuple(row["run_id"] for row in rows if row.get("_eligible_primary_round") is True)
         return status, prior, aggregate.HistoryLoad(rows=list(rows))
 
@@ -150,7 +150,7 @@ ROWS = %(rows)r
 STATUS = %(status)r
 class _H:
     rows = ROWS
-def _load_pr_convergence_history(*, repository, repository_id, pr_number):
+def _load_pr_convergence_history(*, repository, repository_id, pr_number, current_run_id):
     print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=silo_not_configured")
     return STATUS, (), _H()
 class _C:
@@ -491,7 +491,7 @@ def _scope():
     )
 
 
-def _clean_round(state, scope, *, run_id, coverage_result=None):
+def _clean_round(state, scope, *, run_id, coverage_status=None):
     primary = CONV.CanonicalPrimary(
         schema_version=1, repository_id=scope.repository_id, pr_number=scope.pr_number,
         head_sha=scope.head_sha, run_id=run_id, run_attempt=1, verdict="pass",
@@ -501,27 +501,23 @@ def _clean_round(state, scope, *, run_id, coverage_result=None):
         state=state, scope=scope, primary=primary,
         audit_digest=hashlib.sha256(f"round-{run_id}".encode()).hexdigest(),
         waiver_receipts=(), processing_key=CONV.ProcessingKey(scope.repository_id, scope.pr_number, run_id, 1),
-        coverage_result=coverage_result,
+        coverage_status=coverage_status,
     )
-
-
-INCOMPLETE = {"coverage": {"status": "incomplete", "reasons": ["followup_diff_unavailable"]}}
-COMPLETE = {"coverage": {"status": "complete", "reasons": []}}
 
 
 def test_coverage_incomplete_round_never_increases_clean_streak():
     scope = _scope()
     first = _clean_round(CONV.initial_state(scope), scope, run_id=1)
     assert first.state.clean_streak == 1
-    second = _clean_round(first.state, scope, run_id=2, coverage_result=INCOMPLETE)
+    second = _clean_round(first.state, scope, run_id=2, coverage_status="incomplete")
     assert second.state.clean_streak == 0
     assert second.state.eligible_rounds == 2
 
 
 def test_coverage_complete_round_still_counts_clean():
     scope = _scope()
-    first = _clean_round(CONV.initial_state(scope), scope, run_id=1, coverage_result=COMPLETE)
-    second = _clean_round(first.state, scope, run_id=2, coverage_result=COMPLETE)
+    first = _clean_round(CONV.initial_state(scope), scope, run_id=1, coverage_status="complete")
+    second = _clean_round(first.state, scope, run_id=2, coverage_status="complete")
     assert second.state.clean_streak == 2
 
 

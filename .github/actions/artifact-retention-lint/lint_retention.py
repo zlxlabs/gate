@@ -121,7 +121,7 @@ def _retention_days(lines: list[str], idx: int, indent: int):
     for j, body in _step_body(lines, idx, indent):
         match = RETENTION_KEY_RE.match(body)
         if match and len(match.group(1)) > indent:
-            return match.group(2), j + 1
+            return re.split(r"[ \t]+#", match.group(2), maxsplit=1)[0], j + 1
         inline = INLINE_WITH_RE.match(body)
         if inline:
             found = INLINE_RETENTION_RE.search(inline.group(1))

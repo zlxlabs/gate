@@ -1,3 +1,5 @@
+import re
+
 from test_gate_aggregator import (
     AGG,
     IDENTITY,
@@ -348,8 +350,8 @@ def test_status_panel_is_pure_and_history_is_sorted_by_durable_run_identity():
     original = [dict(row) for row in rows]
     body = AGG.render_status_panel(rows)
     assert rows == original
-    assert body.index("| [2]") < body.index("| [3]")
-    assert body.index("| [2]") < body.index("| [2]") + 1
+    identities = re.findall(r"^\| \[(\d+)\]\([^)]+\) \| (\d+) \|", body, re.MULTILINE)
+    assert [(int(run), int(attempt)) for run, attempt in identities] == [(2, 1), (2, 2), (3, 1)]
     assert "主审未跑，绿≠过审" in body
 
 @pytest.mark.parametrize(

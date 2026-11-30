@@ -593,9 +593,12 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int) -> Option
 
 
 def _load_pr_convergence_history(
-    *, repository: str, repository_id: int, pr_number: int,
+    *, repository: str, repository_id: int, pr_number: int, current_run_id: int | None = None,
 ) -> tuple[str, tuple[int, ...], HistoryLoad]:
-    return _TERMINAL_HISTORY._load_pr_convergence_history(repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_terminal_history_ports())
+    return _TERMINAL_HISTORY._load_pr_convergence_history(
+        repository=repository, repository_id=repository_id, pr_number=pr_number,
+        current_run_id=current_run_id, _ports=_terminal_history_ports(),
+    )
 
 
 def _terminal_history_cache_path(terminal_path: str | Path) -> Path:
@@ -654,7 +657,6 @@ if _PANEL_PUBLISH is None:
 
 _merge_panel_rows = _PANEL_PUBLISH._merge_panel_rows
 _find_panel_comments = _PANEL_PUBLISH._find_panel_comments
-_find_panel_comment = _PANEL_PUBLISH._find_panel_comment
 _parse_panel_history = _PANEL_PUBLISH._parse_panel_history
 _warn = _PANEL_PUBLISH._warn
 _build_panel_delivery = _PANEL_PUBLISH._build_panel_delivery
@@ -930,6 +932,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             repository=args.repository,
             repository_id=identity.repository_id,
             pr_number=identity.pr,
+            current_run_id=identity.run_id,
         )
         if args.terminal_path:
             try:

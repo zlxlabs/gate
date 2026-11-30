@@ -71,10 +71,13 @@ def evaluate_round(
     primary: CanonicalPrimary, audit_digest: str,
     waiver_receipts: Sequence[DispositionReceipt],
     processing_key: ProcessingKey,
+    coverage_status: str | None = None,
 ) -> RoundDecision: ...
 ```
 
 `replay_receipts` 只消费已通过 producer/schema/identity 校验的 immutable receipt；它按 `(run_id, run_attempt, event_id)` 稳定排序，按 `processing_key` 和 `round_key` 去重，检测同 key 异文冲突后再重算计数器。receipt 中携带的 `decision`、`clean_streak` 等派生字段只供人审计，不能作为输入。
+
+v1 回执的不可变输入 `coverage_status` 记录本轮主审的 `result.coverage.status`，并参与同键异文检测。`incomplete` 不计 clean；旧回执缺少字段时重放为 `unknown`，也不计 clean。新回执显式的 `null` 表示原始审计没有报告覆盖状态，保留实时基础轮的规则（无剩余 P1 时可计 clean）。
 
 派生 state 最小字段为：`schema_version`、`epoch`、`clean_streak`、`eligible_rounds`、`unavailable_streak`、已消费 `processing_key`/`round_key` 集合的 digest、当前 terminal decision。逐条 finding 只存在于当轮 evidence receipt，不进入跨轮 lineage；gate-disposition receipt 只以当前 epoch + audit digest + exact finding id/key 消费。
 

@@ -328,6 +328,8 @@ class Receipt:
     reported_decision: str | None = None
     reported_clean_streak: int | None = None
     reported_eligible_rounds: int | None = None
+    # Missing field on older receipts means unknown, not an audit that omitted coverage.
+    coverage_status: str | None = "unknown"
 
     def as_dict(self, *, include_reported: bool = True) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -341,6 +343,7 @@ class Receipt:
             "run_attempt": self.run_attempt,
             "audit_digest": self.audit_digest,
             "verdict": self.verdict,
+            "coverage_status": self.coverage_status,
             "p1_ids": list(self.p1_ids),
             "p1_findings": [list(item) for item in self.p1_findings],
             "source_attempt": self.source_attempt,

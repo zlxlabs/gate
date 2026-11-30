@@ -567,6 +567,7 @@ def evaluate(
         )
         outcome.disposition_audit = disposition_audit
         state = convergence_state or _CONVERGENCE.initial_state(scope)
+        coverage_status = ((audit.get("result") or {}).get("coverage") or {}).get("status")
         round_decision = _CONVERGENCE.evaluate_round(
             state=state,
             scope=scope,
@@ -575,7 +576,7 @@ def evaluate(
             waiver_receipts=waiver_receipts,
             disposition_audit=disposition_audit,
             processing_key=processing_key,
-            repository=repository, coverage_result=audit.get("result"),
+            repository=repository, coverage_status=coverage_status,
         )
         outcome.convergence_envelope = build_convergence_envelope(
             scope=scope,
@@ -590,6 +591,7 @@ def evaluate(
                 primary=primary,
                 audit_digest=audit_digest,
                 decision=round_decision,
+                coverage_status=coverage_status,
                 source_attempt=audit_source,
                 artifact_name=artifact_name,
             )

@@ -586,12 +586,14 @@ def evaluate_round(
     disposition_audit: DispositionAudit | None = None,
     processing_key: ProcessingKey,
     repository: str | None = None,
-    coverage_result: Mapping[str, Any] | None = None,
+    coverage_status: str | None = None,
 ) -> RoundDecision:
     """Consume exactly one canonical primary observation.
 
     A clean round has no remaining P1 findings after active receipts are
-    validated against this exact primary audit, and coverage is complete.
+    validated against this exact primary audit. Incomplete or unknown coverage
+    cannot advance the streak; an audit that did not report coverage keeps the
+    base-round behavior.
     """
 
     scope_errors = _scope_errors(scope) if isinstance(scope, Scope) else ["scope must be Scope"]
@@ -806,7 +808,7 @@ def evaluate_round(
         )
 
     eligible = recorded.eligible_rounds + 1
-    streak = recorded.clean_streak + 1 if not remaining_p1_ids and ((coverage_result or {}).get("coverage") or {}).get("status") != "incomplete" else 0
+    streak = recorded.clean_streak + 1 if not remaining_p1_ids and coverage_status in (None, "complete") else 0
     # The threshold is deliberately checked before the eligible cap.
     if streak >= policy.clean_rounds:
         terminal = "converged"
@@ -843,6 +845,7 @@ def receipt_for_round(
     primary: CanonicalPrimary,
     audit_digest: str,
     decision: RoundDecision,
+    coverage_status: str | None = None,
     source_attempt: int | None = None,
     artifact_id: str | None = None,
     artifact_name: str | None = None,
@@ -865,6 +868,7 @@ def receipt_for_round(
         run_attempt=primary.run_attempt,
         audit_digest=audit_digest,
         verdict=primary.verdict,
+        coverage_status=coverage_status,
         p1_ids=primary.p1_ids,
         p1_findings=primary.p1_findings,
         source_attempt=primary.run_attempt if source_attempt is None else source_attempt,
@@ -885,6 +889,7 @@ def _receipt_round_fingerprint(receipt: Receipt) -> str:
             "round_key": list(receipt.round_key.as_tuple()),
             "audit_digest": receipt.audit_digest,
             "verdict": receipt.verdict,
+            "coverage_status": receipt.coverage_status,
             "p1_ids": list(receipt.p1_ids),
             "p1_findings": [list(item) for item in receipt.p1_findings],
             "source_attempt": receipt.source_attempt,
@@ -929,6 +934,8 @@ def validate_receipt(receipt: Receipt, scope: Scope) -> None:
         errors.append("receipt run_attempt must be a positive int")
     if receipt.verdict not in PRIMARY_VERDICTS:
         errors.append(f"receipt verdict {receipt.verdict!r} is not canonical")
+    if receipt.coverage_status not in (None, "complete", "incomplete", "unknown"):
+        errors.append(f"receipt coverage_status {receipt.coverage_status!r} is not canonical")
     if not isinstance(receipt.p1_ids, tuple) or any(not _nonempty_text(item) for item in receipt.p1_ids):
         errors.append("receipt p1_ids must be an immutable tuple of non-empty strings")
     if not isinstance(receipt.p1_findings, tuple):
@@ -1096,6 +1103,7 @@ def replay_receipts(*, scope: Scope, receipts: Sequence[Receipt]) -> Convergence
             audit_digest=receipt.audit_digest,
             waiver_receipts=(),
             processing_key=receipt.processing_key,
+            coverage_status=receipt.coverage_status,
         )
         state = result.state
         if state.terminal_decision == "fail_closed":

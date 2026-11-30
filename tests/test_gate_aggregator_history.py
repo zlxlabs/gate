@@ -369,7 +369,7 @@ def test_convergence_history_empty_first_run_is_available_zero(monkeypatch):
         ),
     )
     status, run_ids, history = AGG._load_pr_convergence_history(
-        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42, current_run_id=501,
     )
     assert (status, run_ids, history.rows, history.incomplete_reasons) == ("available", (), [], [])
 def test_history_loader_without_token_fails_fast_before_silo_scan(monkeypatch, capsys):

@@ -114,6 +114,7 @@ def _receipt(scope=SCOPE, *, run_id=1, run_attempt=1, digest="1", verdict="pass"
         p1_findings=tuple((finding_id, "major", "inferred") for finding_id in p1_ids),
         source_attempt=run_attempt if source_attempt is None else source_attempt,
         artifact_id=artifact,
+        coverage_status="complete",
         reported_decision=reported,
     )
     return receipt
