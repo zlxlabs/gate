@@ -792,21 +792,28 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
             ],
         }
         manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
-        archive_files = [
-            (relative, payload)
+        keyed_files = {
+            build_key(args.tier, args.repo_id, args.name, relative): payload
             for _, relative, payload in archived_files
-        ]
-        archive_files.append((ARCHIVE_MANIFEST_FILENAME, manifest_bytes))
-        keyed_files = [
-            (relative, payload, build_key(args.tier, args.repo_id, args.name, relative))
-            for relative, payload in archive_files
-        ]
+        }
+        manifest_key = build_key(args.tier, args.repo_id, args.name, ARCHIVE_MANIFEST_FILENAME)
         client = connect()
         bucket = bucket_name()
-        _archive_prefix_is_empty(client, bucket, args.repo_id, args.name)
+        prefix = artifact_prefix(ARCHIVE_TIER, args.repo_id, args.name) + "/"
         try:
-            for _, payload, key in keyed_files:
-                _put_archive_bytes_and_verify(client, bucket, key, payload)
+            # The manifest seals the archive. Before adding anything, verify that
+            # every existing object belongs to this exact upload and matches it.
+            existing = set(list_keys(client, bucket, prefix))
+            if not existing <= keyed_files.keys():
+                fail(f"Silo archive destination already exists; refusing to overwrite: {prefix}")
+            for key in sorted(existing):
+                readback = _body_bytes(client.get_object(Bucket=bucket, Key=key)["Body"])
+                if sha256_hex(readback) != sha256_hex(keyed_files[key]):
+                    fail(f"Silo archive object differs; refusing to overwrite: {key}")
+            for key, payload in keyed_files.items():
+                if key not in existing:
+                    _put_archive_bytes_and_verify(client, bucket, key, payload)
+            _put_archive_bytes_and_verify(client, bucket, manifest_key, manifest_bytes)
         except SystemExit:
             raise
         except Exception as err:  # noqa: BLE001 — surface failed Silo archive operations

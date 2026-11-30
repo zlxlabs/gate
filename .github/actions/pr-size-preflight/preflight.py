@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -327,23 +328,37 @@ def render_comment(result: dict[str, Any]) -> str:
     )
 
 
-def _request(token: str, method: str, url: str, payload: dict[str, Any] | None = None) -> Any:
+def _request(
+    token: str, method: str, url: str, payload: dict[str, Any] | None = None, *, paginate: bool = False
+) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
-    request = urllib.request.Request(
-        url,
-        data=data,
-        method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "Content-Type": "application/json",
-            "User-Agent": "zlxlabs-gate-pr-size-preflight",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        raw = response.read()
-    return json.loads(raw) if raw else None
+    pages = []
+    while True:
+        request = urllib.request.Request(
+            url,
+            data=data,
+            method=method,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "zlxlabs-gate-pr-size-preflight",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            raw = response.read()
+            link = response.headers.get("Link", "") if paginate else ""
+        body = json.loads(raw) if raw else None
+        if not paginate:
+            return body
+        pages.extend(body)
+        next_page = re.search(r'(?:^|,)\s*<([^>]+)>;\s*rel="next"', link)
+        if next_page is None:
+            return pages
+        url = next_page[1]
+        if not url.startswith("https://api.github.com/"):
+            raise ValueError("GitHub pagination link points outside the API origin")
 
 
 def compare_merge_base_sha(base_sha: str, head_sha: str, *, token: str, repository: str) -> str:
@@ -362,6 +377,10 @@ def compare_merge_base_sha(base_sha: str, head_sha: str, *, token: str, reposito
         reason = str(error.reason).replace("\r", " ").replace("\n", " ")[:160]
         raise MergeBaseUnavailableError(
             f"merge-base-unavailable: GitHub compare request failed: {reason}"
+        ) from error
+    except TimeoutError as error:
+        raise MergeBaseUnavailableError(
+            "merge-base-unavailable: GitHub compare request timed out"
         ) from error
     except json.JSONDecodeError as error:
         raise MergeBaseUnavailableError(
@@ -386,7 +405,7 @@ def post_sticky_comment(result: dict[str, Any], *, token: str, repository: str, 
     if current["head"]["sha"] != result["head_sha"]:
         print("::notice::skip stale PR size result; head advanced")
         return
-    comments = _request(token, "GET", f"{api}/issues/{pr_number}/comments?per_page=100")
+    comments = _request(token, "GET", f"{api}/issues/{pr_number}/comments?per_page=100", paginate=True)
     existing = next((comment for comment in comments if MARKER in comment.get("body", "")), None)
     if result["classification"] == "single" and existing is None:
         return

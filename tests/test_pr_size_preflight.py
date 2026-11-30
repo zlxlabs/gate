@@ -556,6 +556,7 @@ def test_sticky_comment_sends_scrubbed_body(monkeypatch):
     class Response:
         def __init__(self, payload=b""):
             self.payload = payload
+            self.headers = {}
 
         def __enter__(self):
             return self

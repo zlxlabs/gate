@@ -1009,7 +1009,9 @@ def main() -> int:
     install = _load_json(args.install_path)
     terminal_raw = args.terminal_path.strip() if isinstance(args.terminal_path, str) else str(args.terminal_path or "").strip()
     terminal = load_gate_terminal_envelope(Path(terminal_raw)) if terminal_raw else None
-    if not preflight.get("reviewable", True):
+    if preflight.get("preflight_result") == "unavailable":
+        fallback = "unavailable"
+    elif not preflight.get("reviewable", True):
         fallback = "blocked_by_size"
     elif _truthy(args.codex_waived):
         fallback = "waived"
