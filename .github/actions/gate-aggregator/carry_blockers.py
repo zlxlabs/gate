@@ -126,6 +126,12 @@ def blockers(
             reason = "source_head_unavailable"
         elif not isinstance(target, str) or not _SHA_RE.fullmatch(target):
             reason = "current_head_unavailable"
+        elif source == target:
+            # gate#492: a same-head rerun compares the tree against itself, so
+            # blob equality is self-comparison and carries no evidence that the
+            # finding still applies — release instead of carrying.
+            print(f"GATE-CARRY-RELEASED id={item['id']} reason=same_head_no_evidence")
+            continue
         else:
             old_oid = blob_oids.get((source, path))
             new_oid = blob_oids.get((target, path))

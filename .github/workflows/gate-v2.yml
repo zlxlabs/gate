@@ -1839,9 +1839,21 @@ jobs:
             echo "GATE-FINDING-RELATION-DEGRADED: source=previous-ledger detail=aggregator-source-missing"
             exit 0
           fi
+          rc=0
           python3 "$agg" --annotate-primary-audit \
             --audit-path "$audit" \
-            --previous-findings-path "${RUNNER_TEMP}/previous-findings.json"
+            --previous-findings-path "${RUNNER_TEMP}/previous-findings.json" || rc=$?
+          # gate#492: a carried previous-round finding can flip the audit
+          # verdict from pass to fail AFTER "Run review-primary" already
+          # locked a success job conclusion. 42 is the
+          # CARRY_VERDICT_FLIP_EXIT_CODE constant in previous_context.py;
+          # failing this step turns the primary job red so the gate classifies
+          # code_fail/primary_findings (an appealable terminal) instead of
+          # failing closed into job_audit_mismatch (an unappealable deadlock).
+          if [ "$rc" -eq 42 ]; then
+            echo "::error::carried previous-round finding(s) flipped the primary verdict to fail; failing the primary job so the gate reports code_fail/primary_findings (zlxlabs/gate#492)"
+          fi
+          exit "$rc"
 
       - name: Summarize primary findings in the job log
         # gate-hub#1294: a `fail` primary round used to leave a downstream

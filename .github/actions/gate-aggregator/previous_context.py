@@ -95,6 +95,15 @@ if _NEIGHBOR_EVIDENCE is None:
     sys.modules[_NEIGHBOR_EVIDENCE_NAME] = _NEIGHBOR_EVIDENCE
     _NEIGHBOR_EVIDENCE_SPEC.loader.exec_module(_NEIGHBOR_EVIDENCE)
 
+# Distinct exit code for `--annotate-primary-audit`, consumed by gate-v2.yml's
+# "Annotate primary findings with cross-round relation" step (which maps it to
+# a step failure): carried previous-round findings flipped a passing audit to
+# fail after "Run review-primary" had already locked a success job conclusion
+# (gate#492). Failing the step lets the gate classify code_fail/
+# primary_findings — an appealable terminal — instead of failing closed into
+# job_audit_mismatch. Avoid 1 (generic error) and 2 (argparse usage error).
+CARRY_VERDICT_FLIP_EXIT_CODE = 42
+
 def _ledger_latest_key(repository_id: int, pr_number: int, _ports: Any = None) -> str:
     return (
         f"{SILO_TERMINAL_TIER}/{repository_id}/"
@@ -374,6 +383,7 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
     previous = _ports.load_previous_round_findings(
         path=args.previous_findings_path, repository_id=0, pr_number=0, run_id=0, run_attempt=0,
     )
+    verdict_flipped = False
     audit = json.loads(audit_path.read_text(encoding="utf-8"))
     result = audit.get("result") if isinstance(audit, dict) else None
     findings = result.get("findings") if isinstance(result, dict) else None
@@ -449,11 +459,22 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                     if carried:
                         findings.extend(finding for finding, _ in carried)
                         relation["carried_findings"] = [metadata for _, metadata in carried]
+                        flipped = audit["verdict"] == "pass"
                         audit["verdict"] = result["verdict"] = "fail"
                         for metadata in relation["carried_findings"]:
                             print(f"GATE-CARRIED-FINDING id={metadata['id']} reason={metadata['evidence_reason']}")
+                        if flipped:
+                            # gate#492: this flip happens after the
+                            # review-primary step already locked a success job
+                            # conclusion; the workflow step turns the distinct
+                            # exit code into a job failure so the audit and the
+                            # job conclusion cannot diverge into an
+                            # unappealable job_audit_mismatch.
+                            for metadata in relation["carried_findings"]:
+                                print(f"GATE-CARRY-VERDICT-FLIP id={metadata['id']}")
+                            verdict_flipped = True
         relation["history_status"] = "available" if previous["available"] else "unknown"
         relation["previous_head_sha"] = previous.get("head_sha")
         audit["finding_relation"] = relation
         audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return 0
+    return CARRY_VERDICT_FLIP_EXIT_CODE if verdict_flipped else 0

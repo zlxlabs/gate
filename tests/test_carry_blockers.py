@@ -103,7 +103,7 @@ def _audit(*, target: str, current_findings: list[dict] | None = None) -> dict:
 
 def _annotate(
     tmp_path, monkeypatch, repo, source, target, *, prior=None, current_findings=None,
-    open_findings=None, missing_blobs=False,
+    open_findings=None, missing_blobs=False, expect_flip=False,
 ):
     prior = prior or _finding()
     previous_path = tmp_path / "previous-findings.json"
@@ -131,9 +131,11 @@ def _annotate(
         }
 
     monkeypatch.setattr(AGG._NEIGHBOR_EVIDENCE, "collect_file_blob_oids", collect_blobs)
-    assert AGG._annotate_primary_audit_cli([
+    rc = AGG._annotate_primary_audit_cli([
         "--audit-path", str(audit_path), "--previous-findings-path", str(previous_path),
-    ]) == 0
+    ])
+    flip_code = AGG._PREVIOUS_CONTEXT.CARRY_VERDICT_FLIP_EXIT_CODE
+    assert rc == (flip_code if expect_flip else 0)
     return audit_path
 
 
@@ -185,7 +187,7 @@ def test_primary_audit_carries_unreleased_sol_finding_and_current_run_rejection_
     tmp_path, monkeypatch, capsys,
 ):
     repo, source, target = _two_commit_repo(tmp_path)
-    audit_path = _annotate(tmp_path, monkeypatch, repo, source, target)
+    audit_path = _annotate(tmp_path, monkeypatch, repo, source, target, expect_flip=True)
     raw_audit = audit_path.read_bytes()
     assert raw_audit.endswith(b"\n")
     audit = json.loads(raw_audit)
@@ -196,7 +198,9 @@ def test_primary_audit_carries_unreleased_sol_finding_and_current_run_rejection_
         "id": prior["id"], "carried_from_head_sha": source,
         "evidence_reason": "blob_unchanged",
     }]
-    assert "GATE-CARRIED-FINDING id=sol-review-1 reason=blob_unchanged" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "GATE-CARRIED-FINDING id=sol-review-1 reason=blob_unchanged" in out
+    assert "GATE-CARRY-VERDICT-FLIP id=sol-review-1" in out
 
     blocked, terminal_path, _summary = _run_gate(tmp_path, monkeypatch, audit_path, target)
     terminal = json.loads(terminal_path.read_bytes())
@@ -241,7 +245,7 @@ def test_primary_audit_carries_unreleased_sol_finding_and_current_run_rejection_
 
 def test_carry_keeps_an_existing_failure_reason(tmp_path, monkeypatch):
     repo, source, target = _two_commit_repo(tmp_path)
-    audit_path = _annotate(tmp_path, monkeypatch, repo, source, target)
+    audit_path = _annotate(tmp_path, monkeypatch, repo, source, target, expect_flip=True)
     exit_code, terminal_path, _summary = _run_gate(
         tmp_path, monkeypatch, audit_path, target, quality_result="failure",
     )
@@ -322,7 +326,7 @@ def test_inherited_rejection_removed_from_open_context_is_not_carried(tmp_path, 
 
 def test_blob_evidence_failure_carries_and_exposes_reason_in_primary_audit(tmp_path, monkeypatch, capsys):
     repo, source, target = _two_commit_repo(tmp_path)
-    audit_path = _annotate(tmp_path, monkeypatch, repo, source, target, missing_blobs=True)
+    audit_path = _annotate(tmp_path, monkeypatch, repo, source, target, missing_blobs=True, expect_flip=True)
     audit = json.loads(audit_path.read_bytes())
     assert audit["result"]["findings"] == [_finding()]
     assert audit["finding_relation"]["carried_findings"][0]["evidence_reason"] == "blob_evidence_unavailable"
