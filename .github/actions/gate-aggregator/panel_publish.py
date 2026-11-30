@@ -66,12 +66,6 @@ def _find_panel_comments(comments: Any, owner: dict[str, Any]) -> list[dict[str,
             selected.append(comment)
     return sorted(selected, key=lambda comment: (str(comment.get("created_at", "")), int(comment.get("id", 0))))
 
-def _find_panel_comment(comments: Any) -> Optional[dict[str, Any]]:
-    """Compatibility wrapper retained for callers that only need a marker check."""
-    if not isinstance(comments, list):
-        raise ValueError("PR comments response has an invalid shape")
-    return next((comment for comment in comments if isinstance(comment, dict) and PANEL_MARKER in comment.get("body", "")), None)
-
 def _parse_panel_history(body: str) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for line in body.splitlines():
@@ -340,7 +334,7 @@ def _post_status_panel_fail_open_with_budget(
             )
         body = _ports.scrub_for_publish(
             _ports.render_status_panel(
-                _ports._merge_panel_rows(current, [*history.rows, *cached_rows]),
+                _ports._merge_panel_rows(current, [*cache_only, *history.rows]),
                 history_reasons=incomplete_reasons if incomplete_reasons else None,
             ),
             runtime_values=_ports.runtime_values_from_environment(),
@@ -432,17 +426,22 @@ def _post_status_panel_fail_open_with_budget(
             pending_operations=budget.pending_operations,
         )
     except _PublishBudgetExhausted as exc:
-        delivery = "unknown" if failure_operation in ("comment_patch", "comment_create") else "not_created"
+        delivery = (
+            "created" if comment_was_created
+            else "unknown" if failure_operation in ("comment_patch", "comment_create") else "not_created"
+        )
+        operation = failure_operation or exc.operation
         _, _, _, safe_reason = _ports._panel_failure(exc)
         _ports._panel_warning(
             phase="publish budget", exc=exc, reason_code="publish_budget_exhausted",
-            category="network_error", http_status=None, operation=failure_operation,
+            category="network_error", http_status=None, operation=operation,
             attempts=failure_attempts, safe_reason=safe_reason,
         )
         return body, _ports._build_panel_delivery(
             body=body, repository=repository, pr_number=pr_number, identity=identity,
             delivery=delivery, reason_code="publish_budget_exhausted", error_category="network_error",
-            operation=failure_operation or exc.operation, attempts=failure_attempts,
+            operation=operation, attempts=failure_attempts,
+            self_heal_errors=[f"{operation}: {safe_reason}"] if comment_was_created else None,
             exception_type=type(exc).__name__, identity_source=identity_source,
             completed_operations=budget.completed_operations, pending_operations=budget.pending_operations,
         )
@@ -456,11 +455,12 @@ def _post_status_panel_fail_open_with_budget(
         return body, _ports._build_panel_delivery(
             body=body, repository=repository, pr_number=pr_number, identity=identity,
             delivery=(
-                "unknown" if comment_was_created and failure_operation == "comment_patch"
+                "created" if comment_was_created
                 else "not_created" if status is not None and status < 500 else "unknown"
             ),
             reason_code=reason_code, error_category=category, http_status=status,
             operation=failure_operation, attempts=failure_attempts,
+            self_heal_errors=[f"{failure_operation}: {safe_reason}"] if comment_was_created else None,
             exception_type=type(exc).__name__,
             identity_source=identity_source, completed_operations=budget.completed_operations,
             pending_operations=budget.pending_operations,
@@ -474,8 +474,10 @@ def _post_status_panel_fail_open_with_budget(
         )
         return body, _ports._build_panel_delivery(
             body=body, repository=repository, pr_number=pr_number, identity=identity,
-            delivery="unknown", reason_code=reason_code, error_category=category, http_status=status,
+            delivery="created" if comment_was_created else "unknown",
+            reason_code=reason_code, error_category=category, http_status=status,
             operation=failure_operation, attempts=failure_attempts,
+            self_heal_errors=[f"{failure_operation}: {safe_reason}"] if comment_was_created else None,
             exception_type=type(exc).__name__,
             identity_source=identity_source, completed_operations=budget.completed_operations,
             pending_operations=budget.pending_operations,
@@ -648,7 +650,7 @@ def _append_panel_diagnostic(summary_path: Optional[str], receipt: dict[str, Any
         f"- Permission category: `{receipt.get('error_category')}`\n"
         f"- Reason: `{receipt.get('reason_code')}`\n"
     )
-    if receipt.get("exception_type"):
+    if receipt.get("exception_type") and receipt.get("delivery") not in ("created", "updated"):
         diagnostic += "- 面板发布失败，面板可能显示旧状态\n"
     if receipt.get("history_error"):
         diagnostic += f"- History reconstruction: `{receipt['history_error']}`\n"

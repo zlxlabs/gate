@@ -328,6 +328,8 @@ class Receipt:
     reported_decision: str | None = None
     reported_clean_streak: int | None = None
     reported_eligible_rounds: int | None = None
+    # Missing field on older receipts means unknown, not an audit that omitted coverage.
+    coverage_status: str | None = "unknown"
 
     def as_dict(self, *, include_reported: bool = True) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -341,6 +343,7 @@ class Receipt:
             "run_attempt": self.run_attempt,
             "audit_digest": self.audit_digest,
             "verdict": self.verdict,
+            "coverage_status": self.coverage_status,
             "p1_ids": list(self.p1_ids),
             "p1_findings": [list(item) for item in self.p1_findings],
             "source_attempt": self.source_attempt,
@@ -379,9 +382,13 @@ class ConvergenceState:
     round_keys: tuple[tuple[str, int, str], ...] = ()
     event_records: tuple[tuple[tuple[Any, ...], str, tuple[Any, ...]], ...] = ()
     reason: str = ""
+    # (run_id, run_attempt, archived_decision); diagnostic only, not reducer input.
+    coverage_evidence_gaps: tuple[tuple[int, int, str | None], ...] = ()
 
     @property
     def decision(self) -> str:
+        if self.coverage_evidence_gaps and self.terminal_decision != "fail_closed":
+            return "coverage_evidence_incomplete"
         return self.terminal_decision
 
     @property
@@ -393,7 +400,7 @@ class ConvergenceState:
         return self.round_keys_digest
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "schema_version": self.schema_version,
             "epoch": self.epoch,
             "clean_streak": self.clean_streak,
@@ -401,9 +408,16 @@ class ConvergenceState:
             "unavailable_streak": self.unavailable_streak,
             "processing_keys_digest": self.processing_keys_digest,
             "round_keys_digest": self.round_keys_digest,
-            "terminal_decision": self.terminal_decision,
+            "terminal_decision": self.decision,
             "reason": self.reason,
         }
+        if self.coverage_evidence_gaps:
+            payload["recomputed_decision"] = self.terminal_decision
+            payload["coverage_evidence_gaps"] = [
+                {"run_id": run, "run_attempt": attempt, "archived_decision": decision}
+                for run, attempt, decision in self.coverage_evidence_gaps
+            ]
+        return payload
 @dataclass(frozen=True)
 class RoundDecision:
     """Result of consuming one canonical round, including derived state."""

@@ -91,6 +91,7 @@ def resolve_followup_round(
     with contextlib.redirect_stdout(sys.stderr):
         status, _prior_ids, history = aggregate._load_pr_convergence_history(
             repository=repository, repository_id=repository_id, pr_number=pr_number,
+            current_run_id=run_id,
         )
     if status != "available":
         return "action=skip reason=history_unavailable"

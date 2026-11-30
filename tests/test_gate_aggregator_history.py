@@ -369,7 +369,7 @@ def test_convergence_history_empty_first_run_is_available_zero(monkeypatch):
         ),
     )
     status, run_ids, history = AGG._load_pr_convergence_history(
-        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42, current_run_id=501,
     )
     assert (status, run_ids, history.rows, history.incomplete_reasons) == ("available", (), [], [])
 def test_history_loader_without_token_fails_fast_before_silo_scan(monkeypatch, capsys):
@@ -446,10 +446,13 @@ def test_pr_target_run_ids_narrows_to_pr_branch(monkeypatch):
         urls.append(url)
         if "/pulls/42" in url:
             return {"head": {"ref": "feature/分支"}}
-        return {"total_count": 2, "workflow_runs": [{"id": 7}, {"id": 3}, {"id": 7}, {"id": "bad"}, {"id": 0}, {}]}
+        return {"total_count": 3, "workflow_runs": [
+            {"id": 8, "workflow_id": 10}, {"id": 7, "workflow_id": 11},
+            {"id": 3, "workflow_id": 11}, {"id": 7, "workflow_id": 11},
+        ]}
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
-    run_ids = AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42)
+    run_ids = AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=7)
     assert run_ids == [7, 3]
     assert sum("/pulls/42" in url for url in urls) == 1
     assert any("branch=feature%2F%E5%88%86%E6%94%AF" in url for url in urls)
@@ -462,30 +465,30 @@ def test_pr_target_run_ids_returns_none_when_more_runs_than_one_page(monkeypatch
             return {"head": {"ref": "main"}}
         return {
             "total_count": 150,
-            "workflow_runs": [{"id": run_id} for run_id in range(2000, 2000 + 100)],
+            "workflow_runs": [{"id": run_id, "workflow_id": 10} for run_id in range(2000, 2000 + 100)],
         }
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
-    assert AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42) is None
+    assert AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=2000) is None
 def test_pr_target_run_ids_returns_none_when_page_full_without_total_count(monkeypatch):
     def fake_github_json(*, token, url):
         if "/pulls/42" in url:
             return {"head": {"ref": "main"}}
-        return {"workflow_runs": [{"id": run_id} for run_id in range(2000, 2000 + 100)]}
+        return {"workflow_runs": [{"id": run_id, "workflow_id": 10} for run_id in range(2000, 2000 + 100)]}
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
-    assert AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42) is None
+    assert AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=2000) is None
 def test_pr_target_run_ids_returns_none_when_targeted_cap_reached(monkeypatch):
     def fake_github_json(*, token, url):
         if "/pulls/42" in url:
             return {"head": {"ref": "main"}}
         return {
             "total_count": 60,
-            "workflow_runs": [{"id": run_id} for run_id in range(1000, 1000 + 60)],
+            "workflow_runs": [{"id": run_id, "workflow_id": 10} for run_id in range(1000, 1000 + 60)],
         }
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
-    assert AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42) is None
+    assert AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=1000) is None
 def test_history_loader_run_list_truncation_is_history_unavailable(monkeypatch, capsys):
     """F1 / INV-A4 锁：runs 列表截断（total_count 超过本页，或超过定向 cap）时
     不得返回部分列表少算 eligible_rounds，必须整体判 history_unavailable 且打

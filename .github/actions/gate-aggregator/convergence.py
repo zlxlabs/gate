@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -309,7 +310,7 @@ def _state_errors(state: ConvergenceState) -> list[str]:
             errors.append("event record identity/fingerprint is empty")
             continue
         fingerprint, verdict, p1_ids, effect = evidence
-        if not _nonempty_text(fingerprint) or not isinstance(verdict, str) or verdict not in PRIMARY_VERDICTS or not isinstance(p1_ids, tuple) or not isinstance(effect, str) or effect not in {"eligible", "unavailable", "terminal"}:
+        if not _nonempty_text(fingerprint) or not isinstance(verdict, str) or verdict not in PRIMARY_VERDICTS or not isinstance(p1_ids, tuple) or not isinstance(effect, str) or effect not in {"eligible", "eligible_coverage_gap", "unavailable", "terminal"}:
             errors.append("event record evidence is not canonical")
     if isinstance(state.processing_keys, tuple) and all(
         _valid_processing_key_tuple(key) for key in state.processing_keys
@@ -338,7 +339,7 @@ def _state_evidence_errors(state: ConvergenceState, policy: Policy) -> list[str]
             terminal = "manual_required" if unavailable >= policy.unavailable_budget else "collecting"
         else:
             eligible += 1
-            clean = clean + 1 if not p1_ids else 0
+            clean = clean + 1 if not p1_ids and effect == "eligible" else 0
             unavailable = 0
             terminal = "converged" if clean >= policy.clean_rounds else "manual_required" if eligible >= policy.max_rounds else "collecting"
     errors = []
@@ -364,8 +365,8 @@ def _state_with(
 ) -> ConvergenceState:
     new_processing = state.processing_keys if processing_keys is None else processing_keys
     new_round = state.round_keys if round_keys is None else round_keys
-    return ConvergenceState(
-        schema_version=state.schema_version,
+    return replace(
+        state,
         epoch=state.epoch if epoch is None else epoch,
         clean_streak=state.clean_streak if clean_streak is None else clean_streak,
         eligible_rounds=state.eligible_rounds if eligible_rounds is None else eligible_rounds,
@@ -586,12 +587,14 @@ def evaluate_round(
     disposition_audit: DispositionAudit | None = None,
     processing_key: ProcessingKey,
     repository: str | None = None,
-    coverage_result: Mapping[str, Any] | None = None,
+    coverage_status: str | None = None,
 ) -> RoundDecision:
     """Consume exactly one canonical primary observation.
 
     A clean round has no remaining P1 findings after active receipts are
-    validated against this exact primary audit, and coverage is complete.
+    validated against this exact primary audit. Incomplete or unknown coverage
+    cannot advance the streak; an audit that did not report coverage keeps the
+    base-round behavior.
     """
 
     scope_errors = _scope_errors(scope) if isinstance(scope, Scope) else ["scope must be Scope"]
@@ -777,6 +780,7 @@ def evaluate_round(
             no_op=False,
         )
 
+    effect = "eligible" if coverage_status in (None, "complete") else "eligible_coverage_gap"
     recorded = _record_event(
         working,
         processing_key=processing_key,
@@ -784,7 +788,7 @@ def evaluate_round(
         event_id=event_id,
         fingerprint=fingerprint,
         verdict=primary.verdict, p1_ids=primary.p1_ids,
-        effect="unavailable" if primary.verdict == "unavailable" else "eligible",
+        effect="unavailable" if primary.verdict == "unavailable" else effect,
     )
     if primary.verdict == "unavailable":
         unavailable = recorded.unavailable_streak + 1
@@ -806,7 +810,7 @@ def evaluate_round(
         )
 
     eligible = recorded.eligible_rounds + 1
-    streak = recorded.clean_streak + 1 if not remaining_p1_ids and ((coverage_result or {}).get("coverage") or {}).get("status") != "incomplete" else 0
+    streak = recorded.clean_streak + 1 if not remaining_p1_ids and effect == "eligible" else 0
     # The threshold is deliberately checked before the eligible cap.
     if streak >= policy.clean_rounds:
         terminal = "converged"
@@ -843,6 +847,7 @@ def receipt_for_round(
     primary: CanonicalPrimary,
     audit_digest: str,
     decision: RoundDecision,
+    coverage_status: str | None = None,
     source_attempt: int | None = None,
     artifact_id: str | None = None,
     artifact_name: str | None = None,
@@ -865,6 +870,7 @@ def receipt_for_round(
         run_attempt=primary.run_attempt,
         audit_digest=audit_digest,
         verdict=primary.verdict,
+        coverage_status=coverage_status,
         p1_ids=primary.p1_ids,
         p1_findings=primary.p1_findings,
         source_attempt=primary.run_attempt if source_attempt is None else source_attempt,
@@ -885,6 +891,7 @@ def _receipt_round_fingerprint(receipt: Receipt) -> str:
             "round_key": list(receipt.round_key.as_tuple()),
             "audit_digest": receipt.audit_digest,
             "verdict": receipt.verdict,
+            "coverage_status": receipt.coverage_status,
             "p1_ids": list(receipt.p1_ids),
             "p1_findings": [list(item) for item in receipt.p1_findings],
             "source_attempt": receipt.source_attempt,
@@ -929,6 +936,8 @@ def validate_receipt(receipt: Receipt, scope: Scope) -> None:
         errors.append("receipt run_attempt must be a positive int")
     if receipt.verdict not in PRIMARY_VERDICTS:
         errors.append(f"receipt verdict {receipt.verdict!r} is not canonical")
+    if receipt.coverage_status not in (None, "complete", "incomplete", "unknown"):
+        errors.append(f"receipt coverage_status {receipt.coverage_status!r} is not canonical")
     if not isinstance(receipt.p1_ids, tuple) or any(not _nonempty_text(item) for item in receipt.p1_ids):
         errors.append("receipt p1_ids must be an immutable tuple of non-empty strings")
     if not isinstance(receipt.p1_findings, tuple):
@@ -1044,39 +1053,29 @@ def dedupe_receipts(receipts: Sequence[Receipt]) -> tuple[Receipt, ...]:
     return tuple(unique)
 
 
-def _replay_failure(scope: Scope, reason: str) -> ConvergenceState:
-    return _fail_closed_state(initial_state(scope), reason)
-
-
 def replay_receipts(*, scope: Scope, receipts: Sequence[Receipt]) -> ConvergenceState:
     """Recompute state from immutable receipts in deterministic producer order."""
 
-    validate_scope(scope)
+    state = initial_state(scope)
     if not isinstance(receipts, Sequence):
         raise ReceiptValidationError("receipts must be a Sequence")
-    epoch = derive_epoch(scope)
+    epoch = state.epoch
     current: list[Receipt] = []
     for receipt in receipts:
         if not isinstance(receipt, Receipt):
-            return _replay_failure(scope, f"invalid receipt type: {type(receipt).__name__}")
+            return _fail_closed_state(state, f"invalid receipt type: {type(receipt).__name__}")
         # Validate the receipt against its own scope first.  A valid receipt
         # from an older generation is history, not input for this generation.
         try:
             validate_receipt(receipt, receipt.scope)
         except ReceiptValidationError as exc:
-            return _replay_failure(scope, str(exc))
-        if receipt.epoch != epoch or receipt.scope.as_dict() != scope.as_dict():
-            continue
-        try:
-            validate_receipt(receipt, scope)
-        except ReceiptValidationError as exc:
-            return _replay_failure(scope, str(exc))
-        current.append(receipt)
+            return _fail_closed_state(state, str(exc))
+        if receipt.epoch == epoch and receipt.scope.as_dict() == scope.as_dict():
+            current.append(receipt)
     try:
         ordered = dedupe_receipts(current)
     except ReceiptConflictError as exc:
-        return _replay_failure(scope, str(exc))
-    state = initial_state(scope)
+        return _fail_closed_state(state, str(exc))
     for receipt in ordered:
         primary = CanonicalPrimary(
             schema_version=SCHEMA_VERSION,
@@ -1096,8 +1095,12 @@ def replay_receipts(*, scope: Scope, receipts: Sequence[Receipt]) -> Convergence
             audit_digest=receipt.audit_digest,
             waiver_receipts=(),
             processing_key=receipt.processing_key,
+            coverage_status=receipt.coverage_status,
         )
         state = result.state
         if state.terminal_decision == "fail_closed":
             return state
-    return state
+    return replace(state, coverage_evidence_gaps=tuple(
+        (receipt.run_id, receipt.run_attempt, receipt.reported_decision)
+        for receipt in ordered if receipt.coverage_status == "unknown"
+    ))

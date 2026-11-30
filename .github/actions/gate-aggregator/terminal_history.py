@@ -457,12 +457,9 @@ def _fetch_silo_terminal_history(
             target.unlink(missing_ok=True)
     return result
 
-def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, _ports: Any = None) -> Optional[list[int]]:
-    """Cheaply enumerate this PR's prior Actions runs so history reads can be
-    PR-targeted instead of repo-wide: the PR's head branch narrows the run
-    list, and the silo/GitHub artifact filters drop everything that is not a
-    gate terminal record. One page (newest first) is enough because
-    MAX_TARGETED_HISTORY_RUNS already caps the consumed set at 50.
+def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_run_id: int | None, _ports: Any = None) -> Optional[list[int]]:
+    """Use the current run in the bounded PR-branch listing to identify its
+    caller workflow. Only runs of that workflow can be terminal producers.
 
     Returns None instead of a partial list whenever the run list is known to
     be incomplete — the API reports more runs than this page holds
@@ -494,17 +491,26 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, _ports: A
         return None
     if not isinstance(total_count, int) and len(workflow_runs) >= 100:
         return None
-    run_ids = [
-        run["id"] for run in workflow_runs
-        if isinstance(run, dict) and _is_strict_int(run.get("id")) and run["id"] > 0
-    ]
-    unique_run_ids = list(dict.fromkeys(run_ids))
+    workflow_by_run: dict[int, int] = {}
+    for run in workflow_runs:
+        if not isinstance(run, dict) or not _is_strict_int(run.get("id")) or run["id"] <= 0:
+            raise ValueError("Actions run has an invalid id")
+        workflow_id = run.get("workflow_id")
+        if not _is_strict_int(workflow_id) or workflow_id <= 0:
+            raise ValueError("Actions run has an invalid workflow_id")
+        if workflow_by_run.setdefault(run["id"], workflow_id) != workflow_id:
+            raise ValueError("Actions run has conflicting workflow identities")
+    caller_id = workflow_by_run.get(current_run_id)
+    if caller_id is None:
+        raise ValueError("Current run caller workflow_id is unavailable")
+    unique_run_ids = [run_id for run_id, workflow_id in workflow_by_run.items() if workflow_id == caller_id]
     if len(unique_run_ids) > MAX_TARGETED_HISTORY_RUNS:
         return None
     return unique_run_ids
 
 def _load_pr_convergence_history(
     *, repository: str, repository_id: int, pr_number: int,
+    current_run_id: int | None = None,
     _ports: Any = None) -> tuple[str, tuple[int, ...], HistoryLoad]:
     """Load d30 terminal history once for both shadow count and panel cache.
 
@@ -539,7 +545,7 @@ def _load_pr_convergence_history(
         budget.begin("HISTORY_RECONSTRUCTION")
         try:
             target_run_ids = _ports._pr_target_run_ids(
-                token=token, repository=repository, pr_number=pr_number,
+                token=token, repository=repository, pr_number=pr_number, current_run_id=current_run_id,
             )
         except _PublishBudgetExhausted:
             raise
@@ -570,14 +576,16 @@ def _load_pr_convergence_history(
         if history.incomplete_reasons:
             print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=incomplete_terminal_history")
             return "history_unavailable", (), history
-        if not history.rows and target_run_ids:
+        silo_run_ids = {row["run_id"] for row in history.rows}
+        missing_run_ids = [run_id for run_id in target_run_ids if run_id not in silo_run_ids]
+        if missing_run_ids:
             try:
                 github_history = _ports._fetch_github_terminal_history(
                     token=token,
                     repository=repository,
                     repository_id=repository_id,
                     pr_number=pr_number,
-                    target_run_ids=target_run_ids,
+                    target_run_ids=missing_run_ids,
                 )
             except _PublishBudgetExhausted:
                 raise
@@ -585,22 +593,22 @@ def _load_pr_convergence_history(
                 print(f"GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason={type(exc).__name__}")
                 history.incomplete_reasons.append(f"GitHub terminal history unavailable: {type(exc).__name__}")
                 return "history_unavailable", (), history
-            if github_history.rows:
-                print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=silo_empty_but_github_has_terminal_history")
-                history.incomplete_reasons.append("Silo empty but GitHub has terminal history")
-                return "history_unavailable", (), history
-            budget_exhausted = [
-                reason for reason in github_history.incomplete_reasons
-                if "history budget exhausted" in reason
-            ]
-            unexpected_reasons = [
-                reason for reason in github_history.incomplete_reasons
-                if not reason.startswith("no terminal artifact matched run ")
-                and "history budget exhausted" not in reason
-            ]
-            if budget_exhausted:
+            if any("history budget exhausted" in reason for reason in github_history.incomplete_reasons):
                 raise _PublishBudgetExhausted("HISTORY_RECONSTRUCTION")
-            if unexpected_reasons:
+            if github_history.rows:
+                if history.rows:
+                    print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=silo_missing_github_terminal_history")
+                    history.incomplete_reasons.append("Silo missing terminal history found on GitHub")
+                else:
+                    print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=silo_empty_but_github_has_terminal_history")
+                    history.incomplete_reasons.append("Silo empty but GitHub has terminal history")
+                return "history_unavailable", (), history
+            # The current run hasn't published its own terminal yet. A missing
+            # artifact for any other candidate is not evidence of a zero round.
+            if not (
+                missing_run_ids == [current_run_id]
+                and github_history.incomplete_reasons == [f"no terminal artifact matched run {current_run_id}"]
+            ):
                 print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=github_history_incomplete")
                 history.incomplete_reasons.append("GitHub terminal history incomplete")
                 return "history_unavailable", (), history

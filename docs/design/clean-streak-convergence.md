@@ -71,10 +71,15 @@ def evaluate_round(
     primary: CanonicalPrimary, audit_digest: str,
     waiver_receipts: Sequence[DispositionReceipt],
     processing_key: ProcessingKey,
+    coverage_status: str | None = None,
 ) -> RoundDecision: ...
 ```
 
 `replay_receipts` 只消费已通过 producer/schema/identity 校验的 immutable receipt；它按 `(run_id, run_attempt, event_id)` 稳定排序，按 `processing_key` 和 `round_key` 去重，检测同 key 异文冲突后再重算计数器。receipt 中携带的 `decision`、`clean_streak` 等派生字段只供人审计，不能作为输入。
+
+v1 回执的不可变输入 `coverage_status` 记录本轮主审的 `result.coverage.status`，并参与同键异文检测。`incomplete` 不计 clean；旧回执缺少字段时按 `unknown` 重算，也不计 clean。新回执显式的 `null` 表示原始审计没有报告覆盖状态，保留实时基础轮的规则（无剩余 P1 时可计 clean）。
+
+重放遇到 `unknown` 时，面向调用方的 `decision`（序列化为 `terminal_decision`）为 `coverage_evidence_incomplete`，不把重算结论冒充已归档结论。`coverage_evidence_gaps` 按轮保留 `run_id`、`run_attempt` 和只供审计的 `archived_decision`；`recomputed_decision` 与计数是按当前算法从不可变输入推导的结果，不受归档结论影响。轮次事件会携带覆盖是否允许计 clean 的事实，让下一轮可以用同一规则校验已有计数。证据齐全的重放和实时评估保持原返回形状。
 
 派生 state 最小字段为：`schema_version`、`epoch`、`clean_streak`、`eligible_rounds`、`unavailable_streak`、已消费 `processing_key`/`round_key` 集合的 digest、当前 terminal decision。逐条 finding 只存在于当轮 evidence receipt，不进入跨轮 lineage；gate-disposition receipt 只以当前 epoch + audit digest + exact finding id/key 消费。
 
@@ -100,6 +105,8 @@ def evaluate_round(
 PR 累计轮数是 per-epoch clean-streak 之外的独立影子 projection：personal/internal/saas 的上限分别为 5/8/12；只按同一 `(repository_id, pr_number)` 下合格 canonical primary 的 distinct `run_id` 跨 head 累计，`unavailable` 不计数。新终态信封存在 `convergence_shadow.eligible_this_round` 时以该 producer 标记为准；只有旧终态信封缺少该字段时，才按 `audit.available`、`primary_result` 和 `gate_result` 推导历史轮资格。Silo d30 历史列举或解析不完整时，终态信封和面板只写 `history_unavailable`，不输出一个看似可信的零。一次 gate job 只列举/下载 Silo terminal prefix 一次：aggregate 阶段写 runner-temp sidecar，后续 `--publish-only` 消费同一 `HistoryLoad`，不重列 Silo。到 cap 时记录影子 `arbitration_required`，并在 Step Summary / 状态面板可见；此状态不写入 per-epoch reducer state，也不改变 `gate_result`、分类、退出码或 Required Check。`test_scope_digest_change_starts_zero_generation` 仍只锁定 per-epoch clean-streak 的新 epoch 清零语义。
 
 历史加载必须有硬预算（gate#287 被 gate#290 回滚的教训：无界的 Silo 全仓下载加 GitHub 全仓 artifact 扫描让 `gate / gate` 超出 `timeout-minutes: 8`）。`_load_pr_convergence_history` 的全部工作——GitHub run 定向、Silo 读取、GitHub 回退——共享 `_PublishBudget` 的 `HISTORY_RECONSTRUCTION` 墙钟 deadline（默认 45 秒，`GATE_HISTORY_RECONSTRUCTION_BUDGET_SECONDS` 可调小）；预算耗尽即判 `history_unavailable`，日志打 `GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=history_budget_exhausted`。加载永远是 PR 定向的：先用一次 PR API + 一次 branch 过滤的 workflow-run 列表枚举本 PR 的 run id（单页、最新优先、截断到 `MAX_TARGETED_HISTORY_RUNS`），Silo 侧只列 key、只下载 run id 命中的对象（terminal artifact 名不含 PR 号，run-id 过滤是唯一廉价的定向手段）；GitHub 回退只按同一批 run id 逐 run 查 artifact，不再做全仓分页扫描。没有 `GITHUB_TOKEN` 时直接 `reason=github_token_missing` 失败，绝不退回无定向的全仓下载；无 token 的调用方本就发布不了状态面板。`_silo_cli` 每次调用的超时来自 deadline 剩余时间；HISTORY_RECONSTRUCTION 之外的 Silo 调用点（旧 ledger findings、disposition receipts）用 `SILO_CLI_CALL_TIMEOUT_SECONDS=120`，高于实测需求（串行 100 对象约 15.8 秒）。run 定向列表按 INV-A4 fail-closed：API `total_count` 超过本页（或无 `total_count` 时整页 100 条）、或列表超过 `MAX_TARGETED_HISTORY_RUNS`，都不得返回部分列表少算 eligible_rounds，整体判 `history_unavailable` 并打 `reason=history_truncated`；runs 查询带 `event=pull_request` 过滤（Required Gate caller 模板 `on:` 仅声明 pull_request，terminal 记录只由 pull_request run 产生），以降低无关 run 触发截断的概率。
+
+历史候选还必须与当前运行的调用方工作流相同：从已有的分支运行列表读取当前 run 的 `workflow_id`，按相同 ID 收窄，再应用单工作流定向上限。同分支独立 CI 不参与终态缺档判断，不使用工作流路径或名称猜测。单页无法证明完整或无法确定工作流身份时仍给 `history_unavailable`。
 
 ## 2. 五轴穷举表
 
