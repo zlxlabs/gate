@@ -142,7 +142,7 @@ else:
     with zipfile.ZipFile(bundle, "w") as archive:
         archive.writestr("gate-terminal.json", new.read_bytes())
     queried = []
-    download = "https://fixture.invalid/terminal.zip"
+    download = "https://api.github.com/artifacts/101/zip"
     github_has_101 = True
 
     def transport(request, timeout):
@@ -169,6 +169,8 @@ else:
         key.write_bytes(source.read_bytes())
 
     monkeypatch.setattr(urllib.request, "urlopen", transport)
+    # Artifact downloads use a separate opener to keep auth off redirects.
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, request, timeout: transport(request, timeout))
     put(100, old)
     for github_has_101 in (True, False):
         queried.clear()
