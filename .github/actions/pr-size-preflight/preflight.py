@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -328,11 +329,20 @@ def render_comment(result: dict[str, Any]) -> str:
     )
 
 
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(req.full_url)[:2] != urllib.parse.urlsplit(newurl)[:2]:
+            raise ValueError("GitHub pagination redirect points outside the API origin")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _request(
     token: str, method: str, url: str, payload: dict[str, Any] | None = None, *, paginate: bool = False
 ) -> Any:
     data = json.dumps(payload).encode() if payload is not None else None
+    open_request = urllib.request.build_opener(_SameOriginRedirect()).open if paginate else urllib.request.urlopen
     pages = []
+    visited = {url}
     while True:
         request = urllib.request.Request(
             url,
@@ -346,7 +356,7 @@ def _request(
                 "User-Agent": "zlxlabs-gate-pr-size-preflight",
             },
         )
-        with urllib.request.urlopen(request, timeout=20) as response:
+        with open_request(request, timeout=20) as response:
             raw = response.read()
             link = response.headers.get("Link", "") if paginate else ""
         body = json.loads(raw) if raw else None
@@ -359,9 +369,13 @@ def _request(
         url = next_page[1]
         if not url.startswith("https://api.github.com/"):
             raise ValueError("GitHub pagination link points outside the API origin")
+        if url in visited:
+            raise ValueError("GitHub pagination link repeats a visited page")
+        visited.add(url)
 
 
 def compare_merge_base_sha(base_sha: str, head_sha: str, *, token: str, repository: str) -> str:
+    """Resolve GitHub's merge base; response header and body timeouts both mean unavailable."""
     if not token:
         raise MergeBaseUnavailableError("merge-base-unavailable: GitHub compare token is empty")
     if not repository:

@@ -778,11 +778,16 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
     if args.tier == ARCHIVE_TIER:
         if any(path.is_symlink() for path, _ in files):
             fail("archive put-dir does not accept symlink files")
-        if any(relative == ARCHIVE_MANIFEST_FILENAME for _, relative in files):
-            fail(f"archive put-dir source collides with generated {ARCHIVE_MANIFEST_FILENAME}")
         archived_files = [(path, relative, path.read_bytes()) for path, relative in files]
+        keyed_files = {
+            build_key(args.tier, args.repo_id, args.name, relative): payload
+            for _, relative, payload in archived_files
+        }
+        manifest_key = build_key(args.tier, args.repo_id, args.name, ARCHIVE_MANIFEST_FILENAME)
+        if manifest_key in keyed_files or len(keyed_files) != len(archived_files):
+            fail(f"archive put-dir source collides with generated {ARCHIVE_MANIFEST_FILENAME} or another object key")
         _validate_archive_directory_files(args.repo_id, args.name, archived_files)
-        manifest = {
+        manifest_bytes = (json.dumps({
             "schema_version": 1,
             "repository_id": args.repo_id,
             "artifact_name": args.name,
@@ -790,19 +795,11 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
                 {"path": relative, "bytes": len(payload), "sha256": sha256_hex(payload)}
                 for _, relative, payload in archived_files
             ],
-        }
-        manifest_bytes = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
-        keyed_files = {
-            build_key(args.tier, args.repo_id, args.name, relative): payload
-            for _, relative, payload in archived_files
-        }
-        manifest_key = build_key(args.tier, args.repo_id, args.name, ARCHIVE_MANIFEST_FILENAME)
+        }, sort_keys=True, separators=(",", ":")) + "\n").encode()
         client = connect()
         bucket = bucket_name()
         prefix = artifact_prefix(ARCHIVE_TIER, args.repo_id, args.name) + "/"
         try:
-            # The manifest seals the archive. Before adding anything, verify that
-            # every existing object belongs to this exact upload and matches it.
             existing = set(list_keys(client, bucket, prefix))
             if not existing <= keyed_files.keys():
                 fail(f"Silo archive destination already exists; refusing to overwrite: {prefix}")
@@ -814,8 +811,6 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
                 if key not in existing:
                     _put_archive_bytes_and_verify(client, bucket, key, payload)
             _put_archive_bytes_and_verify(client, bucket, manifest_key, manifest_bytes)
-        except SystemExit:
-            raise
         except Exception as err:  # noqa: BLE001 — surface failed Silo archive operations
             fail(f"Silo archive put-dir failed: {type(err).__name__}")
         return EXIT_OK
@@ -826,8 +821,6 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
             key = build_key(args.tier, args.repo_id, args.name, relative)
             client.put_object(Bucket=bucket, Key=key, Body=path.read_bytes())
             print(key)
-    except SystemExit:
-        raise
     except Exception as err:  # noqa: BLE001
         fail(f"Silo put-dir failed: {type(err).__name__}: {err}")
     return EXIT_OK

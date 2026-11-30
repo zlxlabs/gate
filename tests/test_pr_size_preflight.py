@@ -577,6 +577,7 @@ def test_sticky_comment_sends_scrubbed_body(monkeypatch):
 
     monkeypatch.setenv("RUNNER_NAME", "runner-secret")
     monkeypatch.setattr(module.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(module.urllib.request.OpenerDirector, "open", lambda self, request, timeout: fake_urlopen(request, timeout))
 
     module.post_sticky_comment(result, token="token", repository="org/repo", pr_number=7)
 

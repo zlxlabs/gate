@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -9,6 +10,8 @@ import subprocess
 import sys
 import urllib.error
 import urllib.request
+import urllib.response
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -46,7 +49,7 @@ def test_archive_resumes_only_matching_unfinished_upload(tmp_path, workflow):
     prefix = f"archive/123/{artifact}/"
     raw_key, diagnostics_key, seal_key = (prefix + name for name in
                                          (raw.name, diagnostics_manifest.name, "archive-manifest-v1.json"))
-    objects, puts, gets = {}, [], []
+    objects, puts, gets, listed = {}, [], [], []
     failed_keys = {diagnostics_key}
 
     class Silo(BaseHTTPRequestHandler):
@@ -69,6 +72,7 @@ def test_archive_resumes_only_matching_unfinished_upload(tmp_path, workflow):
             url = urlsplit(self.path)
             if url.path == "/ci-artifacts/":
                 requested = parse_qs(url.query)["prefix"][0]
+                listed.append(requested)
                 items = "".join(f"<Contents><Key>{escape(key)}</Key></Contents>"
                                 for key in sorted(objects) if key.startswith(requested))
                 return self.reply(200, f"<ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>".encode())
@@ -131,6 +135,26 @@ def test_archive_resumes_only_matching_unfinished_upload(tmp_path, workflow):
                            "sha256": hashlib.sha256(data).hexdigest()} for key, data in expected.items()],
             }
             assert_refused()
+
+            advisory_name = "advisory-event-claude-1234-1"
+            advisory_seal = f"archive/123/{advisory_name}/archive-manifest-v1.json"
+            sealed_bytes = b'{"schema_version":1,"files":[]}\n'
+            objects[advisory_seal] = sealed_bytes
+            puts.clear()
+            gets.clear()
+            listed.clear()
+            for name, source_files in (
+                (advisory_name, {r"\archive-manifest-v1.json": sealed_bytes, "event.json": b"{}\n"}),
+                ("advisory-event-claude-1234-2", {r"\event.json": b"different bytes", "event.json": b"{}\n"}),
+            ):
+                advisory = tmp_path / name
+                advisory.mkdir()
+                for filename, payload in source_files.items():
+                    (advisory / filename).write_bytes(payload)
+                rejected = store("put-dir", "--tier", "archive", "--repo-id", "123", "--name", name, "--dir", advisory)
+                assert rejected.returncode != 0 and "collides with generated" in rejected.stderr
+                assert not puts and not gets and not listed
+                assert objects[advisory_seal] == sealed_bytes
         finally:
             server.shutdown()
             thread.join()
@@ -172,11 +196,16 @@ class Reply:
 
 
 @pytest.fixture
-def preflight(tmp_path, caller, monkeypatch):
-    repo, base, head = caller
+def preflight_module():
     spec = importlib.util.spec_from_file_location("gate484_preflight", ACTIONS / "pr-size-preflight/preflight.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def preflight(tmp_path, caller, monkeypatch, preflight_module):
+    repo, base, head = caller
     monkeypatch.chdir(repo)
     monkeypatch.delenv("GATE_HUB_GIT_MIRROR_DIR", raising=False)
     monkeypatch.setenv("GITHUB_REPOSITORY", "zlxlabs/gate")
@@ -194,22 +223,26 @@ def preflight(tmp_path, caller, monkeypatch):
             assert timeout == 20
             if mode == "503":
                 raise urllib.error.HTTPError(request.full_url, 503, "fixture", {}, None)
-            return Reply({"merge_base_commit": {"sha": base}}, timeout=(mode == "timeout"))
+            if mode == "headers-timeout":
+                raise TimeoutError("fixture response headers timed out")
+            return Reply({"merge_base_commit": {"sha": base}}, timeout=(mode == "body-timeout"))
 
         monkeypatch.setattr(urllib.request, "urlopen", transport)
+        monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, request, timeout: transport(request, timeout))
         monkeypatch.setenv("PR_NUMBER", str(pr))
         monkeypatch.setenv("GITHUB_OUTPUT", str(outputs))
         monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
         monkeypatch.setattr(sys, "argv", ["preflight.py", "--base-sha", base, "--head-sha", head,
             "--max-diff-lines", str(threshold), "--warn-lines", str(threshold + 1),
             "--max-review-shards", "2", "--output", str(output)])
-        return module.main(), output, outputs, summary
+        return preflight_module.main(), output, outputs, summary
 
     return measure
 
 
-def test_body_read_timeout_publishes_same_outputs_as_http_503(preflight, caller):
-    rc, file, outputs, summary = preflight("timeout", "timeout")
+@pytest.mark.parametrize("stage", ["body", "headers"])
+def test_compare_timeout_publishes_same_outputs_as_http_503(preflight, caller, stage):
+    rc, file, outputs, summary = preflight("timeout", f"{stage}-timeout")
     control_rc, control_file, control_outputs, control_summary = preflight("http503", "503")
     result, control = json.loads(file.read_bytes()), json.loads(control_file.read_bytes())
     assert rc == control_rc == 1
@@ -283,6 +316,57 @@ def test_sticky_comment_patches_second_page_marker_and_clears_it(preflight, call
         assert preflight(str(threshold), threshold=threshold, pr=482, api=api)[0] == rc
         assert calls == [("GET", pull_url), ("GET", list_url), ("GET", second), ("PATCH", patch_url)]
         assert marker in sticky["body"] and text in sticky["body"] and caller[2] in sticky["body"]
+
+
+@pytest.mark.parametrize("pages", [1, 2])
+def test_sticky_comment_stops_at_repeated_page(preflight, caller, capsys, pages):
+    pull = "https://api.github.com/repos/zlxlabs/gate/pulls/482"
+    first = "https://api.github.com/repos/zlxlabs/gate/issues/482/comments?per_page=100"
+    second = "https://api.github.com/repositories/1295374164/issues/482/comments?per_page=100&page=2"
+    requested = []
+
+    def api(request):
+        requested.append((request.get_method(), request.full_url))
+        assert requested.count(requested[-1]) == 1, "test transport aborts a repeated request"
+        if request.full_url == pull:
+            return Reply({"head": {"sha": caller[2]}})
+        next_page = second if pages == 2 and request.full_url == first else first
+        return Reply([{"id": 901, "body": "<!-- pr-size-preflight --> old"}], link=f'<{next_page}>; rel="next"')
+
+    rc, _, outputs, _ = preflight("cycle", pr=482, api=api)
+    assert rc == 1 and b"preflight-result=blocked\n" in outputs.read_bytes()
+    expected = [("GET", pull), ("GET", first)]
+    if pages == 2:
+        expected.append(("GET", second))
+    assert requested == expected  # In particular, no PATCH or POST after the bad Link.
+    assert "could not update PR size comment (ValueError): GitHub pagination link repeats a visited page" in capsys.readouterr().out
+
+
+def test_pagination_blocks_cross_origin_redirect_before_sending_auth(preflight_module, monkeypatch):
+    first = "https://api.github.com/repos/zlxlabs/gate/issues/482/comments"
+    same_origin = "https://api.github.com/repositories/1295374164/issues/482/comments"
+    other_origin = "https://other.invalid/comments"
+    redirects = {first: same_origin, same_origin: other_origin}
+    requested = []
+
+    def https_open(_handler, request):
+        url = request.full_url
+        requested.append((url, request.get_header("Authorization")))
+        headers = Message()
+        if url in redirects:
+            headers["Location"] = redirects[url]
+        redirect = url in redirects
+        reply = urllib.response.addinfourl(io.BytesIO(b"" if redirect else b"[]"), headers, url, 302 if redirect else 200)
+        reply.msg = "Found" if redirect else "OK"
+        return reply
+
+    # Replace the last transport hop only; real urllib runs its redirect chain.
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setattr(urllib.request, "_opener", None)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", https_open)
+    with pytest.raises(ValueError, match="pagination redirect points outside the API origin"):
+        preflight_module._request("fixture", "GET", first, paginate=True)
+    assert requested == [(first, "Bearer fixture"), (same_origin, "Bearer fixture")]
 
 
 @pytest.mark.parametrize("missing_slot", ["base", "head"])
