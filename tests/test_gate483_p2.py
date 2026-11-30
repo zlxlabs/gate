@@ -21,11 +21,12 @@ API = f"https://api.github.com/repos/{REPO}"
 
 def _produce(tmp_path, run, *, fail=False, coverage=None):
     work = tmp_path / str(run)
-    work.mkdir()
+    audit_dir = work / "audit"
+    audit_dir.mkdir(parents=True)
     audit = _scoped_audit(SCOPE, run_id=run)
     if coverage is not None:
         audit["result"]["coverage"] = {"status": coverage, "reasons": []}
-    (work / "primary-review-audit.json").write_text(json.dumps(audit))
+    (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit))
     terminal, receipt = work / "terminal.json", work / "convergence.json"
     argv = [
         "--quality-result", "failure" if fail else "success", "--caller-checks", "failed" if fail else "passed",
@@ -33,7 +34,7 @@ def _produce(tmp_path, run, *, fail=False, coverage=None):
         "--is-draft", "false", "--review-expected", "true", "--pr-author-json", '"fixture"',
         "--repository", REPO, "--repository-id", "123", "--pr-number", "42", "--head-sha", SCOPE.head_sha,
         "--run-id", str(run), "--run-attempt", "1", "--audit-source-attempt", "1",
-        "--audit-artifact-name", f"primary-audit-v2-123-{SCOPE.head_sha}-{run}-1", "--audit-dir", str(work),
+        "--audit-artifact-name", f"primary-audit-v2-123-{SCOPE.head_sha}-{run}-1", "--audit-dir", str(audit_dir),
         "--terminal-path", str(terminal), "--convergence-receipt-path", str(receipt),
     ]
     result = subprocess.run(
