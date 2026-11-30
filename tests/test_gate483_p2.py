@@ -225,7 +225,7 @@ else:
     sidecar = json.loads(AGG._terminal_history_cache_path(terminal).read_bytes())
     assert metadata_calls == ["pull", "runs"]
     if archive == "complete":
-        assert (shadow["history_status"], shadow["eligible_rounds"]) == ("available", 4)
+        assert (shadow["history_status"], shadow.get("eligible_rounds")) == ("available", 4)
         assert not sidecar["incomplete_reasons"]
         expected_action = f"action=enable prev_head_sha={carry_head}"
     else:

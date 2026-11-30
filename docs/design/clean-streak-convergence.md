@@ -79,7 +79,7 @@ def evaluate_round(
 
 v1 回执的不可变输入 `coverage_status` 记录本轮主审的 `result.coverage.status`，并参与同键异文检测。`incomplete` 不计 clean；旧回执缺少字段时按 `unknown` 重算，也不计 clean。新回执显式的 `null` 表示原始审计没有报告覆盖状态，保留实时基础轮的规则（无剩余 P1 时可计 clean）。
 
-重放遇到 `unknown` 时，面向调用方的 `decision`（序列化为 `terminal_decision`）为 `coverage_evidence_incomplete`，不把重算结论冒充已归档结论。`coverage_evidence_gaps` 按轮保留 `run_id`、`run_attempt` 和只供审计的 `archived_decision`；`recomputed_decision` 与计数是按当前算法从不可变输入推导的结果，不受归档结论影响。证据齐全的重放和实时评估保持原返回形状。
+重放遇到 `unknown` 时，面向调用方的 `decision`（序列化为 `terminal_decision`）为 `coverage_evidence_incomplete`，不把重算结论冒充已归档结论。`coverage_evidence_gaps` 按轮保留 `run_id`、`run_attempt` 和只供审计的 `archived_decision`；`recomputed_decision` 与计数是按当前算法从不可变输入推导的结果，不受归档结论影响。轮次事件会携带覆盖是否允许计 clean 的事实，让下一轮可以用同一规则校验已有计数。证据齐全的重放和实时评估保持原返回形状。
 
 派生 state 最小字段为：`schema_version`、`epoch`、`clean_streak`、`eligible_rounds`、`unavailable_streak`、已消费 `processing_key`/`round_key` 集合的 digest、当前 terminal decision。逐条 finding 只存在于当轮 evidence receipt，不进入跨轮 lineage；gate-disposition receipt 只以当前 epoch + audit digest + exact finding id/key 消费。
 
