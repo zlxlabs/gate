@@ -240,9 +240,16 @@ def preflight(tmp_path, caller, monkeypatch, preflight_module):
     return measure
 
 
-@pytest.mark.parametrize("stage", ["body", "headers"])
-def test_compare_timeout_publishes_same_outputs_as_http_503(preflight, caller, stage):
-    rc, file, outputs, summary = preflight("timeout", f"{stage}-timeout")
+def test_body_read_timeout_publishes_same_outputs_as_http_503(preflight, caller):
+    _assert_timeout_outputs_match_http_503(preflight, caller, "body-timeout")
+
+
+def test_header_timeout_publishes_same_outputs_as_http_503(preflight, caller):
+    _assert_timeout_outputs_match_http_503(preflight, caller, "headers-timeout")
+
+
+def _assert_timeout_outputs_match_http_503(preflight, caller, mode):
+    rc, file, outputs, summary = preflight("timeout", mode)
     control_rc, control_file, control_outputs, control_summary = preflight("http503", "503")
     result, control = json.loads(file.read_bytes()), json.loads(control_file.read_bytes())
     assert rc == control_rc == 1
