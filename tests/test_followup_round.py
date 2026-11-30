@@ -512,6 +512,8 @@ def test_coverage_incomplete_round_never_increases_clean_streak():
     second = _clean_round(first.state, scope, run_id=2, coverage_status="incomplete")
     assert second.state.clean_streak == 0
     assert second.state.eligible_rounds == 2
+    third = _clean_round(second.state, scope, run_id=3, coverage_status="complete")
+    assert (third.decision, third.state.clean_streak, third.state.eligible_rounds) == ("collecting", 1, 3)
 
 
 def test_coverage_complete_round_still_counts_clean():

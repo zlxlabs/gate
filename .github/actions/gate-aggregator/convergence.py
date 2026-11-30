@@ -310,7 +310,7 @@ def _state_errors(state: ConvergenceState) -> list[str]:
             errors.append("event record identity/fingerprint is empty")
             continue
         fingerprint, verdict, p1_ids, effect = evidence
-        if not _nonempty_text(fingerprint) or not isinstance(verdict, str) or verdict not in PRIMARY_VERDICTS or not isinstance(p1_ids, tuple) or not isinstance(effect, str) or effect not in {"eligible", "unavailable", "terminal"}:
+        if not _nonempty_text(fingerprint) or not isinstance(verdict, str) or verdict not in PRIMARY_VERDICTS or not isinstance(p1_ids, tuple) or not isinstance(effect, str) or effect not in {"eligible", "eligible_coverage_gap", "unavailable", "terminal"}:
             errors.append("event record evidence is not canonical")
     if isinstance(state.processing_keys, tuple) and all(
         _valid_processing_key_tuple(key) for key in state.processing_keys
@@ -339,7 +339,7 @@ def _state_evidence_errors(state: ConvergenceState, policy: Policy) -> list[str]
             terminal = "manual_required" if unavailable >= policy.unavailable_budget else "collecting"
         else:
             eligible += 1
-            clean = clean + 1 if not p1_ids else 0
+            clean = clean + 1 if not p1_ids and effect == "eligible" else 0
             unavailable = 0
             terminal = "converged" if clean >= policy.clean_rounds else "manual_required" if eligible >= policy.max_rounds else "collecting"
     errors = []
@@ -365,8 +365,8 @@ def _state_with(
 ) -> ConvergenceState:
     new_processing = state.processing_keys if processing_keys is None else processing_keys
     new_round = state.round_keys if round_keys is None else round_keys
-    return ConvergenceState(
-        schema_version=state.schema_version,
+    return replace(
+        state,
         epoch=state.epoch if epoch is None else epoch,
         clean_streak=state.clean_streak if clean_streak is None else clean_streak,
         eligible_rounds=state.eligible_rounds if eligible_rounds is None else eligible_rounds,
@@ -780,6 +780,7 @@ def evaluate_round(
             no_op=False,
         )
 
+    effect = "eligible" if coverage_status in (None, "complete") else "eligible_coverage_gap"
     recorded = _record_event(
         working,
         processing_key=processing_key,
@@ -787,7 +788,7 @@ def evaluate_round(
         event_id=event_id,
         fingerprint=fingerprint,
         verdict=primary.verdict, p1_ids=primary.p1_ids,
-        effect="unavailable" if primary.verdict == "unavailable" else "eligible",
+        effect="unavailable" if primary.verdict == "unavailable" else effect,
     )
     if primary.verdict == "unavailable":
         unavailable = recorded.unavailable_streak + 1
@@ -809,7 +810,7 @@ def evaluate_round(
         )
 
     eligible = recorded.eligible_rounds + 1
-    streak = recorded.clean_streak + 1 if not remaining_p1_ids and coverage_status in (None, "complete") else 0
+    streak = recorded.clean_streak + 1 if not remaining_p1_ids and effect == "eligible" else 0
     # The threshold is deliberately checked before the eligible cap.
     if streak >= policy.clean_rounds:
         terminal = "converged"
@@ -1055,10 +1056,9 @@ def dedupe_receipts(receipts: Sequence[Receipt]) -> tuple[Receipt, ...]:
 def replay_receipts(*, scope: Scope, receipts: Sequence[Receipt]) -> ConvergenceState:
     """Recompute state from immutable receipts in deterministic producer order."""
 
-    validate_scope(scope)
+    state = initial_state(scope)
     if not isinstance(receipts, Sequence):
         raise ReceiptValidationError("receipts must be a Sequence")
-    state = initial_state(scope)
     epoch = state.epoch
     current: list[Receipt] = []
     for receipt in receipts:
