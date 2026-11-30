@@ -457,12 +457,9 @@ def _fetch_silo_terminal_history(
             target.unlink(missing_ok=True)
     return result
 
-def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, _ports: Any = None) -> Optional[list[int]]:
-    """Cheaply enumerate this PR's prior Actions runs so history reads can be
-    PR-targeted instead of repo-wide: the PR's head branch narrows the run
-    list, and the silo/GitHub artifact filters drop everything that is not a
-    gate terminal record. One page (newest first) is enough because
-    MAX_TARGETED_HISTORY_RUNS already caps the consumed set at 50.
+def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_run_id: int | None, _ports: Any = None) -> Optional[list[int]]:
+    """Use the current run in the bounded PR-branch listing to identify its
+    caller workflow. Only runs of that workflow can be terminal producers.
 
     Returns None instead of a partial list whenever the run list is known to
     be incomplete — the API reports more runs than this page holds
@@ -494,11 +491,19 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, _ports: A
         return None
     if not isinstance(total_count, int) and len(workflow_runs) >= 100:
         return None
-    run_ids = [
-        run["id"] for run in workflow_runs
-        if isinstance(run, dict) and _is_strict_int(run.get("id")) and run["id"] > 0
-    ]
-    unique_run_ids = list(dict.fromkeys(run_ids))
+    workflow_by_run: dict[int, int] = {}
+    for run in workflow_runs:
+        if not isinstance(run, dict) or not _is_strict_int(run.get("id")) or run["id"] <= 0:
+            raise ValueError("Actions run has an invalid id")
+        workflow_id = run.get("workflow_id")
+        if not _is_strict_int(workflow_id) or workflow_id <= 0:
+            raise ValueError("Actions run has an invalid workflow_id")
+        if workflow_by_run.setdefault(run["id"], workflow_id) != workflow_id:
+            raise ValueError("Actions run has conflicting workflow identities")
+    caller_id = workflow_by_run.get(current_run_id)
+    if caller_id is None:
+        raise ValueError("Current run caller workflow_id is unavailable")
+    unique_run_ids = [run_id for run_id, workflow_id in workflow_by_run.items() if workflow_id == caller_id]
     if len(unique_run_ids) > MAX_TARGETED_HISTORY_RUNS:
         return None
     return unique_run_ids
@@ -540,7 +545,7 @@ def _load_pr_convergence_history(
         budget.begin("HISTORY_RECONSTRUCTION")
         try:
             target_run_ids = _ports._pr_target_run_ids(
-                token=token, repository=repository, pr_number=pr_number,
+                token=token, repository=repository, pr_number=pr_number, current_run_id=current_run_id,
             )
         except _PublishBudgetExhausted:
             raise

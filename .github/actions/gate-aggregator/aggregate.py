@@ -588,8 +588,8 @@ def _fetch_silo_terminal_history(
     return _TERMINAL_HISTORY._fetch_silo_terminal_history(repository=repository, repository_id=repository_id, pr_number=pr_number, target_run_ids=target_run_ids, _ports=_terminal_history_ports())
 
 
-def _pr_target_run_ids(*, token: str, repository: str, pr_number: int) -> Optional[list[int]]:
-    return _TERMINAL_HISTORY._pr_target_run_ids(token=token, repository=repository, pr_number=pr_number, _ports=_terminal_history_ports())
+def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_run_id: int | None) -> Optional[list[int]]:
+    return _TERMINAL_HISTORY._pr_target_run_ids(token=token, repository=repository, pr_number=pr_number, current_run_id=current_run_id, _ports=_terminal_history_ports())
 
 
 def _load_pr_convergence_history(

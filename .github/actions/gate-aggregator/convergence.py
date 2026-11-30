@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1051,39 +1052,30 @@ def dedupe_receipts(receipts: Sequence[Receipt]) -> tuple[Receipt, ...]:
     return tuple(unique)
 
 
-def _replay_failure(scope: Scope, reason: str) -> ConvergenceState:
-    return _fail_closed_state(initial_state(scope), reason)
-
-
 def replay_receipts(*, scope: Scope, receipts: Sequence[Receipt]) -> ConvergenceState:
     """Recompute state from immutable receipts in deterministic producer order."""
 
     validate_scope(scope)
     if not isinstance(receipts, Sequence):
         raise ReceiptValidationError("receipts must be a Sequence")
-    epoch = derive_epoch(scope)
+    state = initial_state(scope)
+    epoch = state.epoch
     current: list[Receipt] = []
     for receipt in receipts:
         if not isinstance(receipt, Receipt):
-            return _replay_failure(scope, f"invalid receipt type: {type(receipt).__name__}")
+            return _fail_closed_state(state, f"invalid receipt type: {type(receipt).__name__}")
         # Validate the receipt against its own scope first.  A valid receipt
         # from an older generation is history, not input for this generation.
         try:
             validate_receipt(receipt, receipt.scope)
         except ReceiptValidationError as exc:
-            return _replay_failure(scope, str(exc))
-        if receipt.epoch != epoch or receipt.scope.as_dict() != scope.as_dict():
-            continue
-        try:
-            validate_receipt(receipt, scope)
-        except ReceiptValidationError as exc:
-            return _replay_failure(scope, str(exc))
-        current.append(receipt)
+            return _fail_closed_state(state, str(exc))
+        if receipt.epoch == epoch and receipt.scope.as_dict() == scope.as_dict():
+            current.append(receipt)
     try:
         ordered = dedupe_receipts(current)
     except ReceiptConflictError as exc:
-        return _replay_failure(scope, str(exc))
-    state = initial_state(scope)
+        return _fail_closed_state(state, str(exc))
     for receipt in ordered:
         primary = CanonicalPrimary(
             schema_version=SCHEMA_VERSION,
@@ -1108,4 +1100,7 @@ def replay_receipts(*, scope: Scope, receipts: Sequence[Receipt]) -> Convergence
         state = result.state
         if state.terminal_decision == "fail_closed":
             return state
-    return state
+    return replace(state, coverage_evidence_gaps=tuple(
+        (receipt.run_id, receipt.run_attempt, receipt.reported_decision)
+        for receipt in ordered if receipt.coverage_status == "unknown"
+    ))

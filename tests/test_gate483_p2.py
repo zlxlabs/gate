@@ -1,5 +1,6 @@
 """Issue #483: drive real CLI entry points and inspect their boundary payloads."""
 
+from dataclasses import replace
 import hashlib
 import io
 import json
@@ -8,6 +9,9 @@ import sys
 import urllib.request
 import zipfile
 
+import pytest
+
+from test_followup_round import FUP, PRODUCER_FIXTURE
 from test_gate_convergence_artifact import (
     AGG, AGGREGATE_PATH, CONV, ROOT, _producer_env, _scope, _scoped_audit,
 )
@@ -17,13 +21,16 @@ REPO = "example/fixture"
 SCOPE = _scope(head_sha="a" * 40, policy_digest="e" * 64, reusable_workflow_sha="f" * 40, tier="personal")
 OWNER = {"id": 7, "login": "fixture-bot"}
 API = f"https://api.github.com/repos/{REPO}"
+# Exact receipt bytes emitted by _produce(tmp_path, 100, coverage="complete")
+# with AGGREGATE_PATH in an archive of 8f2694a59dfdb115d50ca1cce7bcb56b73d6d534.
+LEGACY_RECEIPT = b'{"artifact_id":null,"artifact_name":"primary-audit-v2-123-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-100-1","audit_digest":"94f269c003b3f4c1ead5749b7c0221b8dc3ebf15ea6aa4cd2bffa79534e2362b","clean_streak":1,"decision":"converged","eligible_rounds":1,"epoch":"1b18a326730b121aa32c3593855c0c26363acc22347b7e618adf6c7c05299666","event_id":"164d80b9af4044e12768fe8e89bbd33e968493658d4761723476bd037f0b4c8b","p1_findings":[],"p1_ids":[],"processing_key":[123,42,100,1],"receipt_kind":"canonical_primary","round_key":["1b18a326730b121aa32c3593855c0c26363acc22347b7e618adf6c7c05299666",100,"94f269c003b3f4c1ead5749b7c0221b8dc3ebf15ea6aa4cd2bffa79534e2362b"],"run_attempt":1,"run_id":100,"schema_version":1,"scope":{"base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","caller_sha":"cccccccccccccccccccccccccccccccccccccccc","diff_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","policy_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","policy_version":"policy-v1","pr_number":42,"repository_id":123,"reusable_workflow_sha":"ffffffffffffffffffffffffffffffffffffffff","tier":"personal"},"source_attempt":1,"verdict":"pass"}'
 
 
-def _produce(tmp_path, run, *, fail=False, coverage=None):
+def _produce(tmp_path, run, *, fail=False, coverage=None, scope=SCOPE):
     work = tmp_path / str(run)
     audit_dir = work / "audit"
     audit_dir.mkdir(parents=True)
-    audit = _scoped_audit(SCOPE, run_id=run)
+    audit = _scoped_audit(scope, run_id=run)
     if coverage is not None:
         audit["result"]["coverage"] = {"status": coverage, "reasons": []}
     (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit))
@@ -32,9 +39,9 @@ def _produce(tmp_path, run, *, fail=False, coverage=None):
         "--quality-result", "failure" if fail else "success", "--caller-checks", "failed" if fail else "passed",
         "--preflight-result", "success", "--primary-result", "success", "--runner", "self",
         "--is-draft", "false", "--review-expected", "true", "--pr-author-json", '"fixture"',
-        "--repository", REPO, "--repository-id", "123", "--pr-number", "42", "--head-sha", SCOPE.head_sha,
+        "--repository", REPO, "--repository-id", "123", "--pr-number", "42", "--head-sha", scope.head_sha,
         "--run-id", str(run), "--run-attempt", "1", "--audit-source-attempt", "1",
-        "--audit-artifact-name", f"primary-audit-v2-123-{SCOPE.head_sha}-{run}-1", "--audit-dir", str(audit_dir),
+        "--audit-artifact-name", f"primary-audit-v2-123-{scope.head_sha}-{run}-1", "--audit-dir", str(audit_dir),
         "--terminal-path", str(terminal), "--convergence-receipt-path", str(receipt),
     ]
     result = subprocess.run(
@@ -87,7 +94,7 @@ def test_panel_patch_prefers_terminal_and_keeps_comment_only_row(monkeypatch, tm
     assert receipt["comment_body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
 
 
-def _replay(payload):
+def _unpack_receipt(payload):
     fields = dict(payload)
     fields["scope"] = CONV.Scope(**fields["scope"])
     fields["processing_key"] = CONV.ProcessingKey(*fields["processing_key"])
@@ -98,7 +105,11 @@ def _replay(payload):
         fields[f"reported_{name}"] = fields.pop(name)
     receipt = CONV.Receipt(**fields)
     CONV.validate_receipt(receipt, SCOPE)
-    state = CONV.replay_receipts(scope=SCOPE, receipts=[receipt])
+    return receipt
+
+
+def _replay(payload):
+    state = CONV.replay_receipts(scope=SCOPE, receipts=[_unpack_receipt(payload)])
     return state.decision, state.clean_streak
 
 
@@ -110,15 +121,37 @@ def test_receipt_replays_producer_coverage_not_reported_decision(tmp_path):
         assert _replay(payload) == expected
         assert payload["coverage_status"] == status
         assert _replay(dict(payload, decision="manual_required", clean_streak=999, eligible_rounds=999)) == expected
-    del payload["coverage_status"]  # Legacy shape of the otherwise clean receipt.
-    assert _replay(payload) == ("collecting", 0)
 
 
-def test_partial_silo_checks_missing_runs_before_publishing_shadow(monkeypatch, tmp_path):
-    _, old, _ = _produce(tmp_path, 100)
-    _, new, _ = _produce(tmp_path, 101)
-    argv, terminal, _ = _produce(tmp_path, 102)
-    artifact = f"gate-terminal-v1-123-{SCOPE.head_sha}"
+def test_legacy_receipt_preserves_archived_conclusion_separately_from_counts():
+    assert hashlib.sha256(LEGACY_RECEIPT).hexdigest() == "f242ccd1fc12b5df2ea77b9dfd9666799d7ac0a72c69717c01ad0db46cbb84c8"
+    payload = json.loads(LEGACY_RECEIPT)
+    assert "coverage_status" not in payload and payload["decision"] == "converged"
+    legacy = _unpack_receipt(payload)
+    replay = CONV.replay_receipts(scope=SCOPE, receipts=[legacy]).as_dict()
+    assert replay["terminal_decision"] == "coverage_evidence_incomplete"
+    assert replay["coverage_evidence_gaps"] == [{"run_id": 100, "run_attempt": 1, "archived_decision": "converged"}]
+    assert (replay["recomputed_decision"], replay["clean_streak"]) == ("collecting", 0)
+
+
+def test_legacy_receipt_never_adds_clean_to_later_round(tmp_path):
+    legacy = _unpack_receipt(json.loads(LEGACY_RECEIPT))
+    _, _, path = _produce(tmp_path, 101, coverage="complete")
+    current = _unpack_receipt(json.loads(path.read_bytes()))
+    for archived in (legacy, replace(legacy, reported_decision="manual_required", reported_clean_streak=999)):
+        replay = CONV.replay_receipts(scope=SCOPE, receipts=[current, archived])
+        assert (replay.clean_streak, replay.eligible_rounds) == (1, 2)
+        assert replay.decision == "coverage_evidence_incomplete"
+        assert replay.terminal_decision == "converged"  # Only the known clean round counts.
+
+
+@pytest.mark.parametrize("archive", ["complete", "missing", "github-only"])
+def test_gate_workflow_history_controls_terminal_and_followup(monkeypatch, tmp_path, capsys, archive):
+    carry_head = json.loads(PRODUCER_FIXTURE.read_bytes())["head_sha"]
+    prior_scope = replace(SCOPE, head_sha=carry_head)
+    prior = {run: _produce(tmp_path, run, scope=prior_scope)[1] for run in (100, 101, 102)}
+    argv, terminal, _ = _produce(tmp_path, 103)
+    artifact = f"gate-terminal-v1-123-{carry_head}"
     store = tmp_path / "silo.py"
     store.write_text('''from pathlib import Path
 import sys
@@ -139,28 +172,35 @@ else:
     monkeypatch.setenv("SILO_ENDPOINT", "fixture")
     monkeypatch.setenv("GITHUB_TOKEN", "fixture")
     bundle = io.BytesIO()
-    with zipfile.ZipFile(bundle, "w") as archive:
-        archive.writestr("gate-terminal.json", new.read_bytes())
-    queried = []
+    with zipfile.ZipFile(bundle, "w") as zipped:
+        zipped.writestr("gate-terminal.json", prior[101].read_bytes())
+    metadata_calls, queried = [], []
     download = "https://api.github.com/artifacts/101/zip"
-    github_has_101 = True
 
     def transport(request, timeout):
         path = request.full_url.removeprefix(API)
         if path == "/pulls/42":
+            metadata_calls.append("pull")
             return _response({"head": {"ref": "fixture"}})
         if path.startswith("/actions/runs?"):
-            return _response({"total_count": 3, "workflow_runs": [{"id": run} for run in (102, 101, 100)]})
+            metadata_calls.append("runs")
+            return _response({"total_count": 5, "workflow_runs": [
+                # Shape and workflow IDs from PR #490's real Actions listing;
+                # run IDs here match our local CLI-produced terminal fixtures.
+                {"id": 104, "workflow_id": 310062981, "path": ".github/workflows/ci.yml"},
+                *({"id": run, "workflow_id": 310062982, "path": ".github/workflows/gate.yml"}
+                  for run in (103, 102, 101, 100)),
+            ]})
         if path.startswith("/actions/artifacts?"):
             return _response({"artifacts": []})  # No dispositions.
         queried.append(path)
         if path == download:
             return io.BytesIO(bundle.getvalue())
-        if path == "/actions/runs/101/artifacts" and github_has_101:
+        if path == "/actions/runs/101/artifacts" and archive == "github-only":
             return _response({"artifacts": [{
                 "name": f"{artifact}-101-1", "expired": False, "archive_download_url": download,
             }]})
-        assert path in ("/actions/runs/101/artifacts", "/actions/runs/102/artifacts")
+        assert path in tuple(f"/actions/runs/{run}/artifacts" for run in (101, 103, 104))
         return _response({"artifacts": []})
 
     def put(run, source):
@@ -171,20 +211,37 @@ else:
     monkeypatch.setattr(urllib.request, "urlopen", transport)
     # Artifact downloads use a separate opener to keep auth off redirects.
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, request, timeout: transport(request, timeout))
-    put(100, old)
-    for github_has_101 in (True, False):
-        queried.clear()
-        assert AGG.main(argv) == 0
-        shadow = json.loads(terminal.read_bytes())["convergence_shadow"]
-        assert shadow["history_status"] == "history_unavailable" and "eligible_rounds" not in shadow
-        assert queried == ["/actions/runs/102/artifacts", "/actions/runs/101/artifacts"] + ([download] if github_has_101 else [])
-        assert json.loads(AGG._terminal_history_cache_path(terminal).read_bytes())["incomplete_reasons"]
-    put(101, new)
-    queried.clear()
+    for run, source in prior.items():
+        if run != 101 or archive == "complete":
+            put(run, source)
+    expected_queries = ["/actions/runs/103/artifacts"]
+    if archive != "complete":
+        expected_queries.append("/actions/runs/101/artifacts")
+    if archive == "github-only":
+        expected_queries.append(download)
+
     assert AGG.main(argv) == 0
     shadow = json.loads(terminal.read_bytes())["convergence_shadow"]
-    assert (shadow["history_status"], shadow["eligible_rounds"]) == ("available", 3)
-    assert queried == ["/actions/runs/102/artifacts"]  # Current run has not uploaded yet.
+    sidecar = json.loads(AGG._terminal_history_cache_path(terminal).read_bytes())
+    assert metadata_calls == ["pull", "runs"]
+    if archive == "complete":
+        assert (shadow["history_status"], shadow["eligible_rounds"]) == ("available", 4)
+        assert not sidecar["incomplete_reasons"]
+        expected_action = f"action=enable prev_head_sha={carry_head}"
+    else:
+        assert shadow["history_status"] == "history_unavailable" and "eligible_rounds" not in shadow
+        assert sidecar["incomplete_reasons"]
+        expected_action = "action=skip reason=history_unavailable"
+
+    capsys.readouterr()
+    assert FUP.main([
+        "--repository", REPO, "--repository-id", "123", "--pr-number", "42",
+        "--run-id", "103", "--tier", "personal", "--head-sha", SCOPE.head_sha,
+        "--previous-json", str(PRODUCER_FIXTURE),
+    ]) == 0
+    assert capsys.readouterr().out.strip() == expected_action
+    assert queried == expected_queries * 2  # Same candidates in both consumers; never independent CI.
+    assert metadata_calls == ["pull", "runs"] * 2
 
 
 def test_retention_cli_accepts_only_positive_integer_before_yaml_comment(tmp_path):
