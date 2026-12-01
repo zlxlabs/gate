@@ -60,7 +60,7 @@ def _install_fake_silo_exec(cwd: Path):
     fake.write_text(
         "#!/bin/bash\n"
         "set -euo pipefail\n"
-        f'printf \'%s\\n\' "$*" >> "{args_log}"\n'
+        f'printf \'%s\\n\' "$@" >> "{args_log}"\n'
         'dir=""\n'
         'while [ $# -gt 0 ]; do\n'
         '  case "$1" in\n'
@@ -78,7 +78,7 @@ def _install_fake_silo_exec(cwd: Path):
 
 def _run_archive(tmp_path: Path, files: dict[str, bytes], *, broken_scrub: bool = False):
     evidence_dir = tmp_path / "evidence"
-    evidence_dir.mkdir()
+    evidence_dir.mkdir(exist_ok=True)
     for relative, payload in files.items():
         target = evidence_dir / relative
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +149,60 @@ def test_clean_files_upload_byte_identical(tmp_path):
     assert called
     assert "raw-evidence-scrubbed categories=none files=0/2" in result.stdout
     assert uploaded == original
+    assert after == original
+
+
+def test_sol_scratch_clones_are_not_staged(tmp_path):
+    # Match the cancelled SOL producer layout; Git itself emits the checkout and binary index.
+    slug = "zlxlabs__example.repo-pr123"
+    sol = f"sol-verify/{slug}"
+    replay = f"{sol}/replay/{slug}"
+    verifier = f"{sol}/verifier-session"
+    clone_paths = (f"{sol}/origin", f"{replay}/scratch-clone", f"{verifier}/scratch-clone")
+    source = tmp_path / "local-repo"
+    git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull}
+    subprocess.run(["git", "init", "-q", str(source)], env=git_env, check=True)
+    (source / "checkout.txt").write_bytes(b"temporary working tree\n")
+    subprocess.run(["git", "add", "checkout.txt"], cwd=source, env=git_env, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com",
+         "commit", "-qm", "fixture"],
+        cwd=source, env=git_env, check=True,
+    )
+    for relative in clone_paths:
+        dest = tmp_path / "evidence" / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", str(source), str(dest)], env=git_env, check=True)
+
+    diff = f"{verifier}/session-A/evidence/review-primary-sol/diff.patch"
+    files = {
+        diff: TOKEN_HUNK,
+        f"{verifier}/session-A/audit.json": b'{"ok": true}\n',
+        f"{replay}/session-A/metrics.json": b'{"seconds": 1}\n',
+        f"{sol}/origin-notes/audit.json": b'{}\n',
+        f"{sol}/replay/zlxlabs__other-pr123/scratch-clone/notes.txt": b"different replay\n",
+        f"nested/{sol}/origin/notes.txt": b"not at evidence root\n",
+        "sol-verify/notes/origin/notes.txt": b"outside a PR directory\n",
+        f"{replay}/session-A/scratch-clone/notes.txt": b"different depth\n",
+        "unrelated/.git/notes.txt": b"not a SOL clone\n",
+    }
+    result, uploaded, called, original, after, args_log = _run_archive(tmp_path, files)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "reason=non_utf8_file" not in result.stdout + result.stderr
+    assert called
+    args = args_log.read_text(encoding="utf-8").splitlines()
+    staged = Path(args[args.index("--dir") + 1])
+    assert staged.parent == tmp_path and staged.name.startswith("primary-raw-evidence.")
+    assert not staged.exists(), "the shell must clean up the staging directory"
+    for relative in clone_paths:
+        assert original[f"{relative}/.git/index"].startswith(b"DIRC")
+        assert original[f"{relative}/checkout.txt"] == b"temporary working tree\n"
+    assert uploaded.pop(diff) == (
+        b"diff --git a/x b/x\n"
+        b"@@ -10,7 +10,7 @@ [REDACTED:TOKEN]\n"
+        b"+added line\n"
+    )
+    assert uploaded == {path: data for path, data in files.items() if path != diff}
     assert after == original
 
 

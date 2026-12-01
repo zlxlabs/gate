@@ -2120,12 +2120,36 @@ jobs:
           chmod 700 "$scrubbed_dir"
           if python3 - "$evidence_dir" "$scrubbed_dir" <<'PY'
           import importlib.util
+          import re
           import sys
           from pathlib import Path
 
           evidence_dir = Path(sys.argv[1])
           scrubbed_dir = Path(sys.argv[2])
-          evidence_files = sorted(path for path in evidence_dir.rglob("*") if path.is_file())
+          evidence_files = []
+          pending_dirs = [evidence_dir]
+          while pending_dirs:
+              directory = pending_dirs.pop()
+              parts = directory.relative_to(evidence_dir).parts
+              excluded = None
+              # SOL uses the same escaped repository and PR slug for replay.
+              if (
+                  len(parts) >= 2
+                  and parts[0] == "sol-verify"
+                  and re.fullmatch(r"[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+-pr[0-9]+", parts[1])
+              ):
+                  excluded = {
+                      (): "origin",
+                      ("replay", parts[1]): "scratch-clone",
+                      ("verifier-session",): "scratch-clone",
+                  }.get(parts[2:])
+              for path in directory.iterdir():
+                  if path.is_dir():
+                      if path.name != excluded and not path.is_symlink():
+                          pending_dirs.append(path)
+                  elif path.is_file():
+                      evidence_files.append(path)
+          evidence_files.sort()
           scrub_path = Path("_gate-silo-src/scripts/scrub_outbound.py")
           try:
               spec = importlib.util.spec_from_file_location("gate_scrub_outbound", scrub_path)
