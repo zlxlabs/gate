@@ -551,9 +551,11 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
         or not _is_strict_int(run.get("run_attempt")) or run["run_attempt"] <= 0
     ):
         return False
-    # gate-v2.yml's always() job condition skips only converted_to_draft.
-    # A rerun cannot excuse a missing artifact from an earlier attempt.
-    names = {"gate", "gate (draft)", "gate / gate", "gate / gate (draft)"}
+    # On converted_to_draft, .github/workflows/gate-v2.yml names the skipped
+    # gate "gate (draft)" and skips both quality and primary. A rerun cannot
+    # excuse a missing artifact from an earlier attempt.
+    draft_gate_names = {"gate (draft)", "gate / gate (draft)"}
+    prerequisite_names = {"quality", "gate / quality", "primary", "gate / primary"}
     for attempt in range(1, run["run_attempt"] + 1):
         payload = _ports._github_json(token=token, url=f"{url}/attempts/{attempt}/jobs?per_page=100")
         jobs = payload.get("jobs") if isinstance(payload, dict) else None
@@ -567,8 +569,13 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
             )
         ):
             return False
-        gate = [job for job in jobs if job.get("name") in names]
+        gate = [job for job in jobs if job.get("name") in draft_gate_names]
         if len(gate) != 1 or gate[0].get("status") != "completed" or gate[0].get("conclusion") != "skipped":
+            return False
+        if any(
+            job.get("status") != "completed" or job.get("conclusion") != "skipped"
+            for job in jobs if job.get("name") in prerequisite_names
+        ):
             return False
     return True
 

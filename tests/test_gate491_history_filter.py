@@ -97,7 +97,7 @@ def test_history_requires_unambiguous_same_repo_other_pr(load_history, kind):
     assert load_history(partial)[2].incomplete_reasons[0].startswith("history truncated:")
 
 
-@pytest.mark.parametrize("name", ["gate", "gate (draft)", "gate / gate (draft)"])
+@pytest.mark.parametrize("name", ["gate (draft)", "gate / gate (draft)"])
 def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, name):
     routes = _routes(_run(CURRENT), _run(501, _association(PR)))
     run_url = f"{RUNS}/501"
@@ -113,7 +113,7 @@ def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, n
         _jobs(501, conclusion="failure"), _jobs(501, status="in_progress"),
         _jobs(501, name="gate / primary"), _jobs(501, run_attempt=2), _jobs(502),
         {**_jobs(501), "total_count": 2}, {"jobs": _jobs(501)["jobs"]}, {"total_count": 0, "jobs": []},
-        {"total_count": 2, "jobs": [*_jobs(501)["jobs"], *_jobs(501, name="gate")["jobs"]]},
+        {"total_count": 2, "jobs": [*_jobs(501)["jobs"], *_jobs(501, name="gate (draft)")["jobs"]]},
         HTTPError(jobs_url, 404, "not found", None, None),
         HTTPError(jobs_url, 503, "unavailable", None, None),
     ):
@@ -121,10 +121,38 @@ def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, n
         assert (status, history.target_run_ids) == ("history_unavailable", (CURRENT, 501)), bad
     for conclusion in ("cancelled", "failure"):
         assert load_history({**routes, run_url: {**routes[run_url], "conclusion": conclusion}})[0] == "history_unavailable"
+    skipped_jobs = [
+        _jobs(501, attempt=2, name=job_name)["jobs"][0] for job_name in (name, "quality", "gate / primary")
+    ]
     rerun = {**routes, run_url: {**routes[run_url], "run_attempt": 2},
-             f"{run_url}/attempts/2/jobs?per_page=100": _jobs(501, attempt=2)}
+             f"{run_url}/attempts/2/jobs?per_page=100": {"total_count": len(skipped_jobs), "jobs": skipped_jobs}}
     assert load_history(rerun)[0] == "available"
     assert load_history({**rerun, jobs_url: _jobs(501, conclusion="success")})[0] == "history_unavailable"
+
+
+@pytest.mark.parametrize("gate_name, prerequisite, status, conclusion", [
+    ("gate", None, "completed", "skipped"),
+    ("gate / gate", None, "completed", "skipped"),
+    *(("gate (draft)", job_name, status, conclusion)
+      for job_name in ("quality", "gate / quality", "primary", "gate / primary")
+      for status, conclusion in (("completed", "success"), ("completed", "failure"),
+                                 ("completed", "cancelled"), ("in_progress", "skipped"))),
+])
+def test_inconsistent_draft_jobs_keep_history_unavailable(
+    load_history, capsys, gate_name, prerequisite, status, conclusion,
+):
+    routes = _routes(_run(CURRENT), _run(501, _association(PR)))
+    run_url = f"{RUNS}/501"
+    routes[run_url] = {"id": 501, "event": "pull_request", "status": "completed",
+                       "conclusion": "success", "run_attempt": 1}
+    jobs = _jobs(501, name=gate_name)["jobs"]
+    if prerequisite is not None:
+        jobs.extend(_jobs(501, name=prerequisite, status=status, conclusion=conclusion)["jobs"])
+    routes[f"{run_url}/attempts/1/jobs?per_page=100"] = {"total_count": len(jobs), "jobs": jobs}
+
+    result, ids, history = load_history(routes)
+    assert (result, ids, history.target_run_ids) == ("history_unavailable", (), (CURRENT, 501))
+    assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=github_history_incomplete" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("result,quality,exit_code", [("pass", "success", 0), ("fail", "failure", 1)])
