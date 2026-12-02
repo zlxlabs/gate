@@ -5,10 +5,15 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
 
 
 DEPENDENCY_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+ANSI_CSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 PYTEST_SPAWN_ERROR = re.compile(rb"(?:error: )?Failed to spawn: (?:`pytest`|pytest)")
 
 
@@ -26,7 +31,16 @@ def declares_pytest(requirements):
     return False
 
 
-def pytest_declarations(pyproject):
+def pytest_declarations():
+    if tomllib is None:
+        return False, []
+    try:
+        with Path("pyproject.toml").open("rb") as config:
+            pyproject = tomllib.load(config)
+    except (FileNotFoundError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        # Let uv report missing/syntactically invalid project metadata itself.
+        return False, []
+
     project = pyproject.get("project", {})
     groups = pyproject.get("dependency-groups", {})
     tool = pyproject.get("tool", {})
@@ -53,13 +67,13 @@ def pytest_declarations(pyproject):
         return False, []
 
     groups = {normalize_name(name): requirements for name, requirements in groups.items()}
-    default_groups = uv.get("default-groups")
+    default_groups = uv.get("default-groups", ["dev"])
     if default_groups == "all":
         pending = list(groups)
     elif isinstance(default_groups, list) and all(isinstance(name, str) for name in default_groups):
         pending = [normalize_name(name) for name in default_groups]
     else:
-        pending = ["dev"]
+        return False, []
 
     base_declares_pytest = declares_pytest(dependencies)
     visited = set()
@@ -87,14 +101,7 @@ def main():
     parser.add_argument("--junitxml", required=True)
     args = parser.parse_args()
 
-    try:
-        with Path("pyproject.toml").open("rb") as config:
-            pyproject = tomllib.load(config)
-    except (FileNotFoundError, tomllib.TOMLDecodeError, UnicodeDecodeError):
-        # Let uv report missing/syntactically invalid project metadata itself.
-        pyproject = {}
-
-    base_declares_pytest, extras = pytest_declarations(pyproject)
+    base_declares_pytest, extras = pytest_declarations()
     command = ["uv", "run"]
     if Path("uv.lock").is_file():
         command.append("--frozen")
@@ -104,8 +111,8 @@ def main():
 
     result = subprocess.run(command, stderr=subprocess.PIPE)
     sys.stderr.buffer.write(result.stderr)
-    if result.returncode and any(
-        PYTEST_SPAWN_ERROR.fullmatch(line) for line in result.stderr.splitlines()
+    if result.returncode and not Path(args.junitxml).is_file() and any(
+        PYTEST_SPAWN_ERROR.fullmatch(ANSI_CSI.sub(b"", line)) for line in result.stderr.splitlines()
     ):
         if not result.stderr.endswith(b"\n"):
             sys.stderr.buffer.write(b"\n")

@@ -18,6 +18,8 @@ from test_gate_v2_contract import (
 HELPER = REPO_ROOT / "scripts" / "legacy_python_pytest.py"
 STDOUT = b"uv test output\n"
 SPAWN_ERROR = b"error: Failed to spawn: `pytest`\n  Caused by: No such file or directory (os error 2)\n"
+COLORED_SPAWN_ERROR = b"\x1b[1;31merror\x1b[0m: Failed to spawn: \x1b[1m`pytest`\x1b[0m\n"
+JUNIT_XML = b"<testsuite/>\n"
 DEV_EXTRA = '[project.optional-dependencies]\ndev = ["PyTeSt[testing]>=7; python_version >= \'3.11\'"]\n'
 QA_GROUP_WITH_DEV_EXTRA = '[dependency-groups]\nqa = ["pytest"]\n' + DEV_EXTRA
 INVALID_FIELDS = b"error: invalid pyproject.toml field\n"
@@ -42,6 +44,8 @@ def uv_stub(tmp_path):
         "sys.stdout.buffer.flush()\n"
         "sys.stderr.buffer.write(Path('uv-stderr').read_bytes())\n"
         "sys.stderr.buffer.flush()\n"
+        "if os.environ.get('UV_STUB_WRITE_JUNIT') == '1':\n"
+        f"    Path(sys.argv[-1].removeprefix('--junitxml=')).write_bytes({JUNIT_XML!r})\n"
         "status = int(os.environ['UV_STUB_STATUS'])\n"
         "if status < 0:\n"
         "    os.kill(os.getpid(), -status)\n"
@@ -65,9 +69,9 @@ def uv_stub(tmp_path):
         pytest.param('[dependency-groups]\ndev = ["pytest"]\n' + DEV_EXTRA + '[tool.uv]\ndefault-groups = []\n',
                      False, 0, b"", True, None, id="no-default-groups"),
         pytest.param(QA_GROUP_WITH_DEV_EXTRA + '[tool.uv]\ndefault-groups = ["qa", 42]\n',
-                     False, 2, INVALID_FIELDS, True, None, id="invalid-default-groups-ignore-qa"),
-        pytest.param('[dependency-groups]\ndev = ["pytest"]\n' + DEV_EXTRA + '[tool.uv]\ndefault-groups = 42\n',
-                     False, 2, INVALID_FIELDS, False, None, id="invalid-default-groups-activate-dev"),
+                     False, 2, INVALID_FIELDS, False, None, id="invalid-default-groups-list"),
+        pytest.param(DEV_EXTRA + '[tool.uv]\ndefault-groups = 42\n',
+                     False, 2, INVALID_FIELDS, False, None, id="invalid-default-groups-scalar"),
         pytest.param('[dependency-groups]\ndev = [{include-group = "base"}]\n'
                      'base = [{include-group = "qa"}]\nqa = ["pytest"]\n' + DEV_EXTRA,
                      False, 0, b"", False, None, id="default-group-transitive-include"),
@@ -85,6 +89,9 @@ def uv_stub(tmp_path):
                      False, 2, b"error: Failed to spawn: pytest\n", False, b"not-declared extras=none", id="not-declared"),
         pytest.param('[project]\n', False, 3, b"error: Failed to spawn: `pytest`",
                      False, b"not-declared extras=none", id="spawn-no-trailing-newline"),
+        pytest.param('[project]\n', False, 2, COLORED_SPAWN_ERROR,
+                     False, b"not-declared extras=none", id="spawn-colored-stderr"),
+        pytest.param('[project]\n', False, 0, SPAWN_ERROR, False, None, id="spawn-text-with-success"),
         pytest.param(DEV_EXTRA, False, 1, b"FileNotFoundError: [Errno 2] No such file or directory: 'pytest'\n",
                      True, None, id="pytest-child-file-not-found"),
         pytest.param(DEV_EXTRA, False, 2, b"error: Failed to spawn: foo (pytest)\n",
@@ -145,6 +152,42 @@ def test_legacy_pytest_uv_command_and_diagnostic(tmp_path, uv_stub, pyproject, l
     assert json.loads((tmp_path / "uv-argv.json").read_bytes()) == [
         "run", *flags, "pytest", "-q", f"--junitxml={junit}",
     ]
+
+
+def test_legacy_pytest_without_tomllib_uses_default_uv_command(tmp_path, uv_stub):
+    (tmp_path / "pyproject.toml").write_text(DEV_EXTRA, encoding="utf-8")
+    (tmp_path / "uv.lock").touch()
+    (tmp_path / "uv-stderr").write_bytes(b"")
+    junit = tmp_path / "test results.xml"
+    # Reproduce the import failure before the helper starts, even under Python 3.12.
+    launch = 'import runpy, sys; sys.modules["tomllib"] = None; runpy.run_path(sys.argv.pop(1), run_name="__main__")'
+
+    result = subprocess.run(
+        [sys.executable, "-c", launch, str(HELPER), "--junitxml", str(junit)],
+        cwd=tmp_path, env={**uv_stub, "UV_STUB_STATUS": "0"},
+        capture_output=True, timeout=15,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == b""
+    assert json.loads((tmp_path / "uv-argv.json").read_bytes()) == [
+        "run", "--frozen", "pytest", "-q", f"--junitxml={junit}",
+    ]
+
+
+def test_legacy_pytest_spawn_text_is_not_a_missing_pytest_if_junit_was_written(tmp_path, uv_stub):
+    (tmp_path / "uv-stderr").write_bytes(SPAWN_ERROR)
+    junit = tmp_path / "test results.xml"
+
+    result = subprocess.run(
+        [sys.executable, str(HELPER), "--junitxml", str(junit)],
+        cwd=tmp_path, env={**uv_stub, "UV_STUB_STATUS": "1", "UV_STUB_WRITE_JUNIT": "1"},
+        capture_output=True, timeout=15,
+    )
+
+    assert junit.read_bytes() == JUNIT_XML
+    assert result.returncode == 1, result.stderr
+    assert result.stderr == SPAWN_ERROR
 
 
 @pytest.mark.parametrize("uv_status,termination,signal_number,exit_code", [
