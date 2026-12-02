@@ -90,6 +90,12 @@ def test_history_requires_unambiguous_same_repo_other_pr(load_history, kind):
     expected = ("available", (CURRENT,)) if kind == "other" else ("history_unavailable", (CURRENT, 501))
     assert (status, history.target_run_ids) == expected
 
+    capped = _routes(_run(CURRENT), *(_run(600 + n, _association(PR + 1)) for n in range(50)))
+    assert load_history(capped)[2].incomplete_reasons[0].startswith("history truncated:")
+    partial = _routes(_run(CURRENT), other)
+    partial[LIST]["total_count"] = 3
+    assert load_history(partial)[2].incomplete_reasons[0].startswith("history truncated:")
+
 
 @pytest.mark.parametrize("name", ["gate", "gate (draft)", "gate / gate (draft)"])
 def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, name):
@@ -106,7 +112,8 @@ def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, n
         _jobs(501, conclusion="success"), _jobs(501, conclusion="cancelled"),
         _jobs(501, conclusion="failure"), _jobs(501, status="in_progress"),
         _jobs(501, name="gate / primary"), _jobs(501, run_attempt=2), _jobs(502),
-        {**_jobs(501), "total_count": 2}, {"total_count": 0, "jobs": []},
+        {**_jobs(501), "total_count": 2}, {"jobs": _jobs(501)["jobs"]}, {"total_count": 0, "jobs": []},
+        {"total_count": 2, "jobs": [*_jobs(501)["jobs"], *_jobs(501, name="gate")["jobs"]]},
         HTTPError(jobs_url, 404, "not found", None, None),
         HTTPError(jobs_url, 503, "unavailable", None, None),
     ):
@@ -166,6 +173,7 @@ else:
         proc = subprocess.run(
             [sys.executable, str(MODULE_PATH), *_cli_args(
                 audit_dir, tmp_path / "summary.md", identity=identity, quality_result=quality_result,
+                caller_checks="failed" if quality_result == "failure" else None,
             )], capture_output=True, text=True, timeout=30,
         )
         assert proc.returncode == expected_exit, proc.stdout + proc.stderr
