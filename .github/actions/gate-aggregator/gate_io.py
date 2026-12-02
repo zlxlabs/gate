@@ -224,7 +224,8 @@ def _fetch_github_disposition_receipts(
             and row.get("expired") is not True
         )
         if len(rows) < 100 or page == MAX_REPO_WIDE_HISTORY_PAGES:
-            if total != seen and (len(rows) == 100 or total is not None and total > seen):
+            reached_tail = total == seen if total is not None else len(rows) < 100
+            if not reached_tail:
                 issues.append(_disposition_scan_issue("github", "pagination_unconfirmed"))
             break
 

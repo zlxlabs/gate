@@ -46,7 +46,7 @@ def test_silo_truncated_cli_publishes_neither_keys_nor_files(tmp_path, scan_s3, 
         assert proc.returncode == 1 and proc.stdout == ""
         assert "truncated Silo listing has no continuation token" in proc.stderr
         assert [parse_qs(urlsplit(req["path"]).query) for req in server.received] == [
-            {"list-type": ["2"], "prefix": ["d30/123/"]},
+            {"encoding-type": ["url"], "list-type": ["2"], "prefix": ["d30/123/"]},
         ]
         assert not list(tmp_path.iterdir())
 
