@@ -19,7 +19,7 @@ from typing import Any, Optional
 GATE_ROOT = Path(__file__).resolve().parents[3]
 
 from gate_aggregate_models import (
-    ACTIONS_BOT_ID, ACTIONS_BOT_LOGIN, DISPOSITION_ARTIFACT_PREFIX,
+    ACTIONS_BOT_ID, ACTIONS_BOT_LOGIN, DISPOSITION_ARTIFACT_PREFIX, DispositionScan,
     GITHUB_API_TIMEOUT_SECONDS, MAX_REPO_WIDE_HISTORY_PAGES,
     SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_DISPOSITION_TIER,
     _ACTIVE_PUBLISH_BUDGET, _PublishBudgetExhausted, _is_strict_int,
@@ -187,61 +187,74 @@ def _read_disposition_zip(raw: bytes, _ports: Any = None) -> dict[str, Any]:
         raise ValueError("disposition receipt payload must be a JSON object")
     return payload
 
+def _disposition_scan_issue(source: str, reason: str, error: Exception | None = None) -> str:
+    issue = f"{source}:{reason}"
+    category = type(error).__name__ if error is not None else "none"
+    print(f"::warning::Disposition receipt scan incomplete reason={issue} error={category}")
+    return issue
+
 def _fetch_github_disposition_receipts(
     *, token: str, repository: str, repository_id: int, pr_number: int,
-    _ports: Any = None) -> tuple[Any, ...]:
-    """Bounded same-repo GitHub artifact scan; errors fail-open to an empty tuple."""
-
+    _ports: Any = None) -> DispositionScan:
+    """Scan at most five pages without treating a partial listing as exhaustive."""
     artifacts: list[dict[str, Any]] = []
-    page = 1
-    try:
-        while page <= MAX_REPO_WIDE_HISTORY_PAGES:
+    issues: list[str] = []
+    seen = 0
+    for page in range(1, MAX_REPO_WIDE_HISTORY_PAGES + 1):
+        try:
             payload = _ports._github_json(
                 token=token,
-                url=(
-                    f"https://api.github.com/repos/{repository}/actions/artifacts"
-                    f"?per_page=100&page={page}"
-                ),
+                url=f"https://api.github.com/repos/{repository}/actions/artifacts?per_page=100&page={page}",
             )
-            if not isinstance(payload, dict) or not isinstance(payload.get("artifacts"), list):
-                print("::warning::Disposition receipt scan returned an invalid artifact list; claims were not recorded.")
-                return ()
-            page_artifacts = payload["artifacts"]
-            artifacts.extend(
-                artifact for artifact in page_artifacts
-                if isinstance(artifact, dict)
-                and isinstance(artifact.get("name"), str)
-                and artifact["name"].startswith(DISPOSITION_ARTIFACT_PREFIX)
-                and artifact.get("expired") is not True
-            )
-            if len(page_artifacts) < 100:
-                break
-            page += 1
-    except Exception as exc:
-        print(f"::warning::Disposition receipt scan failed; claims were not recorded ({type(exc).__name__}).")
-        return ()
+        except Exception as exc:
+            issues.append(_disposition_scan_issue("github", "list_failed", exc))
+            break
+        rows = payload.get("artifacts") if isinstance(payload, dict) else None
+        total = payload.get("total_count") if isinstance(payload, dict) else None
+        if (
+            not isinstance(rows, list) or len(rows) > 100
+            or any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows)
+            or (total is not None and (not _is_strict_int(total) or total < 0))
+        ):
+            issues.append(_disposition_scan_issue("github", "invalid_list"))
+            break
+        seen += len(rows)
+        artifacts.extend(
+            row for row in rows if row["name"].startswith(DISPOSITION_ARTIFACT_PREFIX)
+            and row.get("expired") is not True
+        )
+        if len(rows) < 100 or page == MAX_REPO_WIDE_HISTORY_PAGES:
+            reached_tail = total == seen if total is not None else len(rows) < 100
+            if not reached_tail:
+                issues.append(_disposition_scan_issue("github", "pagination_unconfirmed"))
+            break
 
     receipts: list[Any] = []
-    artifact_warning_reported = False
+    read_issue = None
     for artifact in artifacts:
         archive_url = artifact.get("archive_download_url")
-        if not isinstance(archive_url, str) or not archive_url:
-            if not artifact_warning_reported:
-                print("::warning::Disposition receipt artifact has no archive URL; claims were not recorded.")
-                artifact_warning_reported = True
+        try:
+            if not isinstance(archive_url, str) or not archive_url.strip():
+                raise ValueError("missing archive URL")
+            raw = _ports._download_terminal_zip(token=token, url=archive_url)
+        except Exception as exc:
+            if read_issue is None:
+                read_issue = _disposition_scan_issue("github", "artifact_read_failed", exc)
             continue
         try:
-            payload = _ports._read_disposition_zip(_ports._download_terminal_zip(token=token, url=archive_url))
-            receipt = _CONVERGENCE.parse_disposition_receipt(payload)
+            receipt = _CONVERGENCE.parse_disposition_receipt(_ports._read_disposition_zip(raw))
+        except (ValueError, _CONVERGENCE.ReceiptValidationError):
+            # Successfully read but not compliant: not a missing receipt.
+            continue
         except Exception as exc:
-            if not artifact_warning_reported:
-                print(f"::warning::Disposition receipt artifact could not be recorded ({type(exc).__name__}).")
-                artifact_warning_reported = True
+            if read_issue is None:
+                read_issue = _disposition_scan_issue("github", "artifact_read_failed", exc)
             continue
-        if receipt.pr_number != pr_number or receipt.repository_id != str(repository_id):
-            continue
-        receipts.append(receipt)
-    return tuple(receipts)
+        if receipt.pr_number == pr_number and receipt.repository_id == str(repository_id):
+            receipts.append(receipt)
+    if read_issue is not None:
+        issues.append(read_issue)
+    return DispositionScan(tuple(receipts), tuple(issues))
 
 def _silo_configured(_ports: Any = None) -> bool:
     return bool((os.environ.get("SILO_ENDPOINT") or "").strip())
@@ -280,35 +293,21 @@ def _silo_objects_under(prefix: str, timeout_s: float, _ports: Any = None) -> li
             objects.append((key, path.read_bytes()))
         return objects
 
-def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int, _ports: Any = None) -> tuple[Any, ...]:
+def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int, _ports: Any = None) -> DispositionScan:
     prefix = f"{SILO_DISPOSITION_TIER}/{repository_id}/{DISPOSITION_ARTIFACT_PREFIX}"
     try:
         objects = _ports._silo_objects_under(prefix, SILO_CLI_CALL_TIMEOUT_SECONDS)
     except Exception as exc:
-        print(
-            f"::warning::Silo disposition receipt scan failed; "
-            f"claims from Silo were not recorded ({type(exc).__name__})."
-        )
-        return ()
+        return DispositionScan(issues=(_disposition_scan_issue("silo", "list_or_download_failed", exc),))
     receipts: list[Any] = []
-    artifact_warning_reported = False
-    for key, raw in objects:
+    for _, raw in objects:
         try:
-            payload = json.loads(raw)
-            if not isinstance(payload, dict):
-                raise ValueError("disposition receipt payload must be a JSON object")
-            receipt = _CONVERGENCE.parse_disposition_receipt(payload)
-        except Exception as exc:
-            if not artifact_warning_reported:
-                print(
-                    f"::warning::Silo disposition receipt object could not be recorded ({type(exc).__name__})."
-                )
-                artifact_warning_reported = True
+            receipt = _CONVERGENCE.parse_disposition_receipt(json.loads(raw))
+        except (ValueError, _CONVERGENCE.ReceiptValidationError):
             continue
-        if receipt.pr_number != pr_number or receipt.repository_id != str(repository_id):
-            continue
-        receipts.append(receipt)
-    return tuple(receipts)
+        if receipt.pr_number == pr_number and receipt.repository_id == str(repository_id):
+            receipts.append(receipt)
+    return DispositionScan(tuple(receipts))
 
 def _receipt_merge_key(receipt: Any, _ports: Any = None) -> str:
     return _CONVERGENCE.disposition_receipt_artifact_name(receipt)
@@ -323,13 +322,14 @@ def _merge_disposition_receipts(github: tuple[Any, ...], silo: tuple[Any, ...], 
 
 def _fetch_disposition_receipts(
     *, token: str, repository: str, repository_id: int, pr_number: int,
-    _ports: Any = None) -> tuple[Any, ...]:
-    """Dual-read GitHub ∪ Silo; errors fail-open per source and merge the rest."""
-
+    _ports: Any = None) -> DispositionScan:
+    """Preserve each enabled source's gaps alongside the deduplicated receipts."""
     github = _ports._fetch_github_disposition_receipts(
         token=token, repository=repository, repository_id=repository_id, pr_number=pr_number,
     )
-    silo: tuple[Any, ...] = ()
+    silo = DispositionScan()
     if _ports._silo_configured():
         silo = _ports._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
-    return _ports._merge_disposition_receipts(github, silo)
+    return DispositionScan(
+        _ports._merge_disposition_receipts(github.receipts, silo.receipts), github.issues + silo.issues,
+    )

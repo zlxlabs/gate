@@ -26,7 +26,7 @@ PREFLIGHT_RESULT_DOMAIN = ("", "success", "blocked", "unavailable", "skipped", "
 
 TERMINAL_CLASSIFICATION_DOMAIN = ("code_pass", "code_fail", "expected_skip", "review_unavailable", "ci_failure", "integration_error")
 
-TERMINAL_REASON_DOMAIN = ("primary_pass", "primary_findings", "disposition_resolved", "review_not_expected", "primary_unavailable", "primary_cancelled", "quality_failure", "quality_infra", "quality_cancelled", "quality_skipped", "audit_missing", "audit_invalid", "audit_source_mismatch", "job_audit_mismatch", "unexpected_primary_skip")
+TERMINAL_REASON_DOMAIN = ("primary_pass", "primary_findings", "disposition_resolved", "disposition_scan_incomplete", "review_not_expected", "primary_unavailable", "primary_cancelled", "quality_failure", "quality_infra", "quality_cancelled", "quality_skipped", "audit_missing", "audit_invalid", "audit_source_mismatch", "job_audit_mismatch", "unexpected_primary_skip")
 
 GATE_RESULT_DOMAIN = ("pass", "fail", "skipped", "unavailable")
 
@@ -188,7 +188,17 @@ class Outcome:
     recorded_disposition_claims: list[str] = field(default_factory=list)
     # Typed receipt audit is the only source for the terminal receipt record.
     disposition_audit: Optional[Any] = None
+    disposition_scan_issues: tuple[str, ...] = ()
     finding_relation: Optional[dict[str, Any]] = None
+
+@dataclass(frozen=True)
+class DispositionScan:
+    receipts: tuple[Any, ...] = ()
+    issues: tuple[str, ...] = ()
+
+    @property
+    def complete(self) -> bool:
+        return not self.issues
 
 @dataclass
 class HistoryLoad:

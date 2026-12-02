@@ -480,8 +480,8 @@ def list_keys(client, bucket: str, prefix: str) -> list[str]:
             if not response.get("IsTruncated"):
                 break
             token = response.get("NextContinuationToken")
-            if not token:
-                break
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("truncated Silo listing has no continuation token")
     except Exception as err:  # noqa: BLE001 — surface any listing failure as code 1
         fail(f"Silo list failed: {type(err).__name__}: {err}")
     return keys

@@ -43,7 +43,7 @@ def test_terminal_pass_requires_all_p1_resolved(tmp_path, monkeypatch, severity)
         ((_receipt(audit),), 0, "pass", "primary_pass", []),
         ((), 1, "fail", "primary_findings", [finding_id]),
     ):
-        monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **_: receipts)
+        monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **_: AGG.DispositionScan(tuple(receipts)))
         rc = AGG.main(_cli_args(audit_dir, summary))
         terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
         assert terminal["primary_verdict"] == "pass"

@@ -469,8 +469,9 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
         or (anchor_case in {"changed", "shift-delete"} and report_case == "new") else "success"
     )
     gate_args = _cli_args(audit_dir, summary, identity=identity, primary_result=primary_result)
+    gate_env = {key: value for key, value in clean_env.items() if key != "GH_TOKEN"}
     gate = subprocess.run(
-        [sys.executable, str(MODULE_PATH), *gate_args], cwd=ROOT, env=clean_env,
+        [sys.executable, str(MODULE_PATH), *gate_args], cwd=ROOT, env=gate_env,
         capture_output=True, text=True, check=False,
     )
     assert gate.returncode == (1 if expected_gate in {"fail", "unavailable"} else 0), gate.stderr
@@ -494,7 +495,7 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
             [sys.executable, str(MODULE_PATH), *_cli_args(
                 legacy_dir, legacy_summary, identity=identity,
                 primary_result="failure" if anchor_case in {"changed", "shift-delete"} and report_case == "new" else "success")],
-            cwd=ROOT, env=clean_env, capture_output=True, text=True, check=False,
+            cwd=ROOT, env=gate_env, capture_output=True, text=True, check=False,
         )
         assert legacy_gate.returncode == 1, legacy_gate.stderr
         legacy_terminal = json.loads(legacy_summary.with_name("gate-terminal.json").read_bytes())

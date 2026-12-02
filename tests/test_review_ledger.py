@@ -1710,7 +1710,7 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
     monkeypatch.setattr(agg, "_load_pr_convergence_history", lambda **kwargs: (
         "history_unavailable", (), agg.HistoryLoad(incomplete_reasons=["missing history"]),
     ))
-    monkeypatch.setattr(agg, "_fetch_disposition_receipts", lambda **kwargs: (receipt,))
+    monkeypatch.setattr(agg, "_fetch_disposition_receipts", lambda **kwargs: agg.DispositionScan((receipt,)))
     rerun_argv = producer_receipt.counterevidence["gate_rerun"]["argv"]
     monkeypatch.setattr(agg._NEIGHBOR_EVIDENCE, "collect_neighbor_evidence", lambda **kwargs: {
         receipt.finding_key: conv.NeighborEvidence(
@@ -1786,7 +1786,7 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
         reopened = json.loads(audit_path.read_bytes())["finding_relation"]
         assert reopened["items"][0]["relation_to_previous"] == "new"
         assert current_id in {item["id"] for item in reopened["open_findings"]}
-        monkeypatch.setattr(agg, "_fetch_disposition_receipts", lambda **kwargs: ())
+        monkeypatch.setattr(agg, "_fetch_disposition_receipts", lambda **kwargs: agg.DispositionScan())
         assert aggregate(1000, 1) == 1
         terminal3 = json.loads(terminal_path.read_bytes())
         assert current_id in {item["id"] for item in terminal3["finding_relation"]["open_findings"]}

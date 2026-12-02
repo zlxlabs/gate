@@ -1,3 +1,4 @@
+from test_gate498_disposition_scan import scan_env, scan_s3, scan_xml  # noqa: F401 (pytest fixture)
 from _gate_aggregator_support import _assert_terminal_classification
 from test_gate_aggregator import _cli_args
 from test_gate_aggregator import (
@@ -475,6 +476,68 @@ def test_cli_evidence_reaches_the_verdict(tmp_path):
     summary = summary_path.read_text()
     assert "quality_infra" in summary
     assert "review_unavailable" in summary
+@pytest.mark.parametrize(("case", "primary", "gate", "classification", "reason"), [
+    ("truncated", "failure", "unavailable", "review_unavailable", "disposition_scan_incomplete"),
+    ("download-failed", "failure", "unavailable", "review_unavailable", "disposition_scan_incomplete"),
+    ("empty", "failure", "fail", "code_fail", "primary_findings"),
+    ("resolved", "failure", "pass", "code_pass", "disposition_resolved"),
+    ("resolved-partial", "failure", "pass", "code_pass", "disposition_resolved"),
+    ("clean", "success", "pass", "code_pass", "primary_pass"),
+    ("quality", "failure", "fail", "ci_failure", "quality_failure"),
+    ("skip", "skipped", "skipped", "expected_skip", "review_not_expected"),
+])
+def test_cli_disposition_scan_incomplete_terminal(tmp_path, scan_s3, case, primary, gate, classification, reason):
+    server, endpoint = scan_s3
+    audit = _failing_scoped_audit() if primary == "failure" else _valid_scoped_primary_record()
+    receipt = _false_positive_receipt(_scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit))
+    name = CONV.disposition_receipt_artifact_name(receipt)
+    key = f"d30/{IDENTITY.repository_id}/{name}/{name}.json"
+    server.body = scan_xml(key if case not in {"empty", "skip"} else "",
+                           truncated=case in {"truncated", "clean", "quality"})
+    if case.startswith("resolved"):
+        server.objects = {f"/ci-artifacts/{key}": json.dumps(receipt.as_dict()).encode()}
+    if case == "download-failed":
+        server.get_status = 503  # ListObjectsV2 still succeeds; GetObject fails.
+    (tmp_path / "primary-review-audit.json").write_text(json.dumps(audit))
+    (tmp_path / "sitecustomize.py").write_text('''
+import io, os, urllib.error, urllib.request
+
+def urlopen(request, timeout):
+    url = request.full_url
+    if "actions/artifacts?" in url and os.environ["TEST_SCAN_CASE"] != "resolved-partial":
+        return io.BytesIO(b'{"artifacts": [], "total_count": 0}')
+    raise urllib.error.HTTPError(url, 503, "UNSAFE_RESPONSE_BODY", None, None)
+
+urllib.request.urlopen = urlopen
+''')
+    summary = tmp_path / "summary.md"
+    proc = subprocess.run([
+        sys.executable, str(MODULE_PATH), *_cli_args(
+            tmp_path if case != "skip" else tmp_path / "no-audit", summary,
+            primary_result=primary, is_draft="true" if case == "skip" else "false",
+            review_expected="false" if case == "skip" else "true",
+            quality_result="failure" if case == "quality" else "success",
+            caller_checks="failed" if case == "quality" else "passed",
+        ),
+    ], env={**scan_env(endpoint), "GITHUB_TOKEN": "fixture", "PYTHONPATH": str(tmp_path), "TEST_SCAN_CASE": case},
+        capture_output=True, text=True, timeout=10)
+    assert proc.returncode == (0 if gate in {"pass", "skipped"} else 1), proc.stderr
+    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    assert (terminal["gate_result"], terminal["classification"], terminal["reason_code"]) == (gate, classification, reason)
+    consumption = terminal["disposition_receipt_consumption"]
+    assert consumption["consumed_count"] == int(case.startswith("resolved"))
+    if case in {"truncated", "download-failed", "clean", "quality", "resolved-partial"}:
+        assert consumption["scan_complete"] is False
+        assert consumption["scan_issues"] == ["github:list_failed" if case == "resolved-partial" else "silo:list_or_download_failed"]
+    else:
+        assert "scan_complete" not in consumption
+    if reason == "disposition_scan_incomplete":
+        assert consumption["remaining_p1_ids"] == [receipt.finding_id]
+        assert "Disposition receipts consumed:" not in summary.read_text()
+    if case == "download-failed":
+        assert any(req["path"] == f"/ci-artifacts/{key}" for req in server.received)
+    assert "UNSAFE_RESPONSE_BODY" not in proc.stdout + proc.stderr
+
 def test_cli_rejects_present_null_finding_relation(tmp_path):
     audit_dir = _write_relation_audit(tmp_path, {"id": "a"})
     audit_path = audit_dir / "primary-review-audit.json"

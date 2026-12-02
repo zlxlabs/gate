@@ -378,7 +378,7 @@ def _run_pr_convergence_cli(tmp_path, monkeypatch, *, audit_verdict, primary_res
         )
         if history is not None:
             monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **kwargs: ("available", (), history))
-    monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **kwargs: ())
+    monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **kwargs: AGG.DispositionScan())
     monkeypatch.setattr(AGG, "load_previous_round_findings", lambda **kwargs: {"available": False, "detail": "fixture", "findings": []})
     summary_path = tmp_path / "summary.md"
     exit_code = AGG.main(_cli_args(
