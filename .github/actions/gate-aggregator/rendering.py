@@ -253,6 +253,13 @@ def _render_findings_summary_cli(argv: list[str], *, _ports: Any = None) -> int:
         print(f"{FINDING_SUMMARY_UNAVAILABLE} reason=render-failed {type(exc).__name__}")
     return 0
 
+def _disposition_scan_with_primary_fail(gate_result: Any, reason_code: Any, primary_audit: Any) -> bool:
+    return (
+        gate_result == "unavailable" and reason_code == "disposition_scan_incomplete"
+        and isinstance(primary_audit, dict) and primary_audit.get("verdict") == "fail"
+    )
+
+
 def _action_sentence(
     outcome: Outcome, *, repository: Optional[str], identity: Optional[Identity],
     is_draft: Optional[bool], runner: Optional[str], primary_audit: Any = None,
@@ -303,10 +310,17 @@ def _action_sentence(
             budget_action = _primary_budget_exhausted_action(primary_audit)
             if budget_action:
                 return budget_action
-        sentence = (
-            "Action needed — the primary review outcome could not be determined (this is neither an "
-            "approval nor a rejection): investigate the run before merging."
-        )
+        if _disposition_scan_with_primary_fail(gate_result, outcome.reason_code, primary_audit):
+            sentence = (
+                "Action needed — the primary reviewer returned fail with unresolved blocking findings, "
+                "and the disposition receipt scan is incomplete: address the findings below first "
+                "and investigate the receipt source."
+            )
+        else:
+            sentence = (
+                "Action needed — the primary review outcome could not be determined (this is neither an "
+                "approval nor a rejection): investigate the run before merging."
+            )
         if run_url:
             sentence += f" Run: {run_url}"
         return sentence
@@ -374,6 +388,9 @@ def render_summary(
         for problem in outcome.problems:
             lines.append(f"- {problem}")
         lines.append("")
+    if _disposition_scan_with_primary_fail(outcome.gate_result, outcome.reason_code, primary_audit):
+        lines.extend(_primary_findings_panel_lines(primary_audit))
+        lines.append("")
     if outcome.synthetic_audit is not None:
         lines.append(
             "**Synthetic audit generated** (no valid canonical primary audit was available for this run):"
@@ -413,6 +430,8 @@ def _panel_action(row: dict[str, Any]) -> str:
     """Return the recipient-facing action for one validated panel row."""
     gate_result = row["gate_result"]
     if gate_result == "unavailable":
+        if _disposition_scan_with_primary_fail(gate_result, row.get("reason_code"), row.get("primary_audit")):
+            return "主审已判 fail，且回执扫描未完成（先核查下方 findings，同时排查回执源）"
         if row.get("classification") == "review_unavailable" and row.get("reason_code") == "primary_unavailable":
             budget_action = _primary_budget_exhausted_action(
                 row.get("primary_audit")
@@ -493,7 +512,10 @@ def render_status_panel(
         "",
         f"当前裁决：`{current['classification']}` / `{current['reason_code']}`",
     ])
-    if current_result == "fail" and "primary_audit" in current:
+    show_findings = current_result == "fail" or _disposition_scan_with_primary_fail(
+        current_result, current.get("reason_code"), current.get("primary_audit"),
+    )
+    if show_findings and "primary_audit" in current:
         lines.extend(_primary_findings_panel_lines(current["primary_audit"]))
     current_shadow = current.get("convergence_shadow")
     if isinstance(current_shadow, dict):
@@ -539,7 +561,7 @@ def render_status_panel(
                 f"在 `{item.get('file')}:{item.get('line')}` 冲突"
             )
     carried = (relation.get("carried_findings") or []) if isinstance(relation, dict) else []
-    if current_result == "fail" and carried:
+    if show_findings and carried:
         lines.extend(["", "#### 上一轮未处置的 sol 问题（已并入本轮主审）", ""])
         for item in carried:
             lines.append(f"- `{item.get('id')}` ← `{item.get('carried_from_head_sha')}`（{item.get('evidence_reason')}）")

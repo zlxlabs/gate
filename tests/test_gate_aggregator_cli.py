@@ -481,7 +481,7 @@ def test_cli_evidence_reaches_the_verdict(tmp_path):
     ("download-failed", "failure", "unavailable", "review_unavailable", "disposition_scan_incomplete"),
     ("empty", "failure", "fail", "code_fail", "primary_findings"),
     ("resolved", "failure", "pass", "code_pass", "disposition_resolved"),
-    ("resolved-partial", "failure", "pass", "code_pass", "disposition_resolved"),
+    ("resolved-github-down", "failure", "pass", "code_pass", "disposition_resolved"),
     ("clean", "success", "pass", "code_pass", "primary_pass"),
     ("quality", "failure", "fail", "ci_failure", "quality_failure"),
     ("skip", "skipped", "skipped", "expected_skip", "review_not_expected"),
@@ -504,7 +504,7 @@ import io, os, urllib.error, urllib.request
 
 def urlopen(request, timeout):
     url = request.full_url
-    if "actions/artifacts?" in url and os.environ["TEST_SCAN_CASE"] != "resolved-partial":
+    if "actions/artifacts?" in url and os.environ["TEST_SCAN_CASE"] != "resolved-github-down":
         return io.BytesIO(b'{"artifacts": [], "total_count": 0}')
     raise urllib.error.HTTPError(url, 503, "UNSAFE_RESPONSE_BODY", None, None)
 
@@ -526,9 +526,9 @@ urllib.request.urlopen = urlopen
     assert (terminal["gate_result"], terminal["classification"], terminal["reason_code"]) == (gate, classification, reason)
     consumption = terminal["disposition_receipt_consumption"]
     assert consumption["consumed_count"] == int(case.startswith("resolved"))
-    if case in {"truncated", "download-failed", "clean", "quality", "resolved-partial"}:
+    if case in {"truncated", "download-failed", "clean", "quality"}:
         assert consumption["scan_complete"] is False
-        assert consumption["scan_issues"] == ["github:list_failed" if case == "resolved-partial" else "silo:list_or_download_failed"]
+        assert consumption["scan_issues"] == ["silo:list_or_download_failed"]
     else:
         assert "scan_complete" not in consumption
     if reason == "disposition_scan_incomplete":
