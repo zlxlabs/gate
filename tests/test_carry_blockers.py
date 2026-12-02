@@ -147,7 +147,7 @@ def _run_gate(tmp_path, monkeypatch, audit_path, target, *, quality_result="succ
     terminal = tmp_path / "gate-terminal.json"
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
-    monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **_kwargs: tuple(receipts))
+    monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **_kwargs: AGG.DispositionScan(tuple(receipts)))
     # The primary job's conclusion is derived from step exit codes, never from
     # the audit verdict: a failed review-primary step or a failed annotate step
     # (including the carry verdict-flip code 42) makes the job red (gate#492).

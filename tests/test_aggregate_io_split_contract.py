@@ -119,7 +119,7 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
         "_silo_objects_under",
         lambda prefix, timeout_s: (object_calls.append((prefix, timeout_s)) or []),
     )
-    assert aggregate._fetch_silo_disposition_receipts(repository_id=12, pr_number=7) == ()
+    assert aggregate._fetch_silo_disposition_receipts(repository_id=12, pr_number=7) == aggregate.DispositionScan()
     assert object_calls and object_calls[0][0].startswith("d30/12/")
 
     # Exercise both split terminal-history and receipt ports through the real CLI.
@@ -145,7 +145,7 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
     monkeypatch.setattr(
         aggregate,
         "_fetch_disposition_receipts",
-        lambda **kwargs: (receipt_calls.append(kwargs) or ()),
+        lambda **kwargs: (receipt_calls.append(kwargs) or aggregate.DispositionScan()),
     )
     monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
     result = aggregate.main([
@@ -251,7 +251,7 @@ audit = {"kind":"primary_review","schema_version":1,"repository_id":12,"head_sha
 os.environ["GITHUB_TOKEN"] = "fixture-token"
 history_calls, receipt_calls = [], []
 aggregate._load_pr_convergence_history = lambda **kwargs: (history_calls.append(kwargs) or ("available", (), aggregate.HistoryLoad()))
-aggregate._fetch_disposition_receipts = lambda **kwargs: (receipt_calls.append(kwargs) or ())
+aggregate._fetch_disposition_receipts = lambda **kwargs: (receipt_calls.append(kwargs) or aggregate.DispositionScan())
 aggregate.main(["--quality-result","success","--primary-result","success","--runner","self","--is-draft","false","--is-fork","false","--classify-review-expected","true","--review-expected","true","--repository-id","12","--repository","owner/repo","--head-sha","a"*40,"--run-id","8","--run-attempt","1","--pr-number","7","--pr-author-json",'"fixture"',"--audit-dir",str(audit_dir)])
 assert history_calls == [{"repository":"owner/repo","repository_id":12,"pr_number":7,"current_run_id":8}]
 assert receipt_calls == [{"token":"fixture-token","repository":"owner/repo","repository_id":12,"pr_number":7}]

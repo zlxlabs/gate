@@ -90,6 +90,10 @@ def build_terminal_envelope(
             outcome.disposition_audit,
         ),
     }
+    if outcome.disposition_scan_issues:
+        envelope["disposition_receipt_consumption"].update(
+            scan_complete=False, scan_issues=list(outcome.disposition_scan_issues),
+        )
     if outcome.primary_verdict is not None:
         envelope["primary_verdict"] = outcome.primary_verdict
     if outcome.convergence is not None:
@@ -265,6 +269,7 @@ def evaluate(
     legacy_raw_audit_digest: Optional[str] = None,
     convergence_state: Optional[Any] = None,
     waiver_receipts: Sequence[Any] = (),
+    disposition_scan_issues: tuple[str, ...] = (),
     caller_checks: str = "",
     caller_signal: str = "",
     preflight_result: str = "",
@@ -511,6 +516,7 @@ def evaluate(
     outcome = Outcome(
         ok=False, notes=notes, problems=problems, synthetic_audit=synthetic,
         classification=classification, reason_code=reason_code,
+        disposition_scan_issues=disposition_scan_issues,
         skip_reason=skip_reason,
         audit_available=audit_available, primary_verdict=primary_verdict,
         audit_source_attempt=audit_source, audit_artifact_name=artifact_name,
@@ -628,7 +634,13 @@ def evaluate(
         }
     # No classification path can publish pass while a blocking finding remains.
     gate_result = {"code_pass": "pass", "code_fail": "fail", "expected_skip": "skipped", "ci_failure": "fail", "review_unavailable": "unavailable", "integration_error": "unavailable"}[outcome.classification]
-    if gate_result == "pass" and outcome.disposition_audit and outcome.disposition_audit.remaining_p1_ids:
+    remaining = outcome.disposition_audit and outcome.disposition_audit.remaining_p1_ids
+    if remaining and disposition_scan_issues and (gate_result == "pass" or outcome.reason_code == "primary_findings"):
+        gate_result = "unavailable"
+        outcome.classification, outcome.reason_code = "review_unavailable", "disposition_scan_incomplete"
+        outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
+        outcome.problems.append("disposition receipt scan incomplete; unresolved blocking findings cannot be adjudicated")
+    elif remaining and gate_result == "pass":
         gate_result = "fail"
         outcome.classification, outcome.reason_code = "code_fail", "primary_findings"
         outcome.problems.append("primary review still has unresolved blocking findings")

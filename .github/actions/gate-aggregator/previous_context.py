@@ -220,7 +220,11 @@ def _project_previous_dispositions(
     *, repository_id: int, pr_number: int, audit: dict[str, Any] | None,
     carried: list[dict[str, Any]], _ports: Any,
 ) -> list[dict[str, Any]]:
-    receipts = _ports._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
+    scan = _ports._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
+    if not scan.complete:
+        print(f"GATE-PREVIOUS-DISPOSITIONS-DEGRADED reason=disposition_scan_incomplete issues={','.join(scan.issues)}")
+        return []
+    receipts = scan.receipts
     if not receipts:
         print("GATE-PREVIOUS-DISPOSITIONS: kept=0 dropped=0")
         return []

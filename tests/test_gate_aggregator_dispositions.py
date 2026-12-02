@@ -476,10 +476,10 @@ def test_fetch_disposition_receipts_skips_other_pr_and_expired(monkeypatch):
     receipts = AGG._fetch_disposition_receipts(
         token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
     )
-    assert receipts == (mine,)
+    assert receipts.complete and receipts.receipts == (mine,)
 
 @pytest.mark.parametrize("has_p1", [True, False], ids=["primary-p1", "primary-clean"])
-def test_disposition_receipt_read_error_is_visible_and_does_not_change_gate(monkeypatch, capsys, has_p1):
+def test_disposition_receipt_read_error_only_changes_gate_with_blockers(monkeypatch, capsys, has_p1):
     audit = (
         _failing_scoped_audit()
         if has_p1
@@ -499,15 +499,17 @@ def test_disposition_receipt_read_error_is_visible_and_does_not_change_gate(monk
             audit=audit,
             scope=_scope_for(audit),
             audit_digest=CONV.canonical_audit_digest(audit),
-            waiver_receipts=receipts,
+            waiver_receipts=receipts.receipts,
+            disposition_scan_issues=receipts.issues,
         )
     )
 
-    assert receipts == ()
-    assert outcome.gate_result == ("fail" if has_p1 else "pass")
+    assert not receipts.complete and receipts.receipts == ()
+    assert receipts.issues == ("github:list_failed",)
+    assert outcome.gate_result == ("unavailable" if has_p1 else "pass")
     assert outcome.convergence_envelope["state"]["clean_streak"] == (0 if has_p1 else 1)
     warning = capsys.readouterr().out
-    assert "Disposition receipt scan failed" in warning
+    assert "Disposition receipt scan incomplete" in warning
     assert "RuntimeError" in warning
     assert "private response body" not in warning
 
@@ -573,7 +575,7 @@ def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_reuses_cache(mon
     monkeypatch.setenv("SILO_ENDPOINT", "https://silo.example.test:9000")
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [])
-    monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **kwargs: ())
+    monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **kwargs: AGG.DispositionScan())
     monkeypatch.setattr(
         AGG, "load_previous_round_findings",
         lambda **kwargs: {"available": False, "detail": "fixture", "findings": []},
@@ -667,28 +669,31 @@ def test_disposition_receipts_dual_read_table(monkeypatch, capsys, case):
         token="tok", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
     warning = capsys.readouterr().out
-    reasons = [receipt.reason for receipt in receipts]
-    names = [CONV.disposition_receipt_artifact_name(receipt) for receipt in receipts]
+    reasons = [receipt.reason for receipt in receipts.receipts]
+    names = [CONV.disposition_receipt_artifact_name(receipt) for receipt in receipts.receipts]
+    assert receipts.complete == (case not in {"github_fail", "silo_fail"})
     if case == "github_only":
         assert reasons == ["from-github"]
-        assert "Silo disposition receipt scan failed" not in warning
+        assert "silo:list_or_download_failed" not in warning
     elif case == "silo_only":
         assert reasons == ["from-silo"]
-        assert "Silo disposition receipt scan failed" not in warning
+        assert "silo:list_or_download_failed" not in warning
     elif case == "both_same":
         assert reasons == ["from-silo"]
         assert names == [CONV.disposition_receipt_artifact_name(silo_receipt)]
     elif case == "both_empty":
-        assert receipts == ()
-        assert "scan failed" not in warning
+        assert receipts.receipts == ()
+        assert "scan incomplete" not in warning
     elif case == "github_fail":
         assert reasons == ["from-silo-only"]
-        assert "Disposition receipt scan failed" in warning
+        assert receipts.issues == ("github:list_failed",)
+        assert "github:list_failed" in warning
         assert "RuntimeError" in warning
         assert "private response body" not in warning
     elif case == "silo_fail":
         assert reasons == ["from-github"]
-        assert "Silo disposition receipt scan failed" in warning
+        assert receipts.issues == ("silo:list_or_download_failed",)
+        assert "silo:list_or_download_failed" in warning
         assert "RuntimeError" in warning
 
 def test_dual_read_merge_keeps_same_key_receipts_with_different_finding_ids(monkeypatch):
@@ -729,8 +734,8 @@ def test_dual_read_merge_keeps_same_key_receipts_with_different_finding_ids(monk
     receipts = AGG._fetch_disposition_receipts(
         token="tok", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
-    assert len(receipts) == 2
-    assert {receipt.finding_id for receipt in receipts} == {"p1", "p2"}
+    assert len(receipts.receipts) == 2
+    assert {receipt.finding_id for receipt in receipts.receipts} == {"p1", "p2"}
 
 def test_silo_objects_under_cli_path_contract(monkeypatch):
     import subprocess

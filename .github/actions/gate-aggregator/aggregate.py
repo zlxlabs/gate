@@ -233,7 +233,7 @@ from gate_aggregate_models import (  # noqa: E402
     SYNTHETIC_STATUS_TIMED_OUT, TERMINAL_CLASSIFICATION_DOMAIN,
     TERMINAL_HISTORY_CACHE_SCHEMA_VERSION, TERMINAL_PRIMARY_VERDICT_DOMAIN,
     TERMINAL_REASON_DOMAIN, _ACTIVE_PUBLISH_BUDGET, _COLON_RUN,
-    _FINDING_SUMMARY_COLUMNS, _IDENTITY_INT_FIELDS, BoolParseError, HistoryLoad,
+    _FINDING_SUMMARY_COLUMNS, _IDENTITY_INT_FIELDS, BoolParseError, DispositionScan, HistoryLoad,
     Identity, Outcome, _PublishBudget, _PublishBudgetExhausted, as_bool,
     _is_strict_int,
 )
@@ -544,7 +544,7 @@ def _read_disposition_zip(raw: bytes) -> dict[str, Any]:
 
 def _fetch_github_disposition_receipts(
     *, token: str, repository: str, repository_id: int, pr_number: int,
-) -> tuple[Any, ...]:
+) -> DispositionScan:
     return _GATE_IO._fetch_github_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
 
 
@@ -625,7 +625,7 @@ def _fetch_terminal_history(
     return _TERMINAL_HISTORY._fetch_terminal_history(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, target_run_ids=target_run_ids, silo_history=silo_history, _ports=_terminal_history_ports())
 
 
-def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int) -> tuple[Any, ...]:
+def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int) -> DispositionScan:
     return _GATE_IO._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
 
 
@@ -639,7 +639,7 @@ def _merge_disposition_receipts(github: tuple[Any, ...], silo: tuple[Any, ...]) 
 
 def _fetch_disposition_receipts(
     *, token: str, repository: str, repository_id: int, pr_number: int,
-) -> tuple[Any, ...]:
+) -> DispositionScan:
     return _GATE_IO._fetch_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
 
 
@@ -923,7 +923,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         audit_digest = legacy_raw_audit_digest
 
-    waiver_receipts: tuple[Any, ...] = ()
+    disposition_scan = DispositionScan()
     prior_eligible_run_ids: tuple[int, ...] = ()
     convergence_history_status = "history_unavailable"
     silo_terminal_history: Optional[HistoryLoad] = None
@@ -941,15 +941,11 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"GATE-CONVERGENCE-HISTORY-CACHE-UNAVAILABLE reason={type(exc).__name__}")
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token and scope is not None and not (is_draft and args.primary_result == "skipped"):
-        try:
-            waiver_receipts = _fetch_disposition_receipts(
-                token=token,
-                repository=args.repository,
-                repository_id=identity.repository_id,
-                pr_number=identity.pr,
-            )
-        except Exception:
-            waiver_receipts = ()
+        disposition_scan = _fetch_disposition_receipts(
+            token=token, repository=args.repository, repository_id=identity.repository_id,
+            pr_number=identity.pr,
+        )
+    waiver_receipts = disposition_scan.receipts
 
     # gate#297 wiring: collect NeighborEvidence for drifted candidate receipts
     # BEFORE record_dispositions runs inside evaluate().  The collector itself
@@ -1018,6 +1014,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         audit_digest=audit_digest,
         legacy_raw_audit_digest=legacy_raw_audit_digest,
         waiver_receipts=waiver_receipts,
+        disposition_scan_issues=disposition_scan.issues,
         repository=args.repository,
         prior_eligible_run_ids=prior_eligible_run_ids,
         convergence_history_status=convergence_history_status,
