@@ -328,11 +328,19 @@ def test_publish_only_status_panel_without_audit_keeps_existing_body(monkeypatch
     assert "PRIMARY-FINDINGS" not in body
     assert body == AGG.render_status_panel([row])
 
-def test_status_panel_malformed_primary_findings_fail_loud():
+@pytest.mark.parametrize(
+    "findings,error",
+    [
+        ({}, "findings is not a list"),
+        ([{"id": "x", "severity": "major", "file": 12, "line": 1}], "invalid file"),
+    ],
+    ids=["not-a-list", "non-string-file"],
+)
+def test_status_panel_malformed_primary_findings_fail_loud(findings, error):
     row = _panel_terminal_row(1, 1, "fail", "a" * 40)
-    row["primary_audit"] = {"verdict": "fail", "result": {"findings": {}}}
+    row["primary_audit"] = {"verdict": "fail", "result": {"findings": findings}}
 
-    with pytest.raises(ValueError, match="findings is not a list"):
+    with pytest.raises(ValueError, match=error):
         AGG.render_status_panel([row])
 
 def test_panel_bucket_mapping_exhaustively_covers_current_gate_result_domain():

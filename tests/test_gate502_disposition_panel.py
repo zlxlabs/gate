@@ -15,12 +15,12 @@ from test_gate_aggregator import (
 _FINDING_ROW = "| major | p1 | src/lock.py:12 | Lost write on retry |"
 
 
-def _run_gate(tmp_path, scan_s3, *, truncated):
+def _run_gate(tmp_path, scan_s3, *, truncated, file_name="src/lock.py"):
     server, endpoint = scan_s3
     server.body = scan_xml("", truncated=truncated)
     audit = _failing_scoped_audit()
     findings = audit["result"]["findings"]
-    findings[0]["title"] = "Lost write on retry"
+    findings[0].update(file=file_name, title="Lost write on retry")
     audit["finding_relation"] = AGG.build_finding_relation(findings, {"available": False})
     audit["finding_relation"]["carried_findings"] = [
         {"id": "p1", "carried_from_head_sha": "b" * 40, "evidence_reason": "unresolved prior finding"},
@@ -81,12 +81,25 @@ def test_silo_scan_failure_preserves_primary_findings(tmp_path, scan_s3):
     assert consumption["scan_issues"] == ["silo:list_or_download_failed"]
     assert consumption["remaining_p1_ids"] == ["p1"]
     assert _FINDING_ROW in panel and _FINDING_ROW in summary
-    assert f"`p1` ← `{'b' * 40}`（unresolved prior finding）" in panel
+    for text in (panel, summary):
+        assert "#### 上一轮未处置的 sol 问题（已并入本轮主审）" in text
+        assert f"`p1` ← `{'b' * 40}`（unresolved prior finding）" in text
+        assert "出口：改代码，或对本轮该条签发 rejected。" in text
     assert "主审已判 fail" in panel and "修基础设施" not in panel
     assert "the primary reviewer returned fail with unresolved blocking findings" in summary
     assert "investigate the receipt source" in summary
     assert f"Run: {_RUN_URL}" in summary
     assert "outcome could not be determined" not in summary
+
+
+def test_silo_scan_failure_writes_terminal_and_summary_with_empty_finding_file(tmp_path, scan_s3):
+    # The audit still has line=12, but there is no file to attach it to.
+    proc, terminal, panel, summary = _run_gate(tmp_path, scan_s3, truncated=True, file_name="")
+    assert "Traceback" not in proc.stderr
+    assert (terminal["primary_verdict"], terminal["reason_code"]) == ("fail", "disposition_scan_incomplete")
+    assert "reason_code=`disposition_scan_incomplete`" in summary
+    finding_row = "| major | p1 |  | Lost write on retry |"
+    assert finding_row in panel and finding_row in summary
 
 
 @pytest.mark.parametrize("total", [2, 101], ids=["complete", "truncated"])

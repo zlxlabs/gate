@@ -149,7 +149,7 @@ def _finding_summary_rows(findings: list[Any]) -> list[dict[str, str]]:
         # on `|`, start a fresh log line on a newline, and a line-leading `::`
         # would be parsed as a workflow command — the exact shape this renderer
         # exists to keep out of the log.
-        location = file_name if line is None else f"{file_name}:{_summary_cell(line)}"
+        location = file_name if not file_name or line is None else f"{file_name}:{_summary_cell(line)}"
         rows.append({
             "severity": _summary_cell(finding.get("severity")),
             "id": _summary_cell(finding.get("id")),
@@ -177,7 +177,7 @@ def _primary_findings_panel_lines(primary_audit: Any) -> list[str]:
         if not isinstance(finding, dict):
             raise ValueError(f"primary findings panel finding {index} is not an object")
         for field in ("id", "severity", "file"):
-            if not isinstance(finding.get(field), str) or not finding[field]:
+            if not isinstance(finding.get(field), str) or (field != "file" and not finding[field]):
                 raise ValueError(f"primary findings panel finding {index} has invalid {field}")
         if "line" not in finding or (
             finding["line"] is not None and not _is_strict_int(finding["line"])
@@ -326,6 +326,16 @@ def _action_sentence(
         return sentence
     return None
 
+def _carried_findings_lines(relation: Any) -> list[str]:
+    carried = relation.get("carried_findings") if isinstance(relation, dict) else None
+    if not carried:
+        return []
+    lines = ["", "#### 上一轮未处置的 sol 问题（已并入本轮主审）", ""]
+    for item in carried:
+        lines.append(f"- `{item.get('id')}` ← `{item.get('carried_from_head_sha')}`（{item.get('evidence_reason')}）")
+    lines.append("出口：改代码，或对本轮该条签发 rejected。")
+    return lines
+
 def render_summary(
     outcome: Outcome, *, repository: Optional[str] = None, identity: Optional[Identity] = None,
     is_draft: Optional[bool] = None, runner: Optional[str] = None, primary_audit: Any = None,
@@ -390,6 +400,7 @@ def render_summary(
         lines.append("")
     if _disposition_scan_with_primary_fail(outcome.gate_result, outcome.reason_code, primary_audit):
         lines.extend(_primary_findings_panel_lines(primary_audit))
+        lines.extend(_carried_findings_lines(outcome.finding_relation))
         lines.append("")
     if outcome.synthetic_audit is not None:
         lines.append(
@@ -560,12 +571,8 @@ def render_status_panel(
                 f"- `{item.get('id')}` 与上一轮 `{item.get('previous_finding_id')}` "
                 f"在 `{item.get('file')}:{item.get('line')}` 冲突"
             )
-    carried = (relation.get("carried_findings") or []) if isinstance(relation, dict) else []
-    if show_findings and carried:
-        lines.extend(["", "#### 上一轮未处置的 sol 问题（已并入本轮主审）", ""])
-        for item in carried:
-            lines.append(f"- `{item.get('id')}` ← `{item.get('carried_from_head_sha')}`（{item.get('evidence_reason')}）")
-        lines.append("出口：改代码，或对本轮该条签发 rejected。")
+    if show_findings:
+        lines.extend(_carried_findings_lines(relation))
     lines.extend([
         "",
         "#### Gate 历史（v1；来源为持久化 `gate_terminal` 制品）",
