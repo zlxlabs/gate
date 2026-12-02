@@ -200,6 +200,10 @@ else:
             return _response({"artifacts": [{
                 "name": f"{artifact}-101-1", "expired": False, "archive_download_url": download,
             }]})
+        if path == "/actions/runs/101" and archive == "missing":
+            # A failed run is not a proven draft skip, so the history gap remains.
+            return _response({"id": 101, "event": "pull_request", "status": "completed",
+                              "conclusion": "failure", "run_attempt": 1})
         assert path in tuple(f"/actions/runs/{run}/artifacts" for run in (101, 103, 104))
         return _response({"artifacts": []})
 
@@ -217,7 +221,9 @@ else:
     expected_queries = ["/actions/runs/103/artifacts"]
     if archive != "complete":
         expected_queries.append("/actions/runs/101/artifacts")
-    if archive == "github-only":
+    if archive == "missing":
+        expected_queries.append("/actions/runs/101")
+    elif archive == "github-only":
         expected_queries.append(download)
 
     assert AGG.main(argv) == 0
