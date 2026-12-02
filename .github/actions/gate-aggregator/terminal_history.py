@@ -457,6 +457,29 @@ def _fetch_silo_terminal_history(
             target.unlink(missing_ok=True)
     return result
 
+def _repo_id(repo: Any) -> int | None:
+    value = repo.get("id") if isinstance(repo, dict) else None
+    return value if _is_strict_int(value) and value > 0 else None
+
+
+def _same_repo_pr_numbers(run: dict[str, Any], repo_id: int | None) -> frozenset[int] | None:
+    if repo_id is None or any(_repo_id(run.get(key)) != repo_id for key in ("repository", "head_repository")):
+        return None
+    pulls = run.get("pull_requests")
+    if not isinstance(pulls, list) or not pulls:
+        return None
+    numbers = set()
+    for pull in pulls:
+        if not isinstance(pull, dict) or not _is_strict_int(pull.get("number")) or pull["number"] <= 0:
+            return None
+        for key in ("base", "head"):
+            side = pull.get(key)
+            if not isinstance(side, dict) or _repo_id(side.get("repo")) != repo_id:
+                return None
+        numbers.add(pull["number"])
+    return frozenset(numbers)
+
+
 def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_run_id: int | None, _ports: Any = None) -> Optional[list[int]]:
     """Use the current run in the bounded PR-branch listing to identify its
     caller workflow. Only runs of that workflow can be terminal producers.
@@ -491,7 +514,10 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_r
         return None
     if not isinstance(total_count, int) and len(workflow_runs) >= 100:
         return None
+    base = pull.get("base")
+    repo_id = _repo_id(base.get("repo")) if isinstance(base, dict) else None
     workflow_by_run: dict[int, int] = {}
+    owners_by_run: dict[int, set[frozenset[int] | None]] = {}
     for run in workflow_runs:
         if not isinstance(run, dict) or not _is_strict_int(run.get("id")) or run["id"] <= 0:
             raise ValueError("Actions run has an invalid id")
@@ -500,13 +526,52 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_r
             raise ValueError("Actions run has an invalid workflow_id")
         if workflow_by_run.setdefault(run["id"], workflow_id) != workflow_id:
             raise ValueError("Actions run has conflicting workflow identities")
+        owners_by_run.setdefault(run["id"], set()).add(_same_repo_pr_numbers(run, repo_id))
     caller_id = workflow_by_run.get(current_run_id)
     if caller_id is None:
         raise ValueError("Current run caller workflow_id is unavailable")
     unique_run_ids = [run_id for run_id, workflow_id in workflow_by_run.items() if workflow_id == caller_id]
     if len(unique_run_ids) > MAX_TARGETED_HISTORY_RUNS:
         return None
-    return unique_run_ids
+    # Apply the existing cap before removing non-producers. Duplicate list
+    # entries must agree on ownership; unknown ownership is not a vote to drop.
+    return [
+        run_id for run_id in unique_run_ids
+        if run_id == current_run_id or len(owners_by_run[run_id]) != 1
+        or any(numbers is None or pr_number in numbers for numbers in owners_by_run[run_id])
+    ]
+
+
+def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports: Any) -> bool:
+    url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
+    run = _ports._github_json(token=token, url=url)
+    if (
+        not isinstance(run, dict) or run.get("id") != run_id or run.get("event") != "pull_request"
+        or run.get("status") != "completed" or run.get("conclusion") not in ("success", "skipped")
+        or not _is_strict_int(run.get("run_attempt")) or run["run_attempt"] <= 0
+    ):
+        return False
+    # gate-v2.yml's always() job condition skips only converted_to_draft.
+    # A rerun cannot excuse a missing artifact from an earlier attempt.
+    names = {"gate", "gate (draft)", "gate / gate", "gate / gate (draft)"}
+    for attempt in range(1, run["run_attempt"] + 1):
+        payload = _ports._github_json(token=token, url=f"{url}/attempts/{attempt}/jobs?per_page=100")
+        jobs = payload.get("jobs") if isinstance(payload, dict) else None
+        if (
+            not isinstance(jobs, list) or not _is_strict_int(payload.get("total_count"))
+            or payload["total_count"] != len(jobs)
+            or any(
+                not isinstance(job, dict) or job.get("run_id") != run_id
+                or not _is_strict_int(job.get("run_attempt")) or job["run_attempt"] != attempt
+                for job in jobs
+            )
+        ):
+            return False
+        gate = [job for job in jobs if job.get("name") in names]
+        if len(gate) != 1 or gate[0].get("status") != "completed" or gate[0].get("conclusion") != "skipped":
+            return False
+    return True
+
 
 def _load_pr_convergence_history(
     *, repository: str, repository_id: int, pr_number: int,
@@ -579,6 +644,8 @@ def _load_pr_convergence_history(
         silo_run_ids = {row["run_id"] for row in history.rows}
         missing_run_ids = [run_id for run_id in target_run_ids if run_id not in silo_run_ids]
         if missing_run_ids:
+            absent_reasons = [f"no terminal artifact matched run {run_id}" for run_id in missing_run_ids]
+            non_producers: set[int] = set()
             try:
                 github_history = _ports._fetch_github_terminal_history(
                     token=token,
@@ -587,6 +654,14 @@ def _load_pr_convergence_history(
                     pr_number=pr_number,
                     target_run_ids=missing_run_ids,
                 )
+                if (not github_history.rows and not github_history.skipped_records
+                        and github_history.incomplete_reasons == absent_reasons):
+                    for run_id in missing_run_ids:
+                        if run_id == current_run_id:
+                            continue
+                        if not _gate_skipped_for_draft(token=token, repository=repository, run_id=run_id, _ports=_ports):
+                            break
+                        non_producers.add(run_id)
             except _PublishBudgetExhausted:
                 raise
             except Exception as exc:
@@ -603,15 +678,15 @@ def _load_pr_convergence_history(
                     print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=silo_empty_but_github_has_terminal_history")
                     history.incomplete_reasons.append("Silo empty but GitHub has terminal history")
                 return "history_unavailable", (), history
-            # The current run hasn't published its own terminal yet. A missing
-            # artifact for any other candidate is not evidence of a zero round.
-            if not (
-                missing_run_ids == [current_run_id]
-                and github_history.incomplete_reasons == [f"no terminal artifact matched run {current_run_id}"]
+            # The current run hasn't published its own terminal yet. Any other
+            # absence requires positive proof that the run could not publish one.
+            if github_history.incomplete_reasons != absent_reasons or any(
+                run_id != current_run_id and run_id not in non_producers for run_id in missing_run_ids
             ):
                 print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=github_history_incomplete")
                 history.incomplete_reasons.append("GitHub terminal history incomplete")
                 return "history_unavailable", (), history
+            history.target_run_ids = tuple(run_id for run_id in target_run_ids if run_id not in non_producers)
     except _PublishBudgetExhausted:
         print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=history_budget_exhausted")
         history.incomplete_reasons.append("history budget exhausted")
