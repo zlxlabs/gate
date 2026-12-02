@@ -27,12 +27,10 @@ def _run_blocks(workflow: dict):
 
 def test_v2_workflows_have_no_package_manager_silo_calls():
     gate_text = GATE_WORKFLOW.read_text(encoding="utf-8")
-    assert gate_text.count("uv run") == 2, "gate-v2 uv run lines must be caller install/test only"
-    # gate#404: the disposition replay job runs the CALLER's tests, so its
-    # runner-selection function may use uv exactly like legacy quality does
-    # in gate-v2.yml (--frozen under uv.lock, plus the bare fallback).  The
-    # replay job is credential-free and cannot reach gate-owned tools, and
-    # every other disposition job must stay at zero.
+    assert "uv run" not in gate_text, "gate-v2 must leave caller pytest to legacy_python_pytest.py"
+    # gate#404: only the credential-free disposition replay job may invoke
+    # uv inline for caller pytest (--frozen under uv.lock, plus the bare
+    # fallback). It cannot reach gate-owned tools.
     disposition = _load(DISPOSITION_WORKFLOW)
     for job_name, job in disposition["jobs"].items():
         runs = [step["run"] for step in job.get("steps", []) if "run" in step]

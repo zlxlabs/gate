@@ -100,6 +100,7 @@ ENTRY_FILES = {
     # 被多个入口导入的发布脱敏。
     "scripts/scrub_outbound.py": "被入口导入的脱敏库",
     "scripts/install_result_telemetry.py": "quality 槽共享 install-result 遥测（标准库 + du）",
+    "scripts/legacy_python_pytest.py": "quality 槽 legacy Python 调用方 pytest 执行助手（纯标准库，不负责门禁运行时依赖安装）",
     # quality/primary 入口判定（review-expected 分类）。
     "scripts/classify_pr_reviewable_paths.py": "quality/primary 入口分类",
     # 本仓 CI 入口：同属“运行期装包计费”相邻面，纳入防漂移。
