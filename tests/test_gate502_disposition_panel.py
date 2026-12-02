@@ -28,14 +28,15 @@ def _run_gate(tmp_path, scan_s3, *, truncated):
     audit_path = tmp_path / "primary-review-audit.json"
     audit_path.write_text(json.dumps(audit))
     (tmp_path / "sitecustomize.py").write_text('''
-import io, json, urllib.error, urllib.parse, urllib.request
+import io, json, os, urllib.error, urllib.parse, urllib.request
 
 def urlopen(request, timeout):
     url = urllib.parse.urlsplit(request.full_url)
     if url.path.endswith("/actions/artifacts"):
         print("UNEXPECTED-REPO-ARTIFACT-LIST", flush=True)
-        return io.BytesIO(json.dumps({"total_count": 501, "artifacts": [
-            {"name": f"unrelated-{i}"} for i in range(100)
+        total = int(os.environ["FIXTURE_ARTIFACT_COUNT"])
+        return io.BytesIO(json.dumps({"total_count": total, "artifacts": [
+            {"name": f"unrelated-{i}"} for i in range(min(total, 100))
         ]}).encode())
     # History targeting is a separate consumer, unavailable in this fixture.
     raise urllib.error.HTTPError(request.full_url, 503, "fixture", None, None)
@@ -45,7 +46,8 @@ urllib.request.urlopen = urlopen
     summary = tmp_path / "summary.md"
     proc = subprocess.run(
         [sys.executable, str(MODULE_PATH), *_cli_args(tmp_path, summary, primary_result="failure")],
-        env={**scan_env(endpoint), "GITHUB_TOKEN": "fixture", "PYTHONPATH": str(tmp_path)},
+        env={**scan_env(endpoint), "GITHUB_TOKEN": "fixture", "PYTHONPATH": str(tmp_path),
+             "FIXTURE_ARTIFACT_COUNT": "0" if truncated else "501"},
         capture_output=True, text=True, timeout=10,
     )
     assert proc.returncode == 1, proc.stderr
