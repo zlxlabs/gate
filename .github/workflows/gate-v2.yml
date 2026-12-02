@@ -737,6 +737,7 @@ jobs:
             scripts/gate_source.py
             scripts/scrub_outbound.py
             scripts/install_result_telemetry.py
+            scripts/legacy_python_pytest.py
             scripts/quality_reuse.py
           GATE_GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -744,6 +745,7 @@ jobs:
           bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
           python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py" || echo "::warning::GATE-INSTALL-RESULT-DEGRADED reason=helper-copy-failed"
+          cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/legacy_python_pytest.py" "$RUNNER_TEMP/legacy_python_pytest.py"
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"
 
       - name: PR size preflight
@@ -1060,7 +1062,7 @@ jobs:
             elif [ -f pyproject.toml ]; then
               junitxml="${RUNNER_TEMP:?}/gate-tested-evidence-junit/pytest.xml"
               if   command -v uv >/dev/null;     then
-                if [ -f uv.lock ]; then uv run --frozen pytest -q --junitxml="$junitxml"; else uv run pytest -q --junitxml="$junitxml"; fi
+                python3 "${RUNNER_TEMP}/legacy_python_pytest.py" --junitxml "$junitxml"
               elif command -v pytest >/dev/null; then pytest -q --junitxml="$junitxml"
               else echo "no python test runner on this runner — skipping (runs on self-hosted)"; fi
             else echo "no tests detected"; fi

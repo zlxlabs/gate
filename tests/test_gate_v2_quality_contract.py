@@ -56,7 +56,14 @@ def test_quality_preflight_checks_out_the_reusable_workflow_source():
     assert_workflow_sha_checkout(
         checkout,
         path="_gate-action-src",
-        sparse=[".github/actions", "scripts/gate_source.py", "scripts/scrub_outbound.py", "scripts/install_result_telemetry.py", "scripts/quality_reuse.py"],
+        sparse=[
+            ".github/actions",
+            "scripts/gate_source.py",
+            "scripts/scrub_outbound.py",
+            "scripts/install_result_telemetry.py",
+            "scripts/legacy_python_pytest.py",
+            "scripts/quality_reuse.py",
+        ],
     )
     names = [step.get("name") for step in steps]
     assert names.index(checkout["name"]) < names.index("PR size preflight")
@@ -147,8 +154,9 @@ def test_quality_action_sparse_checkout_excludes_tests_tree():
     sparse_paths = _sparse_env_paths(checkout)
     assert ".github/actions" in sparse_paths
     assert "scripts/scrub_outbound.py" in sparse_paths
+    allowed_scripts = (*SHARED_ACTION_MODULES, "scripts/quality_reuse.py", "scripts/legacy_python_pytest.py")
     assert not any(
-        path == "scripts" or path.startswith("scripts/") and path not in SHARED_ACTION_MODULES and path != "scripts/quality_reuse.py"
+        path == "scripts" or path.startswith("scripts/") and path not in allowed_scripts
         for path in sparse_paths
     )
     assert not any(path == "tests" or path.startswith("tests/") for path in sparse_paths)
