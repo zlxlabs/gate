@@ -104,8 +104,8 @@ def _audit(*, target: str, current_findings: list[dict] | None = None, attempt=1
         "registry_commit": "a" * 40, "caller_sha": "c" * 40,
         "reusable_workflow_sha": "f" * 40, "run_id": 999, "run_attempt": attempt,
         "job_id": 777, "reviewer": "fixture", "verdict": verdict, "tier": "personal",
-        "shadow_mode": "detached", "expected_shadows": [], "attempts": [],
-        "result": {"verdict": verdict, "findings": findings},
+        "shadow_mode": "detached", "expected_shadows": [], "attempts": [], "cost": 0, "tokens": [],
+        "result": {"verdict": verdict, "findings": findings, "summary": "fixture review"},
     }
 
 
