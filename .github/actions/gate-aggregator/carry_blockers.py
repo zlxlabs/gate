@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure carry-blocker selection for unresolved sol must_respond findings.
+"""Carry-blocker selection and audit reporting for unresolved sol must_respond findings.
 
 Git I/O stays in neighbor_evidence.py; this module consumes verified blob OIDs
 and current-head absences, and fails closed when evidence is missing.
@@ -7,6 +7,7 @@ and current-head absences, and fails closed when evidence is missing.
 from __future__ import annotations
 
 import re
+import sys
 from typing import Any, Callable, Collection, Iterable, Mapping
 
 _INFRA_PREFIX = "sol_verify_infra."
@@ -56,10 +57,10 @@ def candidates(
             or key in current_keys or key in inherited_keys
         ):
             continue
+        # Match the canonical-path restriction at the Git evidence boundary.
         safe_path = (
-            isinstance(path, str) and bool(path)
-            and not path.startswith("/") and "\\" not in path
-            and ".." not in path.split("/")
+            isinstance(path, str) and "\0" not in path and "\\" not in path
+            and not {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
         )
         selected.append({
             "id": finding_id,
@@ -83,6 +84,8 @@ def audit_additions(
     additions = []
     for decision in decisions:
         item = by_key[(decision["id"], decision["finding_key"])]
+        if decision["evidence_reason"] == "blob_evidence_unavailable":
+            print(f"GATE-CARRIED-FINDING id={item['id']} reason=blob_evidence_unavailable", file=sys.stderr)
         additions.append((
             dict(item["_finding"]),
             {
@@ -121,9 +124,7 @@ def blockers(
         source = item["source_head_sha"]
         target = item["current_head_sha"]
         path = item["file"]
-        if not item["_safe_path"]:
-            reason = "file_path_unavailable"
-        elif not isinstance(source, str) or not _SHA_RE.fullmatch(source):
+        if not item["_safe_path"] or not isinstance(source, str) or not _SHA_RE.fullmatch(source):
             reason = "blob_evidence_unavailable"
         elif not isinstance(target, str) or not _SHA_RE.fullmatch(target):
             reason = "current_head_unavailable"

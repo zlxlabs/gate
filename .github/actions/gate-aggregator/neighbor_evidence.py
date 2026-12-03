@@ -750,48 +750,48 @@ def _collect_file_evidence(
         for sha, path in sorted(requested):
             if sha not in collector._fetched_heads:
                 continue
-            # Only literal, canonical paths can prove absence. Other spellings
-            # retain the old OID-only lookup (except NUL, which argv cannot carry).
-            if verified_absent is not None and "\0" in path:
+            # Carry evidence never resolves aliases; rejected receipts keep their OID-only lookup.
+            if verified_absent is not None and (
+                "\0" in path or "\\" in path or {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
+            ):
                 continue
-            check_absence = (
-                verified_absent is not None and sha == current_head_sha and "\\" not in path
-                and not {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
-            )
+            check_absence = verified_absent is not None and sha == current_head_sha
             git = ["git", "-C", str(caller_dir)]
-            argv = (
-                [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--", path]
-                if check_absence else [*git, "rev-parse", "--verify", f"{sha}:{path}"]
-            )
-            try:
-                proc = _run_git(argv, timeout_s=_GIT_SETUP_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                print(f"{unavailable} reason=blob_lookup_timeout")
-                continue
-            except OSError:
-                print(f"{unavailable} reason=blob_lookup_failed")
-                continue
-            if check_absence and proc.returncode == 0 and proc.stdout == b"":
-                assert verified_absent is not None
-                verified_absent.add((sha, path))
-                continue
             if check_absence:
-                header, _, name = proc.stdout.partition(b"\t")
-                fields = header.split()
-                oid_bytes = fields[2] if (
-                    len(fields) == 3 and fields[1] == b"blob" and name == os.fsencode(path) + b"\0"
-                ) else b""
-            else:
-                oid_bytes = proc.stdout
-            oid = oid_bytes.decode("ascii", errors="ignore").strip()
-            if proc.returncode != 0 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
-                print(f"{unavailable} reason=blob_missing")
-                continue
+                tree_lookup = [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--"]
             try:
-                object_type = _run_git(
-                    ["git", "-C", str(caller_dir), "cat-file", "-t", oid],
+                proc = _run_git(
+                    [*tree_lookup, path] if check_absence else [*git, "rev-parse", "--verify", f"{sha}:{path}"],
                     timeout_s=_GIT_SETUP_TIMEOUT_S,
                 )
+                if proc.returncode != 0:
+                    print(f"{unavailable} reason=blob_missing")
+                    continue
+                if check_absence and not proc.stdout:
+                    # An empty leaf lookup cannot distinguish deletion from a non-tree ancestor.
+                    ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
+                    if ancestors:
+                        parents = _run_git([*tree_lookup, *ancestors], timeout_s=_GIT_SETUP_TIMEOUT_S)
+                        if parents.returncode != 0 or any(
+                            not entry.startswith(b"040000 tree ") for entry in parents.stdout.split(b"\0")[:-1]
+                        ) or (parents.stdout and not parents.stdout.endswith(b"\0")):
+                            print(f"{unavailable} reason=blob_missing")
+                            continue
+                    assert verified_absent is not None
+                    verified_absent.add((sha, path))
+                    continue
+                oid_bytes = proc.stdout
+                if check_absence:
+                    header, _, name = proc.stdout.partition(b"\t")
+                    fields = header.split()
+                    oid_bytes = fields[2] if (
+                        len(fields) == 3 and fields[1] == b"blob" and name == os.fsencode(path) + b"\0"
+                    ) else b""
+                oid = oid_bytes.decode("ascii", errors="ignore").strip()
+                if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
+                    print(f"{unavailable} reason=blob_missing")
+                    continue
+                object_type = _run_git([*git, "cat-file", "-t", oid], timeout_s=_GIT_SETUP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 print(f"{unavailable} reason=blob_lookup_timeout")
                 continue

@@ -41,7 +41,7 @@ GIT_ENV = {
 
 def _git(*args: str, cwd: Path) -> str:
     proc = subprocess.run(
-        ["git", *args], cwd=cwd, env={**os.environ, **GIT_ENV},
+        ["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, env={**os.environ, **GIT_ENV},
         check=True, capture_output=True, text=True,
     )
     return proc.stdout.strip()
@@ -386,12 +386,14 @@ def test_verified_current_absence_requires_source_oid(source, old_oid):
     ("fetch-timeout", "blob_evidence_unavailable", "git_fetch_timeout"),
     ("tree-query-failed", "blob_evidence_unavailable", "blob_missing"),
     ("tree-query-timeout", "blob_evidence_unavailable", "blob_lookup_timeout"),
+    ("ancestor-query-failed", "blob_evidence_unavailable", "blob_missing"),
+    ("ancestor-query-timeout", "blob_evidence_unavailable", "blob_lookup_timeout"),
     ("invalid-path", "blob_evidence_unavailable", None),
     ("GH_TOKEN", "blob_evidence_unavailable", "environment_missing"),
     ("GITHUB_REPOSITORY", "blob_evidence_unavailable", "environment_missing"),
 ])
 def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, case, reason, diagnostic):
-    path = "patrol/silo_pending_runs.py"
+    path = "patrol/checks/silo_pending_runs.py"
     repo, source, target = _two_commit_repo(tmp_path, delete_file=case != "unchanged", file=path)
     real_git = AGG._NEIGHBOR_EVIDENCE._run_git
 
@@ -399,11 +401,18 @@ def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, 
         if case == "fetch-timeout" and argv[3:4] == ["fetch"] and argv[-1] == target:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
         if argv[3:5] == ["--literal-pathspecs", "ls-tree"]:
-            assert argv[5:] == ["--full-tree", "-z", target, "--", path]
-            if case == "tree-query-failed":
-                return subprocess.CompletedProcess(argv, 128, stdout=b"")
-            if case == "tree-query-timeout":
-                raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
+            assert argv[5:9] == ["--full-tree", "-z", target, "--"]
+            if argv[9:] == [path]:
+                if case == "tree-query-failed":
+                    return subprocess.CompletedProcess(argv, 128, stdout=b"")
+                if case == "tree-query-timeout":
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
+            else:
+                assert argv[9:] == ["patrol", "patrol/checks"]
+                if case == "ancestor-query-failed":
+                    return subprocess.CompletedProcess(argv, 128, stdout=b"")
+                if case == "ancestor-query-timeout":
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
         return real_git(argv, **kwargs)
 
     monkeypatch.setattr(AGG._NEIGHBOR_EVIDENCE, "_run_git", git_with_fault)
@@ -418,9 +427,11 @@ def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, 
         missing_env=case if case in {"GH_TOKEN", "GITHUB_REPOSITORY"} else None,
     )
     audit = json.loads(audit_path.read_bytes())
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     if diagnostic:
         assert f"GATE-CARRY-BLOCKER-EVIDENCE-UNAVAILABLE reason={diagnostic}" in out
+    if reason == "blob_evidence_unavailable":
+        assert f"GATE-CARRIED-FINDING id={prior['id']} reason={reason}" in err
     if reason is None:
         assert audit["result"]["verdict"] == audit["verdict"] == "pass"
         assert audit["result"]["findings"] == []
@@ -434,6 +445,62 @@ def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, 
             "id": prior["id"], "carried_from_head_sha": source, "evidence_reason": reason,
         }]
         assert f"GATE-CARRIED-FINDING id={prior['id']} reason={reason}" in out
+
+
+@pytest.mark.parametrize(("mode", "kind"), [("160000", "commit"), ("100644", "blob"), ("120000", "blob")])
+def test_non_tree_ancestor_is_not_verified_absent(tmp_path, monkeypatch, capsys, mode, kind):
+    ancestor, path = "src/checks", "src/checks/module.py"
+    repo, source, _ = _two_commit_repo(tmp_path, delete_file=True, file=path)
+    old_oid = _git("rev-parse", f"{source}:{path}", cwd=repo)
+    replacement = source if kind == "commit" else old_oid
+    _git("update-index", "--add", "--cacheinfo", f"{mode},{replacement},{ancestor}", cwd=repo)
+    _git("commit", "--amend", "-qm", "replace finding directory", cwd=repo)
+    target = _git("rev-parse", "HEAD", cwd=repo)
+    assert _git("ls-tree", target, "--", ancestor, cwd=repo) == f"{mode} {kind} {replacement}\t{ancestor}"
+    assert _git("--literal-pathspecs", "ls-tree", "--full-tree", "-z", target, "--", path, cwd=repo) == ""
+
+    prior = _finding(file=path)
+    audit_path, _ = _annotate(tmp_path, monkeypatch, repo, source, target, prior=prior, expect_flip=True)
+    audit = json.loads(audit_path.read_bytes())
+    assert audit["result"]["findings"] == [prior]
+    assert audit["finding_relation"]["carried_findings"] == [{
+        "id": prior["id"], "carried_from_head_sha": source, "evidence_reason": "blob_evidence_unavailable",
+    }]
+    assert f"GATE-CARRIED-FINDING id={prior['id']} reason=blob_evidence_unavailable" in capsys.readouterr().err
+    assert AGG._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(
+        repository="zlxlabs/caller", current_head_sha=target,
+        head_paths=[(source, path), (target, path)], token="fixture",
+    ) == ({(source, path): old_oid}, set())
+
+
+@pytest.mark.parametrize("path", ["./src/module.py", "src/../src/module.py", "/src/module.py", "src//module.py"])
+def test_noncanonical_path_cannot_release_on_changed_blob(tmp_path, monkeypatch, capsys, path):
+    repo, source, target = _two_commit_repo(tmp_path, change_file=True)
+    requests = [(source, path), (target, path)]
+    changed_oids = {(sha, path): _git("rev-parse", f"{sha}:src/module.py", cwd=repo) for sha, _ in requests}
+    assert changed_oids[(source, path)] != changed_oids[(target, path)]
+    prior = _finding(file=path)
+    audit_path, _ = _annotate(tmp_path, monkeypatch, repo, source, target, prior=prior, expect_flip=True)
+    audit = json.loads(audit_path.read_bytes())
+    assert audit["result"]["findings"] == [prior]
+    assert audit["finding_relation"]["carried_findings"][0]["evidence_reason"] == "blob_evidence_unavailable"
+    assert f"GATE-CARRIED-FINDING id={prior['id']} reason=blob_evidence_unavailable" in capsys.readouterr().err
+
+    items = CARRY.candidates(
+        open_findings=[prior], current_findings=[], source_head_sha=source, current_head_sha=target,
+        canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+    )
+    assert CARRY.blob_fetch_requests(items) == set()
+    for absent in (set(), {(target, path)}):
+        assert [b["evidence_reason"] for b in CARRY.blockers(items, changed_oids, absent)] == [
+            "blob_evidence_unavailable",
+        ]
+    collect_args = dict(
+        repository="zlxlabs/caller", current_head_sha=target, head_paths=requests, token="fixture",
+    )
+    assert AGG._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(**collect_args) == ({}, set())
+    if path.startswith("./"):
+        assert AGG._NEIGHBOR_EVIDENCE.collect_file_blob_oids(**collect_args) == changed_oids
 
 
 def test_no_carry_blocker_keeps_terminal_golden_shape():
