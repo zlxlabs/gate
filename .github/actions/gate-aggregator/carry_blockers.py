@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Pure carry-blocker selection for unresolved sol must_respond findings.
 
-Git I/O stays in neighbor_evidence.py; this module consumes its verified
-``(commit SHA, path) -> blob OID`` evidence and fails closed when evidence is
-missing. It has no second evidence implementation.
+Git I/O stays in neighbor_evidence.py; this module consumes verified blob OIDs
+and current-head absences, and fails closed when evidence is missing.
 """
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Collection, Iterable, Mapping
 
 _INFRA_PREFIX = "sol_verify_infra."
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -102,19 +101,19 @@ def blob_fetch_requests(items: Iterable[dict[str, Any]]) -> set[tuple[str, str]]
         source = item["source_head_sha"]
         target = item["current_head_sha"]
         path = item["file"]
-        if (
-            item["_safe_path"] and isinstance(source, str) and _SHA_RE.fullmatch(source)
-            and isinstance(target, str) and _SHA_RE.fullmatch(target)
-        ):
+        if not item["_safe_path"] or not isinstance(target, str) or not _SHA_RE.fullmatch(target):
+            continue
+        requests.add((target, path))
+        if isinstance(source, str) and _SHA_RE.fullmatch(source):
             requests.add((source, path))
-            requests.add((target, path))
     return requests
 
 
 def blockers(
     items: Iterable[dict[str, Any]], blob_oids: Mapping[tuple[str, str], str],
+    verified_absent: Collection[tuple[str, str]] = (),
 ) -> list[dict[str, Any]]:
-    """Return unchanged or unverifiable carry entries; changed files release."""
+    """Return unchanged or unverifiable blockers; changed or deleted files release."""
     result: list[dict[str, Any]] = []
     for item in items:
         source = item["source_head_sha"]
@@ -122,6 +121,8 @@ def blockers(
         path = item["file"]
         if not item["_safe_path"]:
             reason = "file_path_unavailable"
+        elif isinstance(target, str) and (target, path) in verified_absent:
+            continue
         elif not isinstance(source, str) or not _SHA_RE.fullmatch(source):
             reason = "source_head_unavailable"
         elif not isinstance(target, str) or not _SHA_RE.fullmatch(target):

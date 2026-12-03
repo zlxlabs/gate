@@ -697,6 +697,31 @@ def collect_file_blob_oids(
     nearby lines, or rerun commands. Missing commits/files produce no entry so
     the caller fails closed rather than treating absent evidence as equality.
     """
+    return _collect_file_evidence(
+        repository=repository, current_head_sha=current_head_sha, head_paths=head_paths, token=token,
+    )
+
+
+def collect_carry_file_evidence(
+    *, repository: str, current_head_sha: str,
+    head_paths: Sequence[tuple[str, str]], token: str,
+) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]]]:
+    """Return verified blob OIDs and paths proven absent from the current head."""
+    verified_absent: set[tuple[str, str]] = set()
+    blob_oids = _collect_file_evidence(
+        repository=repository, current_head_sha=current_head_sha,
+        head_paths=head_paths, token=token, verified_absent=verified_absent,
+    )
+    return blob_oids, verified_absent
+
+
+def _collect_file_evidence(
+    *, repository: str, current_head_sha: str,
+    head_paths: Sequence[tuple[str, str]], token: str,
+    verified_absent: Optional[set[tuple[str, str]]] = None,
+) -> dict[tuple[str, str], str]:
+    label = "INHERITED-REJECTION" if verified_absent is None else "CARRY-BLOCKER"
+    unavailable = f"GATE-{label}-EVIDENCE-UNAVAILABLE"
     collector = _Collector(
         repository=repository,
         repository_id=0,
@@ -710,7 +735,7 @@ def collect_file_blob_oids(
         return {}
     setup_reason = collector._init_caller_repo()
     if setup_reason is not None:
-        print(f"GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason={setup_reason}")
+        print(f"{unavailable} reason={setup_reason}")
         return {}
     caller_dir = collector._caller_dir
     assert caller_dir is not None
@@ -721,24 +746,46 @@ def collect_file_blob_oids(
                 continue
             fetch_reason = collector._fetch_commit_into(caller_dir, sha)
             if fetch_reason is not None:
-                print(f"GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason={fetch_reason}")
+                print(f"{unavailable} reason={fetch_reason}")
         for sha, path in sorted(requested):
             if sha not in collector._fetched_heads:
                 continue
+            # Only literal, canonical paths can prove absence. Other spellings
+            # retain the old OID-only lookup (except NUL, which argv cannot carry).
+            if verified_absent is not None and "\0" in path:
+                continue
+            check_absence = (
+                verified_absent is not None and sha == current_head_sha and "\\" not in path
+                and not {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
+            )
+            git = ["git", "-C", str(caller_dir)]
+            argv = (
+                [*git, "--literal-pathspecs", "ls-tree", "-z", sha, "--", path]
+                if check_absence else [*git, "rev-parse", "--verify", f"{sha}:{path}"]
+            )
             try:
-                proc = _run_git(
-                    ["git", "-C", str(caller_dir), "rev-parse", "--verify", f"{sha}:{path}"],
-                    timeout_s=_GIT_SETUP_TIMEOUT_S,
-                )
+                proc = _run_git(argv, timeout_s=_GIT_SETUP_TIMEOUT_S)
             except subprocess.TimeoutExpired:
-                print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=blob_lookup_timeout")
+                print(f"{unavailable} reason=blob_lookup_timeout")
                 continue
             except OSError:
-                print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=blob_lookup_failed")
+                print(f"{unavailable} reason=blob_lookup_failed")
                 continue
-            oid = proc.stdout.decode("ascii", errors="ignore").strip()
+            if check_absence and proc.returncode == 0 and proc.stdout == b"":
+                assert verified_absent is not None
+                verified_absent.add((sha, path))
+                continue
+            if check_absence:
+                header, _, name = proc.stdout.partition(b"\t")
+                fields = header.split()
+                oid_bytes = fields[2] if (
+                    len(fields) == 3 and fields[1] == b"blob" and name == os.fsencode(path) + b"\0"
+                ) else b""
+            else:
+                oid_bytes = proc.stdout
+            oid = oid_bytes.decode("ascii", errors="ignore").strip()
             if proc.returncode != 0 or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
-                print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=blob_missing")
+                print(f"{unavailable} reason=blob_missing")
                 continue
             try:
                 object_type = _run_git(
@@ -746,15 +793,15 @@ def collect_file_blob_oids(
                     timeout_s=_GIT_SETUP_TIMEOUT_S,
                 )
             except subprocess.TimeoutExpired:
-                print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=blob_lookup_timeout")
+                print(f"{unavailable} reason=blob_lookup_timeout")
                 continue
             except OSError:
-                print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=blob_lookup_failed")
+                print(f"{unavailable} reason=blob_lookup_failed")
                 continue
             if object_type.returncode == 0 and object_type.stdout.strip() == b"blob":
                 result[(sha, path)] = oid
             else:
-                print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=blob_missing")
+                print(f"{unavailable} reason=blob_missing")
     finally:
         shutil.rmtree(caller_dir, ignore_errors=True)
     return result
