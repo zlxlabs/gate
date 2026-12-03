@@ -708,6 +708,64 @@ def test_consumed_rejected_receipt_does_not_revive_after_ledger_rerun(tmp_path, 
     assert (rc, terminal["gate_result"]) == (0, "pass")
 
 
+def test_consumed_inherited_rejection_prunes_both_repeat_ids(tmp_path, ledger_round):
+    repo, h1, h2 = _two_commit_repo(tmp_path)
+    prior = _finding()
+    current = _finding(id="sol-review-renumbered")
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998, current=[prior])
+    assert (rc, terminal["gate_result"], opened) == (1, "fail", [prior])
+
+    rc, terminal, opened, previous = ledger_round(
+        repo, h2, 999, current=[current], receipt_audit="run-998-attempt-1",
+    )
+    assert previous["open_findings"] == [prior]
+    assert (rc, terminal["gate_result"], terminal["reason_code"]) == (0, "pass", "disposition_resolved")
+    item, = terminal["finding_relation"]["items"]
+    assert (item["id"], item["relation_to_previous"], item["previous_finding_id"]) == (
+        current["id"], "repeat", prior["id"],
+    )
+    consumption = terminal["disposition_receipt_consumption"]
+    assert consumption["consumed_count"] == 1
+    resolved, = consumption["resolved"]
+    assert (resolved["finding_id"], resolved["matched_by"], resolved["receipt_finding_id"]) == (
+        current["id"], "inherited_rejected", prior["id"],
+    )
+    assert opened == []
+
+    rc, terminal, opened, previous = ledger_round(repo, h2, 999, 2)
+    assert (previous["open_findings"], opened) == ([], [])
+    assert (rc, terminal["gate_result"]) == (0, "pass")
+    assert terminal["disposition_receipt_consumption"]["consumed_count"] == 0
+
+
+@pytest.mark.parametrize("case", ["different-key", "non-sol", "block", "conflict", "still-reported"])
+def test_consumed_rejected_receipt_keeps_uncovered_prior_id(tmp_path, case):
+    head = "a" * 40
+    audit = _audit(target=head, current_findings=[_finding()])
+    audit["blocking_matrix"] = {"version": 1, "tier": "personal"}
+    audit_path = tmp_path / "primary-audit.json"
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+    receipt = _issue_rejected(tmp_path, audit_path, audit)
+
+    prior = _finding(**{
+        "different-key": {"line": 2}, "non-sol": {"origin": "primary"}, "block": {"gate_action": "block"},
+    }.get(case, {}))
+    current = _finding(
+        id="sol-review-renumbered", previous_finding_id=prior["id"],
+        relation_to_previous="conflict" if case == "conflict" else "repeat",
+    )
+    findings = [current]
+    if case == "still-reported":
+        findings.append({**prior, "relation_to_previous": "repeat", "previous_finding_id": prior["id"]})
+    relation = AGG.build_finding_relation(findings, {"available": True, "findings": [prior]})
+    consumption = AGG._CONVERGENCE.DispositionAudit(
+        primary_p1_ids=tuple(finding["id"] for finding in findings),
+        recorded_receipts=(receipt,), rejected_receipts=(), recorded_finding_ids=(current["id"],),
+    )
+    pruned = AGG._close_consumed_false_positive_carry(relation, findings, consumption)
+    assert [item["id"] for item in pruned["open_findings"]] == [prior["id"]]
+
+
 def test_no_carry_blocker_keeps_terminal_golden_shape():
     outcome = AGG.Outcome(
         ok=True, classification="code_pass", reason_code="primary_pass", gate_result="pass",

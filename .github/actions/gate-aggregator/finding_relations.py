@@ -323,7 +323,7 @@ def _consume_explicit_withdrawals(
 def _close_consumed_false_positive_carry(
     relation: dict[str, Any], findings: list[Any], disposition_audit: Any,
 ) -> dict[str, Any]:
-    """Close exact open targets of consumed false-positive or rejected receipts."""
+    """Close consumed receipt targets and any eligible prior ID of a rejected repeat."""
     open_findings = relation.get("open_findings")
     if not isinstance(open_findings, list):
         return relation
@@ -350,7 +350,26 @@ def _close_consumed_false_positive_carry(
                 continue
         elif receipt.disposition != "rejected" or not _CARRY._rejected_releases(target):
             continue
-        closed.add((finding_id, _CONVERGENCE.canonical_finding_key(target)))
+        key = _CONVERGENCE.canonical_finding_key(target)
+        closed.add((finding_id, key))
+        if receipt.disposition != "rejected":
+            continue
+        prior_ids = {
+            item["previous_finding_id"] for item in relation["items"]
+            if item.get("id") == finding_id and item["relation_to_previous"] == "repeat"
+        }
+        if len(prior_ids) != 1:
+            continue
+        prior_id = prior_ids.pop()
+        # Do not close an independently reported current finding by alias.
+        if prior_id not in current_by_id and any(
+            isinstance(finding, dict)
+            and finding.get("id") == prior_id
+            and _CARRY._rejected_releases(finding)
+            and _CONVERGENCE.canonical_finding_key(finding) == key
+            for finding in open_findings
+        ):
+            closed.add((prior_id, key))
     if not closed:
         return relation
     return {
