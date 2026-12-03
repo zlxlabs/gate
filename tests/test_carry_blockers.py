@@ -382,9 +382,10 @@ def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, 
     real_git = AGG._NEIGHBOR_EVIDENCE._run_git
 
     def git_with_fault(argv, **kwargs):
-        if case == "fetch-timeout" and argv[3] == "fetch" and argv[-1] == target:
+        if case == "fetch-timeout" and argv[3:4] == ["fetch"] and argv[-1] == target:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
         if argv[3:5] == ["--literal-pathspecs", "ls-tree"]:
+            assert argv[5:] == ["-z", target, "--", path]
             if case == "tree-query-failed":
                 return subprocess.CompletedProcess(argv, 128, stdout=b"")
             if case == "tree-query-timeout":

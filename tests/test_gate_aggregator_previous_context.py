@@ -1,21 +1,12 @@
 """Domain-focused tests migrated without changing assertions."""
-from test_gate_aggregator import (
-    AGG,
-    CONV,
-    MODULE_PATH,
-    Path,
-    ROOT,
-    _cli_args,
-    _gate_rerun,
-    _string_values,
-    _valid_scoped_primary_record,
-    hashlib,
-    json,
-    os,
-    pytest,
-    subprocess,
-    sys,
-)
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
 
 def _relation_audit(**finding):
     record = _valid_scoped_primary_record(verdict="pass")
@@ -744,3 +735,17 @@ def test_render_previous_context_limits_dispositions_and_projects_deferred(tmp_p
     assert payload["dispositions"][0]["tracking_issue"] == "#123"
     assert all(len(value) <= 240 for item in payload["dispositions"] for value in _string_values(item))
     assert "GATE-PREVIOUS-DISPOSITIONS: kept=30 dropped=5" in out
+
+
+# The shared test module re-exports helpers defined here. Bind its imports
+# after those definitions so either module can be collected first.
+from test_gate_aggregator import (
+    AGG,
+    CONV,
+    MODULE_PATH,
+    ROOT,
+    _cli_args,
+    _gate_rerun,
+    _string_values,
+    _valid_scoped_primary_record,
+)
