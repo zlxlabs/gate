@@ -6,12 +6,13 @@ import json
 import shutil
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 jsonschema = pytest.importorskip("jsonschema")
 
-from scripts.red_on_base_result import load_tree_dir, parse_junit, synthesize
+from scripts.red_on_base_result import load_tree_dir, map_junit_case, parse_junit, synthesize
 
 REPO = Path(__file__).resolve().parent.parent
 SCHEMA = json.loads((REPO / "docs/red-on-base-result-v1.schema.json").read_text())
@@ -62,6 +63,67 @@ def _write_shell_cases(tree: Path, case_ids: list[str]) -> None:
         "".join(json.dumps(_shell_case(case_id)) + "\n" for case_id in case_ids),
         encoding="utf-8",
     )
+
+
+def test_pytest_junit_class_ids_survive_synthesis(tmp_path):
+    (tmp_path / "mod.py").write_text(
+        "class TestOld:\n"
+        "    def test_shared(self): pass\n\n"
+        "class TestNew:\n"
+        "    def test_shared(self): pass\n\n"
+        "class TestOuter:\n"
+        "    class TestInner:\n"
+        "        def test_shared(self): pass\n\n"
+        "def test_top(): pass\n",
+        encoding="utf-8",
+    )
+    expected_ids = {
+        "xunit2": [
+            "mod.TestOld::test_shared", "mod.TestNew::test_shared",
+            "mod.TestOuter.TestInner::test_shared", "mod::test_top",
+        ],
+        "xunit1": [
+            "mod.py::TestOld::test_shared", "mod.py::TestNew::test_shared",
+            "mod.py::TestOuter::TestInner::test_shared", "mod.py::test_top",
+        ],
+    }
+    for family, ids in expected_ids.items():
+        xml = tmp_path / f"{family}.xml"
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir=.",
+             "-o", f"junit_family={family}", f"--junitxml={xml}", "mod.py"],
+            cwd=tmp_path, check=True, capture_output=True, text=True,
+        )
+        raw_cases = list(ET.parse(xml).getroot().iter("testcase"))
+        assert sorted((el.attrib["classname"], el.attrib["name"]) for el in raw_cases) == [
+            ("mod", "test_top"), ("mod.TestNew", "test_shared"),
+            ("mod.TestOld", "test_shared"), ("mod.TestOuter.TestInner", "test_shared"),
+        ]
+        assert [el.get("file") for el in raw_cases] == ["mod.py" if family == "xunit1" else None] * 4
+
+        c, t = tmp_path / "c", tmp_path / "t"
+        _tree(c, role="contrast", sha=C_SHA, tree=C_TREE, junit=xml)
+        _tree(t, role="tip", sha=T_SHA, tree=T_TREE, junit=xml)
+        doc = _synth(c, t)
+        jsonschema.validate(doc, SCHEMA)
+        assert doc["evidence_status"] == "complete"
+        for tree in doc["trees"].values():
+            assert sorted(case["id"] for case in tree["cases"]) == sorted(ids)
+
+
+def test_map_junit_case_matches_classname_module_path():
+    examples = [
+        ("tests/sub/test_x.py", "sub.test_x", "tests/sub/test_x.py::test_shared"),
+        ("tests/test_subject.py", "tests.test_subject_other.TestOld", "tests/test_subject.py::test_shared"),
+        ("tests/test_subject.py", "", "tests/test_subject.py::test_shared"),
+        ("", "", "test_shared"),
+        ("tests/test_subject.py", "tests.test_subject.TestOld", "tests/test_subject.py::TestOld::test_shared"),
+        ("./tests/test_subject.py", "tests.test_subject.TestOld", "./tests/test_subject.py::TestOld::test_shared"),
+        ("tests/sub/test_x.py", "sub.test_x.TestOld", "tests/sub/test_x.py::TestOld::test_shared"),
+    ]
+    for file, classname, expected_id in examples:
+        el = ET.Element("testcase", name="test_shared", file=file, classname=classname)
+        assert map_junit_case(el)["id"] == expected_id
 
 
 def test_zero_cases_even_when_step_exits_zero(tmp_path):

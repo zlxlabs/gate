@@ -52,7 +52,21 @@ def _import_error(text: str) -> bool:
 
 def map_junit_case(el: ET.Element) -> dict[str, Any]:
     name = el.get("name") or ""
-    loc = el.get("file") or el.get("classname") or ""
+    file, classname = el.get("file"), el.get("classname")
+    loc = file or classname or ""
+    if file and classname:
+        # Pytest uses a dotted module in classname; its rootdir can omit
+        # leading path components. Try the longest module match first.
+        module_path = Path(file).as_posix().removesuffix(".py")
+        while module_path:
+            module = module_path.replace("/", ".")
+            if classname == module:
+                break
+            if classname.startswith(module + "."):
+                classes = classname[len(module) + 1:].replace(".", "::")
+                loc = f"{file}::{classes}"
+                break
+            module_path = module_path.partition("/")[2]
     case_id = f"{loc}::{name}" if loc else name
     if el.find("failure") is not None:
         return {"id": case_id, "status": "fail", "fail_kind": "assertion", "channel": "pytest"}
