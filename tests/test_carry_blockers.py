@@ -291,6 +291,20 @@ def test_same_current_audit_key_is_not_added_as_duplicate_carry_finding(tmp_path
     assert AGG._GATE_ACTION.canonical_finding_key(_finding()) == AGG._GATE_ACTION.canonical_finding_key(current)
 
 
+def test_candidates_defaults_to_canonical_path_predicate():
+    canonical = _finding()
+    noncanonical = _finding(id="sol-review-2", file=f"./{canonical['file']}")
+    items = CARRY.candidates(
+        open_findings=[canonical, noncanonical], current_findings=[],
+        source_head_sha="a" * 40, current_head_sha="b" * 40,
+        canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+    )
+    assert [(item["file"], item["_safe_path"]) for item in items] == [
+        (canonical["file"], True),
+        (noncanonical["file"], False),
+    ]
+
+
 def test_consumed_g2a_inherited_rejection_key_is_not_a_carry_blocker():
     finding = _finding()
     key = AGG._GATE_ACTION.canonical_finding_key(finding)
@@ -304,6 +318,7 @@ def test_consumed_g2a_inherited_rejection_key_is_not_a_carry_blocker():
         open_findings=[finding], current_findings=[], source_head_sha="a" * 40,
         current_head_sha="b" * 40,
         canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+        is_canonical_path=AGG._NEIGHBOR_EVIDENCE.is_canonical_path,
         inherited_keys=inherited,
     ) == []
 
@@ -361,6 +376,7 @@ def test_verified_current_absence_requires_source_oid(source, old_oid):
     items = CARRY.candidates(
         open_findings=[prior], current_findings=[], source_head_sha=source, current_head_sha=target,
         canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+        is_canonical_path=AGG._NEIGHBOR_EVIDENCE.is_canonical_path,
     )
     assert len(items) == 1
     path = prior["file"]
@@ -473,6 +489,46 @@ def test_non_tree_ancestor_is_not_verified_absent(tmp_path, monkeypatch, capsys,
     ) == ({(source, path): old_oid}, set())
 
 
+@pytest.mark.parametrize("boundary", ["gitlink", "dot-path"])
+def test_quoted_carry_blocker_survives_unverified_path(tmp_path, monkeypatch, boundary):
+    path = "src/module.py"
+    quote = "answer = 42"
+    repo, source, target = _two_commit_repo(tmp_path, delete_file=True, file=path)
+    if boundary == "gitlink":
+        submodule = tmp_path / "submodule"
+        submodule.mkdir()
+        _git("init", "-q", "-b", "main", cwd=submodule)
+        _git("commit", "--allow-empty", "-qm", "independent checkout", cwd=submodule)
+        _git("-c", "protocol.file.allow=always", "submodule", "add", str(submodule), "src", cwd=repo)
+        _git("commit", "--amend", "-qm", "replace src with submodule", cwd=repo)
+        target = _git("rev-parse", "HEAD", cwd=repo)
+        submodule_sha = _git("rev-parse", "HEAD", cwd=submodule)
+        assert _git("ls-tree", target, "--", "src", cwd=repo) == f"160000 commit {submodule_sha}\tsrc"
+
+    assert _git("show", f"{source}:{path}", cwd=repo) == quote
+    assert _git("ls-tree", target, "--", path, cwd=repo) == ""
+    assert f"-{quote}" in _git("diff", "--unified=0", source, target, "--", path, cwd=repo).splitlines()
+    prior = _finding(file=f"./{path}" if boundary == "dot-path" else path, quote=quote)
+    audit_path, rc = _annotate(tmp_path, monkeypatch, repo, source, target, prior=prior, expect_flip=True)
+    assert AGG._NEIGHBOR_EVIDENCE.collect_anchor_updates(
+        findings=[prior], repository="zlxlabs/caller", previous_head_sha=source,
+        current_head_sha=target, token="fixture",
+    ) == {}
+
+    audit = json.loads(audit_path.read_bytes())
+    assert audit["verdict"] == audit["result"]["verdict"] == "fail"
+    assert audit["finding_relation"]["open_findings"] == [prior]
+    assert audit["result"]["findings"] == [prior]
+    assert audit["finding_relation"]["carried_findings"] == [{
+        "id": prior["id"], "carried_from_head_sha": source, "evidence_reason": "blob_evidence_unavailable",
+    }]
+    exit_code, terminal_path, _ = _run_gate(tmp_path, monkeypatch, audit_path, target, annotate_rc=rc)
+    terminal = json.loads(terminal_path.read_bytes())
+    assert exit_code == 1
+    assert terminal["gate_result"] == "fail"
+    assert terminal["finding_relation"]["open_findings"] == [prior]
+
+
 @pytest.mark.parametrize("path", ["./src/module.py", "src/../src/module.py", "/src/module.py", "src//module.py"])
 def test_noncanonical_path_cannot_release_on_changed_blob(tmp_path, monkeypatch, capsys, path):
     repo, source, target = _two_commit_repo(tmp_path, change_file=True)
@@ -489,6 +545,7 @@ def test_noncanonical_path_cannot_release_on_changed_blob(tmp_path, monkeypatch,
     items = CARRY.candidates(
         open_findings=[prior], current_findings=[], source_head_sha=source, current_head_sha=target,
         canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+        is_canonical_path=AGG._NEIGHBOR_EVIDENCE.is_canonical_path,
     )
     assert CARRY.blob_fetch_requests(items) == set()
     for absent in (set(), {(target, path)}):
