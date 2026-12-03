@@ -1,29 +1,12 @@
 #!/usr/bin/env python3
 """Neighbor-evidence collection for drifted disposition receipts (gate#297).
 
-convergence.py implements the pure neighbor-consumption logic but owns no I/O;
-this module is the gate-job side that collects the missing facts for each
-candidate receipt (a signed ``false-positive`` with a ``finding_key`` whose
-``head_sha`` or ``audit_digest`` no longer matches the current round):
+For drifted signed false-positive receipts, load the issuing audit from Silo
+(GitHub artifact download only on Silo rc=2) and require one matching digest.
+Project its scope, shallow-fetch both heads without blob filtering (gate#302),
+read Git hunks, and rerun the allowlisted grep with only its head replaced.
 
-  1. locate the issuing round in the already-loaded PR terminal history by
-     ``head_sha`` and pull that round's canonical primary audit from Silo
-     (falling back to ``gh run download`` on rc=2, the issuance workflow's
-     two-level contract),
-  2. adopt it only when exactly one copy matches the receipt's
-     ``audit_digest`` (``_receipt_audit_digest_matches`` rule), then project
-     the issuing Scope exactly like ``_convergence_scope_from_audit``,
-  3. shallow-fetch both heads (no ``--filter``, gate#302, 300s bounded) and
-     read the real ``git diff --unified=0`` hunks for the anchored file,
-  4. re-run the allowlisted counterevidence grep with only argv index 6
-     (head) replaced by the current head; record real exit/match_count.
-
-Any failure yields exactly one greppable GATE-NEIGHBOR-EVIDENCE-UNAVAILABLE
-line and no evidence, keeping the consumer on its fail-closed reason codes.
-Every git subprocess is timeout-bounded; a timeout is just another
-unavailable reason (``git_fetch_timeout`` / ``git_diff_timeout``), never an
-exception escaping to the gate job.  No retries, no alternate sources;
-failures are never swallowed into evidence.
+Git calls are timeout-bounded. Unavailable evidence is logged, never accepted.
 """
 
 from __future__ import annotations
@@ -136,14 +119,18 @@ def projected_anchor_line(
     return old_line + delta
 
 
-def _finding_anchor_span(finding: Any) -> Optional[tuple[str, int, str]]:
-    """Return a canonical file, line, and exact quote; null lines cannot close findings."""
-    if not isinstance(finding, dict):
-        return None
+def is_canonical_path(path: Any) -> bool:
+    """Accept only literal, repository-relative paths without aliases."""
+    return (
+        isinstance(path, str) and "\0" not in path and "\\" not in path
+        and not {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
+    )
+
+
+def _finding_anchor_span(finding: dict[str, Any]) -> Optional[tuple[str, int, str]]:
     path, line, quote = finding.get("file"), finding.get("line"), finding.get("quote")
     if (
-        not isinstance(path, str) or not path or Path(path).is_absolute()
-        or ".." in Path(path).parts or "\\" in path or type(line) is not int or line < 1
+        not is_canonical_path(path) or type(line) is not int or line < 1
         or not isinstance(quote, str) or not quote
     ):
         return None
@@ -166,8 +153,8 @@ def collect_anchor_updates(
 ) -> Optional[dict[str, Optional[int]]]:
     """Map exact old-source anchors to current lines; deleted lines map to None.
 
-    Missing or unavailable Git evidence returns no update, so stale coordinates
-    are never represented as verified coordinates for the new head.
+    Ineligible paths and paths crossing a non-tree ancestor get no update.
+    Unavailable Git evidence never supplies verified coordinates for the new head.
     """
     candidates = [
         (finding["id"], span)
@@ -204,10 +191,16 @@ def collect_anchor_updates(
             if reason:
                 print(f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={reason}")
                 return None
+        git = ["git", "-C", str(caller_dir)]
+        tree_lookup = _literal_tree_lookup(git, current_head_sha)
         updates: dict[str, Optional[int]] = {}
         for path in {anchor[0] for _finding_id, anchor in candidates}:
+            if not _ancestors_are_trees(
+                tree_lookup, path, timeout_s=_bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline),
+            ):
+                continue
             diff = _run_git(
-                ["git", "-C", str(caller_dir), "diff", "--unified=0",
+                [*git, "--literal-pathspecs", "diff", "--unified=0",
                  previous_head_sha, current_head_sha, "--", path],
                 timeout_s=_bounded_git_timeout_s(_GIT_DIFF_TIMEOUT_S, deadline),
             )
@@ -715,6 +708,21 @@ def collect_carry_file_evidence(
     return blob_oids, verified_absent
 
 
+def _literal_tree_lookup(git: list[str], sha: str) -> list[str]:
+    return [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--"]
+
+
+def _ancestors_are_trees(tree_lookup: list[str], path: str, *, timeout_s: float) -> bool:
+    """Missing ancestors can mean deletion; existing ones must be trees."""
+    ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
+    if not ancestors:
+        return True
+    parents = _run_git([*tree_lookup, *ancestors], timeout_s=timeout_s)
+    return parents.returncode == 0 and (not parents.stdout or parents.stdout.endswith(b"\0")) and all(
+        entry.startswith(b"040000 tree ") for entry in parents.stdout.split(b"\0")[:-1]
+    )
+
+
 def _collect_file_evidence(
     *, repository: str, current_head_sha: str,
     head_paths: Sequence[tuple[str, str]], token: str,
@@ -751,14 +759,12 @@ def _collect_file_evidence(
             if sha not in collector._fetched_heads:
                 continue
             # Carry evidence never resolves aliases; rejected receipts keep their OID-only lookup.
-            if verified_absent is not None and (
-                "\0" in path or "\\" in path or {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
-            ):
+            if verified_absent is not None and not is_canonical_path(path):
                 continue
             check_absence = verified_absent is not None and sha == current_head_sha
             git = ["git", "-C", str(caller_dir)]
             if check_absence:
-                tree_lookup = [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--"]
+                tree_lookup = _literal_tree_lookup(git, sha)
             try:
                 proc = _run_git(
                     [*tree_lookup, path] if check_absence else [*git, "rev-parse", "--verify", f"{sha}:{path}"],
@@ -768,15 +774,9 @@ def _collect_file_evidence(
                     print(f"{unavailable} reason=blob_missing")
                     continue
                 if check_absence and not proc.stdout:
-                    # An empty leaf lookup cannot distinguish deletion from a non-tree ancestor.
-                    ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
-                    if ancestors:
-                        parents = _run_git([*tree_lookup, *ancestors], timeout_s=_GIT_SETUP_TIMEOUT_S)
-                        if parents.returncode != 0 or any(
-                            not entry.startswith(b"040000 tree ") for entry in parents.stdout.split(b"\0")[:-1]
-                        ) or (parents.stdout and not parents.stdout.endswith(b"\0")):
-                            print(f"{unavailable} reason=blob_missing")
-                            continue
+                    if not _ancestors_are_trees(tree_lookup, path, timeout_s=_GIT_SETUP_TIMEOUT_S):
+                        print(f"{unavailable} reason=blob_missing")
+                        continue
                     assert verified_absent is not None
                     verified_absent.add((sha, path))
                     continue

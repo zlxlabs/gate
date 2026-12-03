@@ -258,14 +258,17 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
     git("commit", "-m", "old anchor")
     old_sha = git("rev-parse", "HEAD")
     git("push", "origin", "HEAD:main")
-    if mode == "adjacent":
-        new_lines = old_lines[:17] + ["inserted nearby"] + old_lines[17:]
-    elif mode in {"shift-delete", "unavailable"}:
-        new_lines = old_lines[:16] + ["inserted before quote"] + old_lines[16:]
+    if mode == "file-deleted":
+        git("rm", "--", "src/check.py")
     else:
-        new_lines = [*old_lines[:16], "replacement source bytes", *old_lines[17:]]
-    path.write_text("\n".join(new_lines) + "\n")
-    git("add", "src/check.py")
+        if mode == "adjacent":
+            new_lines = old_lines[:17] + ["inserted nearby"] + old_lines[17:]
+        elif mode in {"shift-delete", "unavailable"}:
+            new_lines = old_lines[:16] + ["inserted before quote"] + old_lines[16:]
+        else:
+            new_lines = [*old_lines[:16], "replacement source bytes", *old_lines[17:]]
+        path.write_text("\n".join(new_lines) + "\n")
+        git("add", "src/check.py")
     git("commit", "-m", "next source")
     new_sha = git("rev-parse", "HEAD")
     third_sha = None
@@ -291,6 +294,7 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
         ("primary_review_v2_with_withdrawal.json", "missing", "silent", ["reliability_alternates_survive_hard_kill"], "pass"),
         ("primary_review_v2_with_withdrawal.json", "empty", "silent", ["reliability_alternates_survive_hard_kill"], "pass"),
         ("primary_review_v2_with_tier.json", "none", "new", ["new-current"], "fail", "changed"),
+        ("primary_review_v2_with_tier.json", "none", "silent", [], "pass", "file-deleted"),
         ("primary_review_v2_with_tier.json", "none", "silent", ["open-with-evidence"], "pass", "adjacent"),
         ("primary_review_v2_with_tier.json", "none", "new", ["open-with-evidence", "new-current"], "fail", "shift-delete"),
         ("primary_review_v2_with_tier.json", "none", "same", ["open-with-evidence"], "fail", "changed"),
@@ -303,7 +307,7 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
     ],
     ids=["old-plus-new", "old-plus-empty", "withdrawal-closes", "same-id-wins", "stable-key-wins",
          "blank-reason-preserves", "unknown-id-preserves", "missing-withdrawal-preserves", "empty-withdrawals-preserves",
-         "anchor-deleted", "adjacent-insertion-preserves", "shift-before-delete-three-rounds",
+         "anchor-deleted", "file-deleted", "adjacent-insertion-preserves", "shift-before-delete-three-rounds",
          "re-report-preserves", "mapped-report-preserves",
          "fetch-unavailable-preserves", "missing-quote-preserves", "wrong-quote-preserves",
          "line-null-preserves", "unavailable-review-preserves"],
@@ -327,7 +331,9 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     remote = None
     previous_head, current_head = "a" * 40, "b" * 40
     third_head = None
-    if anchor_case in {"changed", "adjacent", "shift-delete", "same", "mapped", "unavailable", "missing-quote", "wrong-quote"}:
+    if anchor_case in {
+        "changed", "file-deleted", "adjacent", "shift-delete", "same", "mapped", "unavailable", "missing-quote", "wrong-quote",
+    }:
         remote, previous_head, current_head, third_head = _anchor_git_heads(tmp_path, anchor_case)
     if anchor_case == "line-null":
         finding.update(line=None)
@@ -432,7 +438,7 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
         expected_open_findings = [{**finding, **current_findings[0]}]
     if withdrawal_case == "actual" and report_case == "silent":
         expected_open_findings = []
-    if anchor_case == "changed" and report_case == "new":
+    if anchor_case == "file-deleted" or (anchor_case == "changed" and report_case == "new"):
         expected_open_findings = current_findings
     assert annotated_audit["finding_relation"]["open_findings"] == expected_open_findings
     assert [item["id"] for item in annotated_audit["finding_relation"]["open_findings"]] == expected_ids

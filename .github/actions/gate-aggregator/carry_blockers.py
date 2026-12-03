@@ -34,6 +34,7 @@ def candidates(
     *, open_findings: Iterable[Any], current_findings: Iterable[Any],
     source_head_sha: Any, current_head_sha: str,
     canonical_finding_key: Callable[[dict[str, Any]], str],
+    is_canonical_path: Callable[[Any], bool],
     inherited_keys: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Select only prior open sol/must_respond entries absent from this audit."""
@@ -57,11 +58,6 @@ def candidates(
             or key in current_keys or key in inherited_keys
         ):
             continue
-        # Match the canonical-path restriction at the Git evidence boundary.
-        safe_path = (
-            isinstance(path, str) and "\0" not in path and "\\" not in path
-            and not {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
-        )
         selected.append({
             "id": finding_id,
             "finding_key": key,
@@ -70,7 +66,7 @@ def candidates(
             "file": path if isinstance(path, str) else "",
             "line": finding.get("line"),
             "title": finding.get("title") or finding.get("issue") or "",
-            "_safe_path": safe_path,
+            "_safe_path": is_canonical_path(path),
             "_finding": dict(finding),
         })
     return selected

@@ -439,6 +439,7 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                             finding_id = item.get("id") if isinstance(item, dict) else None
                             if finding_id not in reported and finding_id in anchor_updates:
                                 current_line = anchor_updates[finding_id]
+                                # The collector only closes exact anchors on verified Git paths.
                                 if current_line is None:
                                     continue
                                 item["line"] = current_line
@@ -450,6 +451,7 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                         open_findings=relation.get("open_findings", []), current_findings=findings,
                         source_head_sha=previous.get("head_sha"), current_head_sha=identity.head_sha,
                         canonical_finding_key=_ports._GATE_ACTION.canonical_finding_key,
+                        is_canonical_path=_ports._NEIGHBOR_EVIDENCE.is_canonical_path,
                     )
                     blob_oids, verified_absent = _ports._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(
                         repository=repository, current_head_sha=identity.head_sha,
