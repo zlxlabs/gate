@@ -93,7 +93,7 @@ def _finding(**changes):
     return finding
 
 
-def _audit(*, target: str, current_findings: list[dict] | None = None, attempt=1) -> dict:
+def _audit(*, target: str, current_findings: list[dict] | None = None, run_id=999, attempt=1) -> dict:
     findings = current_findings or []
     verdict = "fail" if findings else "pass"
     return {
@@ -102,7 +102,7 @@ def _audit(*, target: str, current_findings: list[dict] | None = None, attempt=1
         "head_sha": target, "base_sha": "b" * 40, "diff_digest": "d" * 64,
         "policy_version": "policy-v1", "policy_digest": "e" * 64,
         "registry_commit": "a" * 40, "caller_sha": "c" * 40,
-        "reusable_workflow_sha": "f" * 40, "run_id": 999, "run_attempt": attempt,
+        "reusable_workflow_sha": "f" * 40, "run_id": run_id, "run_attempt": attempt,
         "job_id": 777, "reviewer": "fixture", "verdict": verdict, "tier": "personal",
         "shadow_mode": "detached", "expected_shadows": [], "attempts": [], "cost": 0, "tokens": [],
         "result": {"verdict": verdict, "findings": findings, "summary": "fixture review"},
@@ -112,7 +112,7 @@ def _audit(*, target: str, current_findings: list[dict] | None = None, attempt=1
 def _annotate(
     tmp_path, monkeypatch, repo, source, target, *, prior=None, current_findings=None,
     open_findings=None, missing_blobs=False, missing_env=None, expect_flip=False,
-    previous_path=None, attempt=1, blocking_matrix=False,
+    previous_path=None, run_id=999, attempt=1, blocking_matrix=False,
 ):
     if previous_path is None:
         prior = prior or _finding()
@@ -122,14 +122,14 @@ def _annotate(
             "open_findings": [prior] if open_findings is None else open_findings,
         }), encoding="utf-8")
     audit_path = tmp_path / "primary-audit.json"
-    audit = _audit(target=target, current_findings=current_findings, attempt=attempt)
+    audit = _audit(target=target, current_findings=current_findings, run_id=run_id, attempt=attempt)
     if blocking_matrix:
         audit["blocking_matrix"] = {"version": 1, "tier": "personal"}
     audit_path.write_text(json.dumps(audit), encoding="utf-8")
     monkeypatch.setenv("GITHUB_REPOSITORY", "zlxlabs/caller")
     monkeypatch.setenv("REPOSITORY_ID", "123")
     monkeypatch.setenv("HEAD_SHA", target)
-    monkeypatch.setenv("RUN_ID", "999")
+    monkeypatch.setenv("RUN_ID", str(run_id))
     monkeypatch.setenv("RUN_ATTEMPT", str(attempt))
     monkeypatch.setenv("PR_NUMBER", "42")
     monkeypatch.setenv("GH_TOKEN", "fixture-token")
@@ -155,7 +155,7 @@ def _annotate(
 
 def _run_gate(
     tmp_path, monkeypatch, audit_path, target, *, quality_result="success", receipts=(), annotate_rc,
-    review_primary_failed=False, attempt=1,
+    review_primary_failed=False, run_id=999, attempt=1,
 ):
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir(exist_ok=True)
@@ -175,7 +175,7 @@ def _run_gate(
         "--runner", "self", "--is-draft", "false", "--is-fork", "false",
         "--pr-author-json", '"owner"', "--review-expected", "true",
         "--repository-id", "123", "--repository", "zlxlabs/caller",
-        "--head-sha", target, "--run-id", "999", "--run-attempt", str(attempt),
+        "--head-sha", target, "--run-id", str(run_id), "--run-attempt", str(attempt),
         "--pr-number", "42", "--audit-source-attempt", str(attempt),
         "--audit-artifact-name", "primary-audit-v2-fixture",
         "--audit-dir", str(audit_dir), "--terminal-path", str(terminal),
@@ -592,47 +592,51 @@ def ledger_round(tmp_path, monkeypatch):
         "history_unavailable", (), AGG.HistoryLoad(),
     ))
 
-    def run(repo, head, attempt, *, current=(), expect_flip=False, issue_receipt=False):
-        work = tmp_path / f"attempt-{attempt}"
+    def run(repo, head, run_id, attempt=1, *, current=(), expect_flip=False, issue_receipt=False):
+        work = tmp_path / f"run-{run_id}-attempt-{attempt}"
         work.mkdir()
         previous = work / "previous-findings.json"
+        has_previous = latest.exists()
         assert AGG.main([
             "--render-previous-context", "--repository-id", "123", "--pr-number", "42",
-            "--run-id", "999", "--run-attempt", str(attempt), "--previous-json", str(previous),
+            "--run-id", str(run_id), "--run-attempt", str(attempt), "--previous-json", str(previous),
         ]) == 0
         context = json.loads(previous.read_bytes())
+        assert context["available"] is has_previous
         audit_path, rc = _annotate(
             work, monkeypatch, repo, context.get("head_sha"), head,
-            previous_path=previous, attempt=attempt, current_findings=list(current),
+            previous_path=previous, run_id=run_id, attempt=attempt, current_findings=list(current),
             expect_flip=expect_flip, blocking_matrix=True,
         )
         audit = json.loads(audit_path.read_bytes())
         receipts = (_issue_rejected(work, audit_path, audit),) if issue_receipt else ()
         rc, terminal_path, _ = _run_gate(
-            work, monkeypatch, audit_path, head, annotate_rc=rc, attempt=attempt,
+            work, monkeypatch, audit_path, head, annotate_rc=rc, run_id=run_id, attempt=attempt,
             receipts=receipts, review_primary_failed=bool(current),
         )
         terminal = json.loads(terminal_path.read_bytes())
         entry = LEDGER.build_entry(
-            repository="zlxlabs/caller", pr_number=42, run_id=999, run_attempt=attempt, head_sha=head,
-            preflight={"diff_lines": 1, "classification": "single", "review_plan": "single"},
+            repository="zlxlabs/caller", pr_number=42, run_id=run_id, run_attempt=attempt, head_sha=head,
+            preflight={
+                "diff_lines": 1, "classification": "single", "review_plan": "single",
+                "thresholds": {"single_turn_lines": 4000},
+            },
             audit=audit, terminal_envelope=terminal,
         )
         LEDGER.write_ledger(latest, entry)
         raw = latest.read_bytes()
         recorded = json.loads(raw)
         assert raw == (json.dumps(recorded, ensure_ascii=False, sort_keys=True) + "\n").encode()
-        assert (recorded["head_sha"], recorded["run_attempt"]) == (head, attempt)
+        assert (recorded["head_sha"], recorded["run_id"], recorded["run_attempt"]) == (head, run_id, attempt)
         assert recorded["finding_relation"] == terminal["finding_relation"]
-        assert context["available"] is (attempt > 1)
         return rc, terminal, recorded["finding_relation"]["open_findings"], context
 
     return run
 
 
 def _issue_rejected(work, audit_path, audit):
-    head, attempt = audit["head_sha"], audit["run_attempt"]
-    scope, missing = AGG._convergence_scope_from_audit(audit, AGG.Identity(123, head, 999, attempt, 42))
+    head, run_id, attempt = audit["head_sha"], audit["run_id"], audit["run_attempt"]
+    scope, missing = AGG._convergence_scope_from_audit(audit, AGG.Identity(123, head, run_id, attempt, 42))
     assert scope is not None and not missing
     proc = subprocess.run([
         sys.executable, str(ISSUE_RECEIPT_PATH), "issue", "--disposition", "rejected",
@@ -653,11 +657,11 @@ def _issue_rejected(work, audit_path, audit):
 def test_unhandled_sol_finding_survives_same_head_ledger_rerun(tmp_path, ledger_round):
     repo, h1, h2 = _two_commit_repo(tmp_path)
     finding = _finding()
-    rc, terminal, opened, _ = ledger_round(repo, h1, 1)
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998)
     assert (rc, terminal["gate_result"], opened) == (0, "pass", [])
-    rc, terminal, opened, _ = ledger_round(repo, h2, 2, current=[finding])
+    rc, terminal, opened, _ = ledger_round(repo, h2, 999, current=[finding])
     assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
-    rc, terminal, opened, previous = ledger_round(repo, h2, 3, expect_flip=True)
+    rc, terminal, opened, previous = ledger_round(repo, h2, 999, 2, expect_flip=True)
     assert previous["open_findings"] == [finding]
     assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
     assert terminal["finding_relation"]["carried_findings"] == [{
@@ -669,12 +673,12 @@ def test_unhandled_sol_finding_survives_same_head_ledger_rerun(tmp_path, ledger_
 def test_git_release_does_not_revive_after_ledger_rerun(tmp_path, ledger_round, delete_file):
     repo, h1, h2 = _two_commit_repo(tmp_path, change_file=not delete_file, delete_file=delete_file)
     finding = _finding()
-    rc, terminal, opened, _ = ledger_round(repo, h1, 1, current=[finding])
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998, current=[finding])
     assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
-    rc, terminal, released_open, previous = ledger_round(repo, h2, 2)
+    rc, terminal, released_open, previous = ledger_round(repo, h2, 999)
     assert previous["open_findings"] == [finding]
     assert (rc, terminal["gate_result"]) == (0, "pass")
-    rc, terminal, opened, previous = ledger_round(repo, h2, 3)
+    rc, terminal, opened, previous = ledger_round(repo, h2, 999, 2)
     assert (released_open, previous["open_findings"], opened) == ([], [], [])
     assert (rc, terminal["gate_result"]) == (0, "pass")
 
@@ -682,13 +686,13 @@ def test_git_release_does_not_revive_after_ledger_rerun(tmp_path, ledger_round, 
 def test_consumed_rejected_receipt_does_not_revive_after_ledger_rerun(tmp_path, ledger_round):
     repo, h1, _ = _two_commit_repo(tmp_path)
     finding = _finding()
-    rc, terminal, opened, _ = ledger_round(repo, h1, 1, current=[finding])
+    rc, terminal, opened, _ = ledger_round(repo, h1, 999, current=[finding])
     assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
-    rc, terminal, rejected_open, previous = ledger_round(repo, h1, 2, current=[finding], issue_receipt=True)
+    rc, terminal, rejected_open, previous = ledger_round(repo, h1, 999, 2, current=[finding], issue_receipt=True)
     assert previous["open_findings"] == [finding]
     assert (rc, terminal["gate_result"], terminal["reason_code"]) == (0, "pass", "disposition_resolved")
     assert terminal["disposition_receipt_consumption"]["consumed_count"] == 1
-    rc, terminal, opened, previous = ledger_round(repo, h1, 3)
+    rc, terminal, opened, previous = ledger_round(repo, h1, 999, 3)
     assert (rejected_open, previous["open_findings"], opened) == ([], [], [])
     assert (rc, terminal["gate_result"]) == (0, "pass")
 
