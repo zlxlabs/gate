@@ -459,9 +459,16 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                     ) if carry_candidates and token and repository else ({}, set())
                     if carry_candidates and not (token and repository):
                         print("GATE-CARRY-BLOCKER-EVIDENCE-UNAVAILABLE reason=environment_missing")
-                    carried = _ports._CARRY_BLOCKERS.audit_additions(
-                        carry_candidates, _ports._CARRY_BLOCKERS.blockers(carry_candidates, blob_oids, verified_absent),
-                    )
+                    decisions = _ports._CARRY_BLOCKERS.blockers(carry_candidates, blob_oids, verified_absent)
+                    blocked_ids = {decision["id"] for decision in decisions}
+                    # Candidates come from this ID-deduplicated open set. Only a
+                    # verified release omits a candidate from the blocker decisions.
+                    released_ids = {item["id"] for item in carry_candidates} - blocked_ids
+                    if released_ids:
+                        relation["open_findings"] = [
+                            item for item in relation["open_findings"] if item.get("id") not in released_ids
+                        ]
+                    carried = _ports._CARRY_BLOCKERS.audit_additions(carry_candidates, decisions)
                     if carried:
                         findings.extend(finding for finding, _ in carried)
                         relation["carried_findings"] = [metadata for _, metadata in carried]
