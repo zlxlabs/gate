@@ -451,14 +451,14 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                         source_head_sha=previous.get("head_sha"), current_head_sha=identity.head_sha,
                         canonical_finding_key=_ports._GATE_ACTION.canonical_finding_key,
                     )
-                    blob_oids = _ports._NEIGHBOR_EVIDENCE.collect_file_blob_oids(
+                    blob_oids, verified_absent = _ports._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(
                         repository=repository, current_head_sha=identity.head_sha,
                         head_paths=sorted(_ports._CARRY_BLOCKERS.blob_fetch_requests(carry_candidates)), token=token,
-                    ) if carry_candidates and token and repository else {}
+                    ) if carry_candidates and token and repository else ({}, set())
                     if carry_candidates and not (token and repository):
                         print("GATE-CARRY-BLOCKER-EVIDENCE-UNAVAILABLE reason=environment_missing")
                     carried = _ports._CARRY_BLOCKERS.audit_additions(
-                        carry_candidates, _ports._CARRY_BLOCKERS.blockers(carry_candidates, blob_oids),
+                        carry_candidates, _ports._CARRY_BLOCKERS.blockers(carry_candidates, blob_oids, verified_absent),
                     )
                     if carried:
                         findings.extend(finding for finding, _ in carried)

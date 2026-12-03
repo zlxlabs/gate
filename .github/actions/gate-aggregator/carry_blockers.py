@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Pure carry-blocker selection for unresolved sol must_respond findings.
+"""Carry-blocker selection and audit reporting for unresolved sol must_respond findings.
 
-Git I/O stays in neighbor_evidence.py; this module consumes its verified
-``(commit SHA, path) -> blob OID`` evidence and fails closed when evidence is
-missing. It has no second evidence implementation.
+Git I/O stays in neighbor_evidence.py; this module consumes verified blob OIDs
+and current-head absences, and fails closed when evidence is missing.
 """
 from __future__ import annotations
 
 import re
-from typing import Any, Callable, Iterable, Mapping
+import sys
+from typing import Any, Callable, Collection, Iterable, Mapping
 
 _INFRA_PREFIX = "sol_verify_infra."
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -57,10 +57,10 @@ def candidates(
             or key in current_keys or key in inherited_keys
         ):
             continue
+        # Match the canonical-path restriction at the Git evidence boundary.
         safe_path = (
-            isinstance(path, str) and bool(path)
-            and not path.startswith("/") and "\\" not in path
-            and ".." not in path.split("/")
+            isinstance(path, str) and "\0" not in path and "\\" not in path
+            and not {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
         )
         selected.append({
             "id": finding_id,
@@ -84,6 +84,8 @@ def audit_additions(
     additions = []
     for decision in decisions:
         item = by_key[(decision["id"], decision["finding_key"])]
+        if decision["evidence_reason"] == "blob_evidence_unavailable":
+            print(f"GATE-CARRIED-FINDING id={item['id']} reason=blob_evidence_unavailable", file=sys.stderr)
         additions.append((
             dict(item["_finding"]),
             {
@@ -103,33 +105,37 @@ def blob_fetch_requests(items: Iterable[dict[str, Any]]) -> set[tuple[str, str]]
         target = item["current_head_sha"]
         path = item["file"]
         if (
-            item["_safe_path"] and isinstance(source, str) and _SHA_RE.fullmatch(source)
-            and isinstance(target, str) and _SHA_RE.fullmatch(target)
+            not item["_safe_path"]
+            or not isinstance(source, str) or not _SHA_RE.fullmatch(source)
+            or not isinstance(target, str) or not _SHA_RE.fullmatch(target)
         ):
-            requests.add((source, path))
-            requests.add((target, path))
+            continue
+        requests.update(((source, path), (target, path)))
     return requests
 
 
 def blockers(
     items: Iterable[dict[str, Any]], blob_oids: Mapping[tuple[str, str], str],
+    verified_absent: Collection[tuple[str, str]] = (),
 ) -> list[dict[str, Any]]:
-    """Return unchanged or unverifiable carry entries; changed files release."""
+    """Release only when a verified source blob changed or is verified absent at target."""
     result: list[dict[str, Any]] = []
     for item in items:
         source = item["source_head_sha"]
         target = item["current_head_sha"]
         path = item["file"]
-        if not item["_safe_path"]:
-            reason = "file_path_unavailable"
-        elif not isinstance(source, str) or not _SHA_RE.fullmatch(source):
-            reason = "source_head_unavailable"
+        if not item["_safe_path"] or not isinstance(source, str) or not _SHA_RE.fullmatch(source):
+            reason = "blob_evidence_unavailable"
         elif not isinstance(target, str) or not _SHA_RE.fullmatch(target):
             reason = "current_head_unavailable"
         else:
             old_oid = blob_oids.get((source, path))
             new_oid = blob_oids.get((target, path))
-            if not isinstance(old_oid, str) or not old_oid or not isinstance(new_oid, str) or not new_oid:
+            if not isinstance(old_oid, str) or not old_oid:
+                reason = "blob_evidence_unavailable"
+            elif (target, path) in verified_absent:
+                continue
+            elif not isinstance(new_oid, str) or not new_oid:
                 reason = "blob_evidence_unavailable"
             elif old_oid != new_oid:
                 continue

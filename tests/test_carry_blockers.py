@@ -41,24 +41,30 @@ GIT_ENV = {
 
 def _git(*args: str, cwd: Path) -> str:
     proc = subprocess.run(
-        ["git", *args], cwd=cwd, env={**os.environ, **GIT_ENV},
+        ["git", "-c", "core.hooksPath=/dev/null", *args], cwd=cwd, env={**os.environ, **GIT_ENV},
         check=True, capture_output=True, text=True,
     )
     return proc.stdout.strip()
 
 
-def _two_commit_repo(tmp_path: Path, *, change_file: bool = False) -> tuple[Path, str, str]:
+def _two_commit_repo(
+    tmp_path: Path, *, change_file: bool = False, delete_file: bool = False, file: str = "src/module.py",
+) -> tuple[Path, str, str]:
     repo = tmp_path / "caller"
     repo.mkdir()
     _git("init", "-q", "-b", "main", cwd=repo)
-    (repo / "src").mkdir()
-    (repo / "src/module.py").write_text("answer = 42\n", encoding="utf-8")
-    _git("add", "src/module.py", cwd=repo)
+    path = repo / file
+    path.parent.mkdir(parents=True)
+    path.write_text("answer = 42\n", encoding="utf-8")
+    _git("add", "--", file, cwd=repo)
     _git("commit", "-qm", "previous review head", cwd=repo)
     source = _git("rev-parse", "HEAD", cwd=repo)
-    if change_file:
-        (repo / "src/module.py").write_text("answer = 43\n", encoding="utf-8")
-        _git("add", "src/module.py", cwd=repo)
+    if delete_file:
+        _git("rm", "--", file, cwd=repo)
+        _git("commit", "-qm", "delete finding file", cwd=repo)
+    elif change_file:
+        path.write_text("answer = 43\n", encoding="utf-8")
+        _git("add", "--", file, cwd=repo)
         _git("commit", "-qm", "change finding file", cwd=repo)
     else:
         _git("commit", "--allow-empty", "-qm", "new head, same file blob", cwd=repo)
@@ -103,7 +109,7 @@ def _audit(*, target: str, current_findings: list[dict] | None = None) -> dict:
 
 def _annotate(
     tmp_path, monkeypatch, repo, source, target, *, prior=None, current_findings=None,
-    open_findings=None, missing_blobs=False, expect_flip=False,
+    open_findings=None, missing_blobs=False, missing_env=None, expect_flip=False,
 ):
     prior = prior or _finding()
     previous_path = tmp_path / "previous-findings.json"
@@ -120,17 +126,17 @@ def _annotate(
     monkeypatch.setenv("RUN_ATTEMPT", "1")
     monkeypatch.setenv("PR_NUMBER", "42")
     monkeypatch.setenv("GH_TOKEN", "fixture-token")
-    monkeypatch.setattr(AGG._NEIGHBOR_EVIDENCE, "collect_anchor_updates", lambda **_kwargs: None)
+    if missing_env:
+        monkeypatch.delenv(missing_env)
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    git_config = tmp_path / "gitconfig"
+    remote = tmp_path / "nonexistent-repo" if missing_blobs else repo
+    git_config.write_text(
+        f'[url "{remote.as_uri()}"]\n\tinsteadOf = https://github.com/zlxlabs/caller.git\n', encoding="utf-8",
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(git_config))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
 
-    def collect_blobs(*, head_paths, **_kwargs):
-        if missing_blobs:
-            return {}
-        return {
-            (sha, path): _git("rev-parse", "--verify", f"{sha}:{path}", cwd=repo)
-            for sha, path in head_paths
-        }
-
-    monkeypatch.setattr(AGG._NEIGHBOR_EVIDENCE, "collect_file_blob_oids", collect_blobs)
     rc = AGG._annotate_primary_audit_cli([
         "--audit-path", str(audit_path), "--previous-findings-path", str(previous_path),
     ])
@@ -340,6 +346,161 @@ def test_blob_evidence_failure_carries_and_exposes_reason_in_primary_audit(tmp_p
     assert exit_code == 1
     assert terminal["gate_result"] == "fail"
     assert terminal["finding_relation"]["carried_findings"][0]["evidence_reason"] == "blob_evidence_unavailable"
+
+
+@pytest.mark.parametrize(("source", "old_oid"), [
+    ("a" * 40, "d" * 40),
+    ("a" * 40, None),
+    ("a" * 40, ""),
+    ("a" * 40, b"d" * 40),
+    (None, None),
+    ("a" * 39, None),
+], ids=["verified-source", "missing-oid", "empty-oid", "non-string-oid", "missing-sha", "invalid-sha"])
+def test_verified_current_absence_requires_source_oid(source, old_oid):
+    target, prior = "b" * 40, _finding()
+    items = CARRY.candidates(
+        open_findings=[prior], current_findings=[], source_head_sha=source, current_head_sha=target,
+        canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+    )
+    assert len(items) == 1
+    path = prior["file"]
+    blob_oids = {} if old_oid is None else {(source, path): old_oid}
+    blockers = CARRY.blockers(items, blob_oids, verified_absent={(target, path)})
+    assert [item["evidence_reason"] for item in blockers] == (
+        [] if isinstance(old_oid, str) and old_oid else ["blob_evidence_unavailable"]
+    )
+    blockers = CARRY.blockers(items, blob_oids, verified_absent={("c" * 40, path)})
+    assert [item["evidence_reason"] for item in blockers] == ["blob_evidence_unavailable"]
+    assert CARRY.blob_fetch_requests(items) == (
+        {(source, path), (target, path)} if source == "a" * 40 else set()
+    )
+    assert CARRY.blob_fetch_requests([items[0] | {"current_head_sha": "b" * 39}]) == set()
+
+
+@pytest.mark.parametrize(("case", "reason", "diagnostic"), [
+    ("deleted", None, None),
+    ("deleted-no-source", "blob_evidence_unavailable", None),
+    ("deleted-source-fetch-failed", "blob_evidence_unavailable", "git_fetch_failed"),
+    ("unchanged", "blob_unchanged", None),
+    ("fetch-failed", "blob_evidence_unavailable", "git_fetch_failed"),
+    ("fetch-timeout", "blob_evidence_unavailable", "git_fetch_timeout"),
+    ("tree-query-failed", "blob_evidence_unavailable", "blob_missing"),
+    ("tree-query-timeout", "blob_evidence_unavailable", "blob_lookup_timeout"),
+    ("ancestor-query-failed", "blob_evidence_unavailable", "blob_missing"),
+    ("ancestor-query-timeout", "blob_evidence_unavailable", "blob_lookup_timeout"),
+    ("invalid-path", "blob_evidence_unavailable", None),
+    ("GH_TOKEN", "blob_evidence_unavailable", "environment_missing"),
+    ("GITHUB_REPOSITORY", "blob_evidence_unavailable", "environment_missing"),
+])
+def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, case, reason, diagnostic):
+    path = "patrol/checks/silo_pending_runs.py"
+    repo, source, target = _two_commit_repo(tmp_path, delete_file=case != "unchanged", file=path)
+    real_git = AGG._NEIGHBOR_EVIDENCE._run_git
+
+    def git_with_fault(argv, **kwargs):
+        if case == "fetch-timeout" and argv[3:4] == ["fetch"] and argv[-1] == target:
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
+        if argv[3:5] == ["--literal-pathspecs", "ls-tree"]:
+            assert argv[5:9] == ["--full-tree", "-z", target, "--"]
+            if argv[9:] == [path]:
+                if case == "tree-query-failed":
+                    return subprocess.CompletedProcess(argv, 128, stdout=b"")
+                if case == "tree-query-timeout":
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
+            else:
+                assert argv[9:] == ["patrol", "patrol/checks"]
+                if case == "ancestor-query-failed":
+                    return subprocess.CompletedProcess(argv, 128, stdout=b"")
+                if case == "ancestor-query-timeout":
+                    raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
+        return real_git(argv, **kwargs)
+
+    monkeypatch.setattr(AGG._NEIGHBOR_EVIDENCE, "_run_git", git_with_fault)
+    if case == "deleted-no-source":
+        source = None
+    elif case == "deleted-source-fetch-failed":
+        source = "f" * 40
+    prior = _finding(file=f"./{path}" if case == "invalid-path" else path)
+    audit_path, _ = _annotate(
+        tmp_path, monkeypatch, repo, source, target, prior=prior, expect_flip=reason is not None,
+        missing_blobs=case == "fetch-failed",
+        missing_env=case if case in {"GH_TOKEN", "GITHUB_REPOSITORY"} else None,
+    )
+    audit = json.loads(audit_path.read_bytes())
+    out, err = capsys.readouterr()
+    if diagnostic:
+        assert f"GATE-CARRY-BLOCKER-EVIDENCE-UNAVAILABLE reason={diagnostic}" in out
+    if reason == "blob_evidence_unavailable":
+        assert f"GATE-CARRIED-FINDING id={prior['id']} reason={reason}" in err
+    if reason is None:
+        assert audit["result"]["verdict"] == audit["verdict"] == "pass"
+        assert audit["result"]["findings"] == []
+        assert "carried_findings" not in audit["finding_relation"]
+        assert "GATE-CARRIED-FINDING" not in out
+        assert "GATE-CARRY-VERDICT-FLIP" not in out
+    else:
+        assert audit["result"]["verdict"] == audit["verdict"] == "fail"
+        assert audit["result"]["findings"] == [prior]
+        assert audit["finding_relation"]["carried_findings"] == [{
+            "id": prior["id"], "carried_from_head_sha": source, "evidence_reason": reason,
+        }]
+        assert f"GATE-CARRIED-FINDING id={prior['id']} reason={reason}" in out
+
+
+@pytest.mark.parametrize(("mode", "kind"), [("160000", "commit"), ("100644", "blob"), ("120000", "blob")])
+def test_non_tree_ancestor_is_not_verified_absent(tmp_path, monkeypatch, capsys, mode, kind):
+    ancestor, path = "src/checks", "src/checks/module.py"
+    repo, source, _ = _two_commit_repo(tmp_path, delete_file=True, file=path)
+    old_oid = _git("rev-parse", f"{source}:{path}", cwd=repo)
+    replacement = source if kind == "commit" else old_oid
+    _git("update-index", "--add", "--cacheinfo", f"{mode},{replacement},{ancestor}", cwd=repo)
+    _git("commit", "--amend", "-qm", "replace finding directory", cwd=repo)
+    target = _git("rev-parse", "HEAD", cwd=repo)
+    assert _git("ls-tree", target, "--", ancestor, cwd=repo) == f"{mode} {kind} {replacement}\t{ancestor}"
+    assert _git("--literal-pathspecs", "ls-tree", "--full-tree", "-z", target, "--", path, cwd=repo) == ""
+
+    prior = _finding(file=path)
+    audit_path, _ = _annotate(tmp_path, monkeypatch, repo, source, target, prior=prior, expect_flip=True)
+    audit = json.loads(audit_path.read_bytes())
+    assert audit["result"]["findings"] == [prior]
+    assert audit["finding_relation"]["carried_findings"] == [{
+        "id": prior["id"], "carried_from_head_sha": source, "evidence_reason": "blob_evidence_unavailable",
+    }]
+    assert f"GATE-CARRIED-FINDING id={prior['id']} reason=blob_evidence_unavailable" in capsys.readouterr().err
+    assert AGG._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(
+        repository="zlxlabs/caller", current_head_sha=target,
+        head_paths=[(source, path), (target, path)], token="fixture",
+    ) == ({(source, path): old_oid}, set())
+
+
+@pytest.mark.parametrize("path", ["./src/module.py", "src/../src/module.py", "/src/module.py", "src//module.py"])
+def test_noncanonical_path_cannot_release_on_changed_blob(tmp_path, monkeypatch, capsys, path):
+    repo, source, target = _two_commit_repo(tmp_path, change_file=True)
+    requests = [(source, path), (target, path)]
+    changed_oids = {(sha, path): _git("rev-parse", f"{sha}:src/module.py", cwd=repo) for sha, _ in requests}
+    assert changed_oids[(source, path)] != changed_oids[(target, path)]
+    prior = _finding(file=path)
+    audit_path, _ = _annotate(tmp_path, monkeypatch, repo, source, target, prior=prior, expect_flip=True)
+    audit = json.loads(audit_path.read_bytes())
+    assert audit["result"]["findings"] == [prior]
+    assert audit["finding_relation"]["carried_findings"][0]["evidence_reason"] == "blob_evidence_unavailable"
+    assert f"GATE-CARRIED-FINDING id={prior['id']} reason=blob_evidence_unavailable" in capsys.readouterr().err
+
+    items = CARRY.candidates(
+        open_findings=[prior], current_findings=[], source_head_sha=source, current_head_sha=target,
+        canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+    )
+    assert CARRY.blob_fetch_requests(items) == set()
+    for absent in (set(), {(target, path)}):
+        assert [b["evidence_reason"] for b in CARRY.blockers(items, changed_oids, absent)] == [
+            "blob_evidence_unavailable",
+        ]
+    collect_args = dict(
+        repository="zlxlabs/caller", current_head_sha=target, head_paths=requests, token="fixture",
+    )
+    assert AGG._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(**collect_args) == ({}, set())
+    if path.startswith("./"):
+        assert AGG._NEIGHBOR_EVIDENCE.collect_file_blob_oids(**collect_args) == changed_oids
 
 
 def test_no_carry_blocker_keeps_terminal_golden_shape():
