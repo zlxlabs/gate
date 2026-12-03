@@ -37,6 +37,16 @@ if _GATE_ACTION is None:
     _GATE_ACTION = importlib.util.module_from_spec(_GATE_ACTION_SPEC)
     sys.modules[_GATE_ACTION_NAME] = _GATE_ACTION
     _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
+_CARRY_NAME = "gate_carry_findings_from_aggregate"
+_CARRY = sys.modules.get(_CARRY_NAME)
+if _CARRY is None:
+    _CARRY_SPEC = importlib.util.spec_from_file_location(
+        _CARRY_NAME, Path(__file__).with_name("carry_findings.py"),
+    )
+    assert _CARRY_SPEC and _CARRY_SPEC.loader
+    _CARRY = importlib.util.module_from_spec(_CARRY_SPEC)
+    sys.modules[_CARRY_NAME] = _CARRY
+    _CARRY_SPEC.loader.exec_module(_CARRY)
 
 from gate_aggregate_models import Outcome, _is_strict_int  # noqa: E402
 
@@ -313,7 +323,7 @@ def _consume_explicit_withdrawals(
 def _close_consumed_false_positive_carry(
     relation: dict[str, Any], findings: list[Any], disposition_audit: Any,
 ) -> dict[str, Any]:
-    """Close only current open carry entries consumed by a valid refuted receipt."""
+    """Close consumed receipt targets and any eligible prior ID of a rejected repeat."""
     open_findings = relation.get("open_findings")
     if not isinstance(open_findings, list):
         return relation
@@ -324,24 +334,42 @@ def _close_consumed_false_positive_carry(
     if len(recorded_receipts) != len(recorded_finding_ids):
         return relation
 
-    current_keys_by_id: dict[str, list[str]] = {}
+    current_by_id: dict[str, list[dict[str, Any]]] = {}
     for finding in findings:
-        if not isinstance(finding, dict):
-            continue
-        finding_id = finding.get("id")
-        if not isinstance(finding_id, str) or not finding_id:
-            continue
-        if finding.get("severity") not in _CONVERGENCE.P1_SEVERITIES:
-            continue
-        current_keys_by_id.setdefault(finding_id, []).append(_CONVERGENCE.canonical_finding_key(finding))
+        if isinstance(finding, dict) and isinstance(finding.get("id"), str) and finding["id"]:
+            current_by_id.setdefault(finding["id"], []).append(finding)
 
     closed: set[tuple[str, str]] = set()
     for receipt, finding_id in zip(recorded_receipts, recorded_finding_ids):
-        if receipt.disposition != "false-positive" or _CONVERGENCE._counterevidence_reason(receipt):
+        targets = current_by_id.get(finding_id, [])
+        if len(targets) != 1:
             continue
-        current_keys = current_keys_by_id.get(finding_id, [])
-        if len(current_keys) == 1:
-            closed.add((finding_id, current_keys[0]))
+        target = targets[0]
+        if receipt.disposition == "false-positive":
+            if target.get("severity") not in _CONVERGENCE.P1_SEVERITIES or _CONVERGENCE._counterevidence_reason(receipt):
+                continue
+        elif receipt.disposition != "rejected" or not _CARRY._rejected_releases(target):
+            continue
+        key = _CONVERGENCE.canonical_finding_key(target)
+        closed.add((finding_id, key))
+        if receipt.disposition != "rejected":
+            continue
+        prior_ids = {
+            item["previous_finding_id"] for item in relation["items"]
+            if item.get("id") == finding_id and item["relation_to_previous"] == "repeat"
+        }
+        if len(prior_ids) != 1:
+            continue
+        prior_id = prior_ids.pop()
+        # Do not close an independently reported current finding by alias.
+        if prior_id not in current_by_id and any(
+            isinstance(finding, dict)
+            and finding.get("id") == prior_id
+            and _CARRY._rejected_releases(finding)
+            and _CONVERGENCE.canonical_finding_key(finding) == key
+            for finding in open_findings
+        ):
+            closed.add((prior_id, key))
     if not closed:
         return relation
     return {

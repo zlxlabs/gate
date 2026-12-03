@@ -14,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 AGGREGATE_PATH = ROOT / ".github/actions/gate-aggregator/aggregate.py"
 LEDGER_PATH = ROOT / ".github/actions/review-ledger/build_ledger.py"
+ISSUE_RECEIPT_PATH = ROOT / ".github/actions/gate-disposition/issue_receipt.py"
 
 
 def _load(name: str, path: Path):
@@ -92,38 +93,44 @@ def _finding(**changes):
     return finding
 
 
-def _audit(*, target: str, current_findings: list[dict] | None = None) -> dict:
+def _audit(*, target: str, current_findings: list[dict] | None = None, run_id=999, attempt=1) -> dict:
     findings = current_findings or []
     verdict = "fail" if findings else "pass"
     return {
         "kind": "primary_review", "schema_version": 1,
         "repository_id": 123, "repository": "zlxlabs/caller", "pr": 42,
         "head_sha": target, "base_sha": "b" * 40, "diff_digest": "d" * 64,
-        "policy_version": "policy-v1", "policy_digest": "p" * 64,
-        "registry_commit": "r" * 40, "caller_sha": "c" * 40,
-        "reusable_workflow_sha": "w" * 40, "run_id": 999, "run_attempt": 1,
+        "policy_version": "policy-v1", "policy_digest": "e" * 64,
+        "registry_commit": "a" * 40, "caller_sha": "c" * 40,
+        "reusable_workflow_sha": "f" * 40, "run_id": run_id, "run_attempt": attempt,
         "job_id": 777, "reviewer": "fixture", "verdict": verdict, "tier": "personal",
-        "result": {"verdict": verdict, "findings": findings},
+        "shadow_mode": "detached", "expected_shadows": [], "attempts": [], "cost": 0, "tokens": [],
+        "result": {"verdict": verdict, "findings": findings, "summary": "fixture review"},
     }
 
 
 def _annotate(
     tmp_path, monkeypatch, repo, source, target, *, prior=None, current_findings=None,
     open_findings=None, missing_blobs=False, missing_env=None, expect_flip=False,
+    previous_path=None, run_id=999, attempt=1, blocking_matrix=False,
 ):
-    prior = prior or _finding()
-    previous_path = tmp_path / "previous-findings.json"
-    previous_path.write_text(json.dumps({
-        "available": True, "head_sha": source, "findings": [prior],
-        "open_findings": [prior] if open_findings is None else open_findings,
-    }), encoding="utf-8")
+    if previous_path is None:
+        prior = prior or _finding()
+        previous_path = tmp_path / "previous-findings.json"
+        previous_path.write_text(json.dumps({
+            "available": True, "head_sha": source, "findings": [prior],
+            "open_findings": [prior] if open_findings is None else open_findings,
+        }), encoding="utf-8")
     audit_path = tmp_path / "primary-audit.json"
-    audit_path.write_text(json.dumps(_audit(target=target, current_findings=current_findings)), encoding="utf-8")
+    audit = _audit(target=target, current_findings=current_findings, run_id=run_id, attempt=attempt)
+    if blocking_matrix:
+        audit["blocking_matrix"] = {"version": 1, "tier": "personal"}
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
     monkeypatch.setenv("GITHUB_REPOSITORY", "zlxlabs/caller")
     monkeypatch.setenv("REPOSITORY_ID", "123")
     monkeypatch.setenv("HEAD_SHA", target)
-    monkeypatch.setenv("RUN_ID", "999")
-    monkeypatch.setenv("RUN_ATTEMPT", "1")
+    monkeypatch.setenv("RUN_ID", str(run_id))
+    monkeypatch.setenv("RUN_ATTEMPT", str(attempt))
     monkeypatch.setenv("PR_NUMBER", "42")
     monkeypatch.setenv("GH_TOKEN", "fixture-token")
     if missing_env:
@@ -146,7 +153,10 @@ def _annotate(
     return audit_path, rc
 
 
-def _run_gate(tmp_path, monkeypatch, audit_path, target, *, quality_result="success", receipts=(), annotate_rc, review_primary_failed=False):
+def _run_gate(
+    tmp_path, monkeypatch, audit_path, target, *, quality_result="success", receipts=(), annotate_rc,
+    review_primary_failed=False, run_id=999, attempt=1,
+):
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir(exist_ok=True)
     (audit_dir / "primary-review-audit.json").write_bytes(audit_path.read_bytes())
@@ -165,8 +175,8 @@ def _run_gate(tmp_path, monkeypatch, audit_path, target, *, quality_result="succ
         "--runner", "self", "--is-draft", "false", "--is-fork", "false",
         "--pr-author-json", '"owner"', "--review-expected", "true",
         "--repository-id", "123", "--repository", "zlxlabs/caller",
-        "--head-sha", target, "--run-id", "999", "--run-attempt", "1",
-        "--pr-number", "42", "--audit-source-attempt", "1",
+        "--head-sha", target, "--run-id", str(run_id), "--run-attempt", str(attempt),
+        "--pr-number", "42", "--audit-source-attempt", str(attempt),
         "--audit-artifact-name", "primary-audit-v2-fixture",
         "--audit-dir", str(audit_dir), "--terminal-path", str(terminal),
         "--summary-path", str(summary),
@@ -451,12 +461,14 @@ def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, 
     if reason is None:
         assert audit["result"]["verdict"] == audit["verdict"] == "pass"
         assert audit["result"]["findings"] == []
+        assert audit["finding_relation"]["open_findings"] == []
         assert "carried_findings" not in audit["finding_relation"]
         assert "GATE-CARRIED-FINDING" not in out
         assert "GATE-CARRY-VERDICT-FLIP" not in out
     else:
         assert audit["result"]["verdict"] == audit["verdict"] == "fail"
         assert audit["result"]["findings"] == [prior]
+        assert audit["finding_relation"]["open_findings"] == [prior]
         assert audit["finding_relation"]["carried_findings"] == [{
             "id": prior["id"], "carried_from_head_sha": source, "evidence_reason": reason,
         }]
@@ -558,6 +570,200 @@ def test_noncanonical_path_cannot_release_on_changed_blob(tmp_path, monkeypatch,
     assert AGG._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(**collect_args) == ({}, set())
     if path.startswith("./"):
         assert AGG._NEIGHBOR_EVIDENCE.collect_file_blob_oids(**collect_args) == changed_oids
+
+
+@pytest.fixture
+def ledger_round(tmp_path, monkeypatch):
+    latest = tmp_path / "ledger-latest.jsonl"
+
+    def silo_get(argv, _timeout):
+        assert argv[:4] == [
+            "get", "--key", "d30/123/codex-review-ledger-latest-v1-123-pr42/ledger.jsonl", "--dest",
+        ]
+        if not latest.exists():
+            return subprocess.CompletedProcess(argv, 2, stdout="", stderr="absent")
+        Path(argv[4]).write_bytes(latest.read_bytes())
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    monkeypatch.setattr(AGG, "_silo_cli", silo_get)
+    monkeypatch.setattr(AGG, "_fetch_silo_disposition_receipts", lambda **_: AGG.DispositionScan())
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: (
+        "history_unavailable", (), AGG.HistoryLoad(),
+    ))
+
+    def run(repo, head, run_id, attempt=1, *, current=(), expect_flip=False, receipt_audit=None):
+        work = tmp_path / f"run-{run_id}-attempt-{attempt}"
+        work.mkdir()
+        previous = work / "previous-findings.json"
+        has_previous = latest.exists()
+        assert AGG.main([
+            "--render-previous-context", "--repository-id", "123", "--pr-number", "42",
+            "--run-id", str(run_id), "--run-attempt", str(attempt), "--previous-json", str(previous),
+        ]) == 0
+        context = json.loads(previous.read_bytes())
+        assert context["available"] is has_previous
+        audit_path, rc = _annotate(
+            work, monkeypatch, repo, context.get("head_sha"), head,
+            previous_path=previous, run_id=run_id, attempt=attempt, current_findings=list(current),
+            expect_flip=expect_flip, blocking_matrix=True,
+        )
+        audit = json.loads(audit_path.read_bytes())
+        receipts = ()
+        if receipt_audit is not None:
+            receipt_path = tmp_path / receipt_audit / audit_path.name
+            receipts = (_issue_rejected(work, receipt_path, json.loads(receipt_path.read_bytes())),)
+        rc, terminal_path, _ = _run_gate(
+            work, monkeypatch, audit_path, head, annotate_rc=rc, run_id=run_id, attempt=attempt,
+            receipts=receipts, review_primary_failed=bool(current),
+        )
+        terminal = json.loads(terminal_path.read_bytes())
+        entry = LEDGER.build_entry(
+            repository="zlxlabs/caller", pr_number=42, run_id=run_id, run_attempt=attempt, head_sha=head,
+            preflight={
+                "diff_lines": 1, "classification": "single", "review_plan": "single",
+                "thresholds": {"single_turn_lines": 4000},
+            },
+            audit=audit, terminal_envelope=terminal,
+        )
+        LEDGER.write_ledger(latest, entry)
+        raw = latest.read_bytes()
+        recorded = json.loads(raw)
+        assert raw == (json.dumps(recorded, ensure_ascii=False, sort_keys=True) + "\n").encode()
+        assert (recorded["head_sha"], recorded["run_id"], recorded["run_attempt"]) == (head, run_id, attempt)
+        assert recorded["finding_relation"] == terminal["finding_relation"]
+        return rc, terminal, recorded["finding_relation"]["open_findings"], context
+
+    return run
+
+
+def _issue_rejected(work, audit_path, audit):
+    head, run_id, attempt = audit["head_sha"], audit["run_id"], audit["run_attempt"]
+    scope, missing = AGG._convergence_scope_from_audit(audit, AGG.Identity(123, head, run_id, attempt, 42))
+    assert scope is not None and not missing
+    proc = subprocess.run([
+        sys.executable, str(ISSUE_RECEIPT_PATH), "issue", "--disposition", "rejected",
+        "--audit-path", str(audit_path), "--output-dir", str(work / "receipts"),
+        "--repository-id", "123", "--pr-number", "42", "--head-sha", head, "--finding-id", "sol-review-1",
+        "--scope-json", json.dumps(scope.as_dict()), "--reason", "owner rejects verifier finding",
+        "--approver", "owner", "--approver-id", "1", "--approved-at", "2026-11-26T10:00:00Z",
+        "--triggering-actor", "owner",
+    ], check=True, capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+    raw = Path(json.loads(proc.stdout)["path"]).read_bytes()
+    payload = json.loads(raw)
+    assert raw == json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    assert (payload["disposition"], payload["head_sha"], payload["finding_id"]) == ("rejected", head, "sol-review-1")
+    assert payload["audit_digest"] == AGG._CONVERGENCE.canonical_audit_digest(audit)
+    return AGG._CONVERGENCE.parse_disposition_receipt(payload)
+
+
+def test_unhandled_sol_finding_survives_same_head_ledger_rerun(tmp_path, ledger_round):
+    repo, h1, h2 = _two_commit_repo(tmp_path)
+    finding = _finding()
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998)
+    assert (rc, terminal["gate_result"], opened) == (0, "pass", [])
+    rc, terminal, opened, _ = ledger_round(repo, h2, 999, current=[finding])
+    assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
+    rc, terminal, opened, previous = ledger_round(repo, h2, 999, 2, expect_flip=True)
+    assert previous["open_findings"] == [finding]
+    assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
+    assert terminal["finding_relation"]["carried_findings"] == [{
+        "id": finding["id"], "carried_from_head_sha": h2, "evidence_reason": "blob_unchanged",
+    }]
+
+
+@pytest.mark.parametrize("delete_file", [False, True], ids=["changed-blob", "verified-delete"])
+def test_git_release_does_not_revive_after_ledger_rerun(tmp_path, ledger_round, delete_file):
+    repo, h1, h2 = _two_commit_repo(tmp_path, change_file=not delete_file, delete_file=delete_file)
+    finding = _finding()
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998, current=[finding])
+    assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
+    rc, terminal, released_open, previous = ledger_round(repo, h2, 999)
+    assert previous["open_findings"] == [finding]
+    assert (rc, terminal["gate_result"]) == (0, "pass")
+    rc, terminal, opened, previous = ledger_round(repo, h2, 999, 2)
+    assert (released_open, previous["open_findings"], opened) == ([], [], [])
+    assert (rc, terminal["gate_result"]) == (0, "pass")
+
+
+@pytest.mark.parametrize("inherited", [False, True], ids=["same-head", "same-blob-inherited"])
+def test_consumed_rejected_receipt_does_not_revive_after_ledger_rerun(tmp_path, ledger_round, inherited):
+    repo, h1, h2 = _two_commit_repo(tmp_path)
+    finding = _finding()
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998, current=[finding])
+    assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
+    head, run_id, attempt = (h2, 999, 1) if inherited else (h1, 998, 2)
+    receipt_audit = "run-998-attempt-1" if inherited else "run-998-attempt-2"
+    rc, terminal, rejected_open, previous = ledger_round(
+        repo, head, run_id, attempt, current=[finding], receipt_audit=receipt_audit,
+    )
+    assert previous["open_findings"] == [finding]
+    assert (rc, terminal["gate_result"], terminal["reason_code"]) == (0, "pass", "disposition_resolved")
+    consumption = terminal["disposition_receipt_consumption"]
+    assert consumption["consumed_count"] == 1
+    if inherited:
+        assert consumption["resolved"][0]["matched_by"] == "inherited_rejected"
+    rc, terminal, opened, previous = ledger_round(repo, head, run_id, attempt + 1)
+    assert (rejected_open, previous["open_findings"], opened) == ([], [], [])
+    assert (rc, terminal["gate_result"]) == (0, "pass")
+
+
+def test_consumed_inherited_rejection_prunes_both_repeat_ids(tmp_path, ledger_round):
+    repo, h1, h2 = _two_commit_repo(tmp_path)
+    prior = _finding()
+    current = _finding(id="sol-review-renumbered")
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998, current=[prior])
+    assert (rc, terminal["gate_result"], opened) == (1, "fail", [prior])
+
+    rc, terminal, opened, previous = ledger_round(
+        repo, h2, 999, current=[current], receipt_audit="run-998-attempt-1",
+    )
+    assert previous["open_findings"] == [prior]
+    assert (rc, terminal["gate_result"], terminal["reason_code"]) == (0, "pass", "disposition_resolved")
+    item, = terminal["finding_relation"]["items"]
+    assert (item["id"], item["relation_to_previous"], item["previous_finding_id"]) == (
+        current["id"], "repeat", prior["id"],
+    )
+    consumption = terminal["disposition_receipt_consumption"]
+    assert consumption["consumed_count"] == 1
+    resolved, = consumption["resolved"]
+    assert (resolved["finding_id"], resolved["matched_by"], resolved["receipt_finding_id"]) == (
+        current["id"], "inherited_rejected", prior["id"],
+    )
+    assert opened == []
+
+    rc, terminal, opened, previous = ledger_round(repo, h2, 999, 2)
+    assert (previous["open_findings"], opened) == ([], [])
+    assert (rc, terminal["gate_result"]) == (0, "pass")
+    assert terminal["disposition_receipt_consumption"]["consumed_count"] == 0
+
+
+@pytest.mark.parametrize("case", ["different-key", "non-sol", "block", "conflict", "still-reported"])
+def test_consumed_rejected_receipt_keeps_uncovered_prior_id(tmp_path, case):
+    head = "a" * 40
+    audit = _audit(target=head, current_findings=[_finding()])
+    audit["blocking_matrix"] = {"version": 1, "tier": "personal"}
+    audit_path = tmp_path / "primary-audit.json"
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+    receipt = _issue_rejected(tmp_path, audit_path, audit)
+
+    prior = _finding(**{
+        "different-key": {"line": 2}, "non-sol": {"origin": "primary"}, "block": {"gate_action": "block"},
+    }.get(case, {}))
+    current = _finding(
+        id="sol-review-renumbered", previous_finding_id=prior["id"],
+        relation_to_previous="conflict" if case == "conflict" else "repeat",
+    )
+    findings = [current]
+    if case == "still-reported":
+        findings.append({**prior, "relation_to_previous": "repeat", "previous_finding_id": prior["id"]})
+    relation = AGG.build_finding_relation(findings, {"available": True, "findings": [prior]})
+    consumption = AGG._CONVERGENCE.DispositionAudit(
+        primary_p1_ids=tuple(finding["id"] for finding in findings),
+        recorded_receipts=(receipt,), rejected_receipts=(), recorded_finding_ids=(current["id"],),
+    )
+    pruned = AGG._close_consumed_false_positive_carry(relation, findings, consumption)
+    assert [item["id"] for item in pruned["open_findings"]] == [prior["id"]]
 
 
 def test_no_carry_blocker_keeps_terminal_golden_shape():
