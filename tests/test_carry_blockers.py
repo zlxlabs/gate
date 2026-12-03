@@ -291,6 +291,20 @@ def test_same_current_audit_key_is_not_added_as_duplicate_carry_finding(tmp_path
     assert AGG._GATE_ACTION.canonical_finding_key(_finding()) == AGG._GATE_ACTION.canonical_finding_key(current)
 
 
+def test_candidates_defaults_to_canonical_path_predicate():
+    canonical = _finding()
+    noncanonical = _finding(id="sol-review-2", file=f"./{canonical['file']}")
+    items = CARRY.candidates(
+        open_findings=[canonical, noncanonical], current_findings=[],
+        source_head_sha="a" * 40, current_head_sha="b" * 40,
+        canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
+    )
+    assert [(item["file"], item["_safe_path"]) for item in items] == [
+        (canonical["file"], True),
+        (noncanonical["file"], False),
+    ]
+
+
 def test_consumed_g2a_inherited_rejection_key_is_not_a_carry_blocker():
     finding = _finding()
     key = AGG._GATE_ACTION.canonical_finding_key(finding)

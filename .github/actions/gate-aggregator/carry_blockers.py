@@ -6,9 +6,23 @@ and current-head absences, and fails closed when evidence is missing.
 """
 from __future__ import annotations
 
+import importlib.util
 import re
 import sys
+from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Mapping
+
+# Reuse the aggregate's module; file-based callers can also load this module directly.
+_NEIGHBOR_EVIDENCE_NAME = "gate_neighbor_evidence_from_aggregate"
+_NEIGHBOR_EVIDENCE = sys.modules.get(_NEIGHBOR_EVIDENCE_NAME)
+if _NEIGHBOR_EVIDENCE is None:
+    _NEIGHBOR_EVIDENCE_SPEC = importlib.util.spec_from_file_location(
+        _NEIGHBOR_EVIDENCE_NAME, Path(__file__).with_name("neighbor_evidence.py"),
+    )
+    assert _NEIGHBOR_EVIDENCE_SPEC and _NEIGHBOR_EVIDENCE_SPEC.loader
+    _NEIGHBOR_EVIDENCE = importlib.util.module_from_spec(_NEIGHBOR_EVIDENCE_SPEC)
+    sys.modules[_NEIGHBOR_EVIDENCE_NAME] = _NEIGHBOR_EVIDENCE
+    _NEIGHBOR_EVIDENCE_SPEC.loader.exec_module(_NEIGHBOR_EVIDENCE)
 
 _INFRA_PREFIX = "sol_verify_infra."
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -34,7 +48,7 @@ def candidates(
     *, open_findings: Iterable[Any], current_findings: Iterable[Any],
     source_head_sha: Any, current_head_sha: str,
     canonical_finding_key: Callable[[dict[str, Any]], str],
-    is_canonical_path: Callable[[Any], bool],
+    is_canonical_path: Callable[[Any], bool] = _NEIGHBOR_EVIDENCE.is_canonical_path,
     inherited_keys: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Select only prior open sol/must_respond entries absent from this audit."""
