@@ -435,6 +435,7 @@ def test_partial_disposition_records_claim_and_keeps_only_uncovered_finding_bloc
     ]
 
 def test_fetch_disposition_receipts_skips_other_pr_and_expired(monkeypatch):
+    monkeypatch.delenv("SILO_ENDPOINT", raising=False)
     scope = _scope_for(_failing_scoped_audit())
     mine = _false_positive_receipt(scope)
     other = _false_positive_receipt(scope, pr_number=99)
@@ -480,6 +481,7 @@ def test_fetch_disposition_receipts_skips_other_pr_and_expired(monkeypatch):
 
 @pytest.mark.parametrize("has_p1", [True, False], ids=["primary-p1", "primary-clean"])
 def test_disposition_receipt_read_error_only_changes_gate_with_blockers(monkeypatch, capsys, has_p1):
+    monkeypatch.delenv("SILO_ENDPOINT", raising=False)
     audit = (
         _failing_scoped_audit()
         if has_p1
@@ -623,7 +625,7 @@ def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_reuses_cache(mon
     "case",
     ["github_only", "silo_only", "both_same", "both_empty", "github_fail", "silo_fail"],
 )
-def test_disposition_receipts_dual_read_table(monkeypatch, capsys, case):
+def test_disposition_receipts_source_selection(monkeypatch, capsys, case):
     github_receipt = _canary_receipt(reason="from-github")
     silo_receipt = _canary_receipt(reason="from-silo")
     other = _canary_receipt(reason="from-silo-only", finding_id="p2")
@@ -665,13 +667,24 @@ def test_disposition_receipts_dual_read_table(monkeypatch, capsys, case):
             silo_error=RuntimeError("silo listing down"),
         )
     _install_dual_read(monkeypatch, **kwargs)
+    if case == "github_only":
+        monkeypatch.delenv("SILO_ENDPOINT")
+    github_calls = []
+    github_json = AGG._github_json
+
+    def record_github_call(**kwargs):
+        github_calls.append(kwargs["url"])
+        return github_json(**kwargs)
+
+    monkeypatch.setattr(AGG, "_github_json", record_github_call)
     receipts = AGG._fetch_disposition_receipts(
         token="tok", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
     warning = capsys.readouterr().out
     reasons = [receipt.reason for receipt in receipts.receipts]
     names = [CONV.disposition_receipt_artifact_name(receipt) for receipt in receipts.receipts]
-    assert receipts.complete == (case not in {"github_fail", "silo_fail"})
+    assert len(github_calls) == int(case == "github_only")
+    assert receipts.complete == (case != "silo_fail")
     if case == "github_only":
         assert reasons == ["from-github"]
         assert "silo:list_or_download_failed" not in warning
@@ -686,20 +699,18 @@ def test_disposition_receipts_dual_read_table(monkeypatch, capsys, case):
         assert "scan incomplete" not in warning
     elif case == "github_fail":
         assert reasons == ["from-silo-only"]
-        assert receipts.issues == ("github:list_failed",)
-        assert "github:list_failed" in warning
-        assert "RuntimeError" in warning
-        assert "private response body" not in warning
+        assert receipts.issues == ()
+        assert "scan incomplete" not in warning
     elif case == "silo_fail":
-        assert reasons == ["from-github"]
+        assert receipts.receipts == ()
         assert receipts.issues == ("silo:list_or_download_failed",)
         assert "silo:list_or_download_failed" in warning
         assert "RuntimeError" in warning
 
-def test_dual_read_merge_keeps_same_key_receipts_with_different_finding_ids(monkeypatch):
+
+def test_silo_keeps_same_key_receipts_with_different_finding_ids(monkeypatch):
     # gate#240: two same-key P1s (same file, line null) legitimately produce
-    # two receipts that differ only by finding_id; the name-keyed merge must
-    # keep both instead of letting one swallow the other.
+    # two receipts that differ only by finding_id; neither may swallow the other.
     scope = _scope_for(_failing_scoped_audit())
     same_key = CONV.canonical_finding_key(
         {"file": "src/lock.py", "line": None, "category": "correctness", "severity": "major"}
@@ -712,20 +723,8 @@ def test_dual_read_merge_keeps_same_key_receipts_with_different_finding_ids(monk
     )
     assert CONV.disposition_receipt_artifact_name(first) != CONV.disposition_receipt_artifact_name(second)
 
-    def github_artifact(receipt, index):
-        return {
-            "name": CONV.disposition_receipt_artifact_name(receipt),
-            "expired": False,
-            "archive_download_url": f"https://api.github.com/artifacts/{index}/zip",
-        }
-
     _install_dual_read(
-        monkeypatch,
-        github_artifacts=[github_artifact(first, 1), github_artifact(second, 2)],
-        github_blobs={
-            "https://api.github.com/artifacts/1/zip": _zip_receipt_bytes(_receipt_payload(first)),
-            "https://api.github.com/artifacts/2/zip": _zip_receipt_bytes(_receipt_payload(second)),
-        },
+        monkeypatch, github_artifacts=[], github_blobs={},
         silo_objects=[
             (_receipt_key(first), json.dumps(_receipt_payload(first)).encode()),
             (_receipt_key(second), json.dumps(_receipt_payload(second)).encode()),

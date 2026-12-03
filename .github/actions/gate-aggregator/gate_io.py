@@ -195,39 +195,44 @@ def _disposition_scan_issue(source: str, reason: str, error: Exception | None = 
 
 def _fetch_github_disposition_receipts(
     *, token: str, repository: str, repository_id: int, pr_number: int,
-    _ports: Any = None) -> DispositionScan:
-    """Scan at most five pages without treating a partial listing as exhaustive."""
+    candidate_names: tuple[str, ...] = (), _ports: Any = None,
+) -> DispositionScan:
+    """List one page per exact name, or scan at most five repository-wide pages."""
     artifacts: list[dict[str, Any]] = []
     issues: list[str] = []
-    seen = 0
-    for page in range(1, MAX_REPO_WIDE_HISTORY_PAGES + 1):
-        try:
-            payload = _ports._github_json(
-                token=token,
-                url=f"https://api.github.com/repos/{repository}/actions/artifacts?per_page=100&page={page}",
+    for name in candidate_names or (None,):
+        seen = 0
+        page_limit = 1 if name is not None else MAX_REPO_WIDE_HISTORY_PAGES
+        for page in range(1, page_limit + 1):
+            query = (f"name={urllib.parse.quote(name, safe='')}&per_page=100"
+                     if name is not None else f"per_page=100&page={page}")
+            try:
+                payload = _ports._github_json(
+                    token=token,
+                    url=f"https://api.github.com/repos/{repository}/actions/artifacts?{query}",
+                )
+            except Exception as exc:
+                issues.append(_disposition_scan_issue("github", "list_failed", exc))
+                break
+            rows = payload.get("artifacts") if isinstance(payload, dict) else None
+            total = payload.get("total_count") if isinstance(payload, dict) else None
+            if (
+                not isinstance(rows, list) or len(rows) > 100
+                or any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows)
+                or (total is not None and (not _is_strict_int(total) or total < 0))
+            ):
+                issues.append(_disposition_scan_issue("github", "invalid_list"))
+                break
+            seen += len(rows)
+            artifacts.extend(
+                row for row in rows if row["name"].startswith(DISPOSITION_ARTIFACT_PREFIX)
+                and (name is None or row["name"] == name) and row.get("expired") is not True
             )
-        except Exception as exc:
-            issues.append(_disposition_scan_issue("github", "list_failed", exc))
-            break
-        rows = payload.get("artifacts") if isinstance(payload, dict) else None
-        total = payload.get("total_count") if isinstance(payload, dict) else None
-        if (
-            not isinstance(rows, list) or len(rows) > 100
-            or any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows)
-            or (total is not None and (not _is_strict_int(total) or total < 0))
-        ):
-            issues.append(_disposition_scan_issue("github", "invalid_list"))
-            break
-        seen += len(rows)
-        artifacts.extend(
-            row for row in rows if row["name"].startswith(DISPOSITION_ARTIFACT_PREFIX)
-            and row.get("expired") is not True
-        )
-        if len(rows) < 100 or page == MAX_REPO_WIDE_HISTORY_PAGES:
-            reached_tail = total == seen if total is not None else len(rows) < 100
-            if not reached_tail:
-                issues.append(_disposition_scan_issue("github", "pagination_unconfirmed"))
-            break
+            if len(rows) < 100 or page == page_limit:
+                reached_tail = total == seen if total is not None else len(rows) < 100
+                if not reached_tail:
+                    issues.append(_disposition_scan_issue("github", "pagination_unconfirmed"))
+                break
 
     receipts: list[Any] = []
     read_issue = None
@@ -309,27 +314,12 @@ def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int, _por
             receipts.append(receipt)
     return DispositionScan(tuple(receipts))
 
-def _receipt_merge_key(receipt: Any, _ports: Any = None) -> str:
-    return _CONVERGENCE.disposition_receipt_artifact_name(receipt)
-
-def _merge_disposition_receipts(github: tuple[Any, ...], silo: tuple[Any, ...], _ports: Any = None) -> tuple[Any, ...]:
-    by_name: dict[str, Any] = {}
-    for receipt in github:
-        by_name[_ports._receipt_merge_key(receipt)] = receipt
-    for receipt in silo:
-        by_name[_ports._receipt_merge_key(receipt)] = receipt
-    return tuple(by_name.values())
-
 def _fetch_disposition_receipts(
     *, token: str, repository: str, repository_id: int, pr_number: int,
     _ports: Any = None) -> DispositionScan:
-    """Preserve each enabled source's gaps alongside the deduplicated receipts."""
-    github = _ports._fetch_github_disposition_receipts(
-        token=token, repository=repository, repository_id=repository_id, pr_number=pr_number,
-    )
-    silo = DispositionScan()
+    """Disposition receipts are published only to Silo when it is configured."""
     if _ports._silo_configured():
-        silo = _ports._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
-    return DispositionScan(
-        _ports._merge_disposition_receipts(github.receipts, silo.receipts), github.issues + silo.issues,
+        return _ports._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
+    return _ports._fetch_github_disposition_receipts(
+        token=token, repository=repository, repository_id=repository_id, pr_number=pr_number,
     )

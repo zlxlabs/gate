@@ -311,9 +311,6 @@ def _gate_io_ports() -> SimpleNamespace:
         _silo_cli=_silo_cli,
         _silo_objects_under=_silo_objects_under,
         _fetch_silo_disposition_receipts=_fetch_silo_disposition_receipts,
-        _receipt_merge_key=_receipt_merge_key,
-        _merge_disposition_receipts=_merge_disposition_receipts,
-        _fetch_disposition_receipts=_fetch_disposition_receipts,
         _NoRedirectHandler=_NoRedirectHandler,
         _github_request=_github_request,
     )
@@ -351,8 +348,6 @@ def _terminal_history_ports() -> SimpleNamespace:
         _silo_cli=_silo_cli,
         _silo_objects_under=_silo_objects_under,
         _fetch_silo_disposition_receipts=_fetch_silo_disposition_receipts,
-        _receipt_merge_key=_receipt_merge_key,
-        _merge_disposition_receipts=_merge_disposition_receipts,
         _fetch_disposition_receipts=_fetch_disposition_receipts,
         _FINDING_RELATIONS=_FINDING_RELATIONS,
     )
@@ -543,9 +538,9 @@ def _read_disposition_zip(raw: bytes) -> dict[str, Any]:
 
 
 def _fetch_github_disposition_receipts(
-    *, token: str, repository: str, repository_id: int, pr_number: int,
+    *, token: str, repository: str, repository_id: int, pr_number: int, candidate_names: tuple[str, ...] = (),
 ) -> DispositionScan:
-    return _GATE_IO._fetch_github_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
+    return _GATE_IO._fetch_github_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, candidate_names=candidate_names, _ports=_gate_io_ports())
 
 
 def _silo_configured() -> bool:
@@ -627,14 +622,6 @@ def _fetch_terminal_history(
 
 def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int) -> DispositionScan:
     return _GATE_IO._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
-
-
-def _receipt_merge_key(receipt: Any) -> str:
-    return _GATE_IO._receipt_merge_key(receipt=receipt, _ports=_gate_io_ports())
-
-
-def _merge_disposition_receipts(github: tuple[Any, ...], silo: tuple[Any, ...]) -> tuple[Any, ...]:
-    return _GATE_IO._merge_disposition_receipts(github=github, silo=silo, _ports=_gate_io_ports())
 
 
 def _fetch_disposition_receipts(
