@@ -348,25 +348,39 @@ def test_blob_evidence_failure_carries_and_exposes_reason_in_primary_audit(tmp_p
     assert terminal["finding_relation"]["carried_findings"][0]["evidence_reason"] == "blob_evidence_unavailable"
 
 
-@pytest.mark.parametrize("source", ["a" * 40, None], ids=["source-no-oid", "source-missing"])
-def test_verified_current_absence_releases_carry_without_source_oid(source):
+@pytest.mark.parametrize(("source", "old_oid"), [
+    ("a" * 40, "d" * 40),
+    ("a" * 40, None),
+    ("a" * 40, ""),
+    ("a" * 40, b"d" * 40),
+    (None, None),
+    ("a" * 39, None),
+], ids=["verified-source", "missing-oid", "empty-oid", "non-string-oid", "missing-sha", "invalid-sha"])
+def test_verified_current_absence_requires_source_oid(source, old_oid):
     target, prior = "b" * 40, _finding()
     items = CARRY.candidates(
         open_findings=[prior], current_findings=[], source_head_sha=source, current_head_sha=target,
         canonical_finding_key=AGG._GATE_ACTION.canonical_finding_key,
     )
     assert len(items) == 1
-    assert CARRY.blockers(items, {}, verified_absent={(target, prior["file"])}) == []
-    blockers = CARRY.blockers(items, {}, verified_absent={("c" * 40, prior["file"])})
-    assert [item["evidence_reason"] for item in blockers] == [
-        "source_head_unavailable" if source is None else "blob_evidence_unavailable",
-    ]
+    path = prior["file"]
+    blob_oids = {} if old_oid is None else {(source, path): old_oid}
+    blockers = CARRY.blockers(items, blob_oids, verified_absent={(target, path)})
+    assert [item["evidence_reason"] for item in blockers] == (
+        [] if isinstance(old_oid, str) and old_oid else ["blob_evidence_unavailable"]
+    )
+    blockers = CARRY.blockers(items, blob_oids, verified_absent={("c" * 40, path)})
+    assert [item["evidence_reason"] for item in blockers] == ["blob_evidence_unavailable"]
+    assert CARRY.blob_fetch_requests(items) == (
+        {(source, path), (target, path)} if source == "a" * 40 else set()
+    )
+    assert CARRY.blob_fetch_requests([items[0] | {"current_head_sha": "b" * 39}]) == set()
 
 
 @pytest.mark.parametrize(("case", "reason", "diagnostic"), [
     ("deleted", None, None),
-    ("deleted-no-source", None, None),
-    ("deleted-source-fetch-failed", None, "git_fetch_failed"),
+    ("deleted-no-source", "blob_evidence_unavailable", None),
+    ("deleted-source-fetch-failed", "blob_evidence_unavailable", "git_fetch_failed"),
     ("unchanged", "blob_unchanged", None),
     ("fetch-failed", "blob_evidence_unavailable", "git_fetch_failed"),
     ("fetch-timeout", "blob_evidence_unavailable", "git_fetch_timeout"),
@@ -385,7 +399,7 @@ def test_carry_annotation_with_real_current_head(tmp_path, monkeypatch, capsys, 
         if case == "fetch-timeout" and argv[3:4] == ["fetch"] and argv[-1] == target:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout_s"])
         if argv[3:5] == ["--literal-pathspecs", "ls-tree"]:
-            assert argv[5:] == ["-z", target, "--", path]
+            assert argv[5:] == ["--full-tree", "-z", target, "--", path]
             if case == "tree-query-failed":
                 return subprocess.CompletedProcess(argv, 128, stdout=b"")
             if case == "tree-query-timeout":

@@ -101,11 +101,13 @@ def blob_fetch_requests(items: Iterable[dict[str, Any]]) -> set[tuple[str, str]]
         source = item["source_head_sha"]
         target = item["current_head_sha"]
         path = item["file"]
-        if not item["_safe_path"] or not isinstance(target, str) or not _SHA_RE.fullmatch(target):
+        if (
+            not item["_safe_path"]
+            or not isinstance(source, str) or not _SHA_RE.fullmatch(source)
+            or not isinstance(target, str) or not _SHA_RE.fullmatch(target)
+        ):
             continue
-        requests.add((target, path))
-        if isinstance(source, str) and _SHA_RE.fullmatch(source):
-            requests.add((source, path))
+        requests.update(((source, path), (target, path)))
     return requests
 
 
@@ -113,7 +115,7 @@ def blockers(
     items: Iterable[dict[str, Any]], blob_oids: Mapping[tuple[str, str], str],
     verified_absent: Collection[tuple[str, str]] = (),
 ) -> list[dict[str, Any]]:
-    """Return unchanged or unverifiable blockers; changed or deleted files release."""
+    """Release only when a verified source blob changed or is verified absent at target."""
     result: list[dict[str, Any]] = []
     for item in items:
         source = item["source_head_sha"]
@@ -121,16 +123,18 @@ def blockers(
         path = item["file"]
         if not item["_safe_path"]:
             reason = "file_path_unavailable"
-        elif isinstance(target, str) and (target, path) in verified_absent:
-            continue
         elif not isinstance(source, str) or not _SHA_RE.fullmatch(source):
-            reason = "source_head_unavailable"
+            reason = "blob_evidence_unavailable"
         elif not isinstance(target, str) or not _SHA_RE.fullmatch(target):
             reason = "current_head_unavailable"
         else:
             old_oid = blob_oids.get((source, path))
             new_oid = blob_oids.get((target, path))
-            if not isinstance(old_oid, str) or not old_oid or not isinstance(new_oid, str) or not new_oid:
+            if not isinstance(old_oid, str) or not old_oid:
+                reason = "blob_evidence_unavailable"
+            elif (target, path) in verified_absent:
+                continue
+            elif not isinstance(new_oid, str) or not new_oid:
                 reason = "blob_evidence_unavailable"
             elif old_oid != new_oid:
                 continue

@@ -760,7 +760,7 @@ def _collect_file_evidence(
             )
             git = ["git", "-C", str(caller_dir)]
             argv = (
-                [*git, "--literal-pathspecs", "ls-tree", "-z", sha, "--", path]
+                [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--", path]
                 if check_absence else [*git, "rev-parse", "--verify", f"{sha}:{path}"]
             )
             try:
