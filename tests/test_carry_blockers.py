@@ -592,7 +592,7 @@ def ledger_round(tmp_path, monkeypatch):
         "history_unavailable", (), AGG.HistoryLoad(),
     ))
 
-    def run(repo, head, run_id, attempt=1, *, current=(), expect_flip=False, issue_receipt=False):
+    def run(repo, head, run_id, attempt=1, *, current=(), expect_flip=False, receipt_audit=None):
         work = tmp_path / f"run-{run_id}-attempt-{attempt}"
         work.mkdir()
         previous = work / "previous-findings.json"
@@ -609,7 +609,10 @@ def ledger_round(tmp_path, monkeypatch):
             expect_flip=expect_flip, blocking_matrix=True,
         )
         audit = json.loads(audit_path.read_bytes())
-        receipts = (_issue_rejected(work, audit_path, audit),) if issue_receipt else ()
+        receipts = ()
+        if receipt_audit is not None:
+            receipt_path = tmp_path / receipt_audit / audit_path.name
+            receipts = (_issue_rejected(work, receipt_path, json.loads(receipt_path.read_bytes())),)
         rc, terminal_path, _ = _run_gate(
             work, monkeypatch, audit_path, head, annotate_rc=rc, run_id=run_id, attempt=attempt,
             receipts=receipts, review_primary_failed=bool(current),
@@ -683,16 +686,24 @@ def test_git_release_does_not_revive_after_ledger_rerun(tmp_path, ledger_round, 
     assert (rc, terminal["gate_result"]) == (0, "pass")
 
 
-def test_consumed_rejected_receipt_does_not_revive_after_ledger_rerun(tmp_path, ledger_round):
-    repo, h1, _ = _two_commit_repo(tmp_path)
+@pytest.mark.parametrize("inherited", [False, True], ids=["same-head", "same-blob-inherited"])
+def test_consumed_rejected_receipt_does_not_revive_after_ledger_rerun(tmp_path, ledger_round, inherited):
+    repo, h1, h2 = _two_commit_repo(tmp_path)
     finding = _finding()
-    rc, terminal, opened, _ = ledger_round(repo, h1, 999, current=[finding])
+    rc, terminal, opened, _ = ledger_round(repo, h1, 998, current=[finding])
     assert (rc, terminal["gate_result"], opened) == (1, "fail", [finding])
-    rc, terminal, rejected_open, previous = ledger_round(repo, h1, 999, 2, current=[finding], issue_receipt=True)
+    head, run_id, attempt = (h2, 999, 1) if inherited else (h1, 998, 2)
+    receipt_audit = "run-998-attempt-1" if inherited else "run-998-attempt-2"
+    rc, terminal, rejected_open, previous = ledger_round(
+        repo, head, run_id, attempt, current=[finding], receipt_audit=receipt_audit,
+    )
     assert previous["open_findings"] == [finding]
     assert (rc, terminal["gate_result"], terminal["reason_code"]) == (0, "pass", "disposition_resolved")
-    assert terminal["disposition_receipt_consumption"]["consumed_count"] == 1
-    rc, terminal, opened, previous = ledger_round(repo, h1, 999, 3)
+    consumption = terminal["disposition_receipt_consumption"]
+    assert consumption["consumed_count"] == 1
+    if inherited:
+        assert consumption["resolved"][0]["matched_by"] == "inherited_rejected"
+    rc, terminal, opened, previous = ledger_round(repo, head, run_id, attempt + 1)
     assert (rejected_open, previous["open_findings"], opened) == ([], [], [])
     assert (rc, terminal["gate_result"]) == (0, "pass")
 
