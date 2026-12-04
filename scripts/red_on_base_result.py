@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Synthesize red-on-base-result/v1 from two tree artifacts.
 
-Junit §1.2: <failure>→fail/assertion (only hit shape); <error>+ImportError/No
-module→error/import; other <error>→error/collection; <skipped>→skip; no child→
-pass. <error> is never a hit. Error cases add optional `message`: the first
-ImportError/ModuleNotFoundError/No-module line across <error>'s message attr
+Junit §1.2: <failure> whose exception class (the `type` attribute, else the
+message head — pytest junitxml sets no `type`) is ImportError or
+ModuleNotFoundError→error/import; other <failure>→fail/assertion (only hit
+shape); <error>+ImportError/No module→error/import; other <error>→
+error/collection; <skipped>→skip; no child→pass. <error> is never a hit, and
+neither is an import <failure>. Error cases add optional `message`: the first
+ImportError/ModuleNotFoundError/No-module line across the node's message attr
 and body (leading pytest `E ` prefix stripped), else first non-blank line of
 the attr (else body); UTF-8-truncated to ≤500 bytes on a char boundary; omitted
 when blank.
@@ -44,34 +47,70 @@ class TreeSnapshot:
 
 
 _IMPORT_RE = re.compile(r"ImportError|ModuleNotFoundError|No module")
+# Pytest junitxml never sets <failure type>; the class is the message head.
+# A present type still wins. The traceback body is not a classification source.
+_FAILURE_TYPE_RE = re.compile(
+    r"^(?:[\w.]+\.)?(?:ImportError|ModuleNotFoundError)(?=[:\"\s]|$)", re.DOTALL,
+)
 
 
 def _import_error(text: str) -> bool:
     return _IMPORT_RE.search(text) is not None
 
 
+def _failure_exception(node: ET.Element) -> str:
+    declared = node.get("type")
+    if declared:
+        return declared
+    return ((node.get("message") or "").splitlines() or [""])[0]
+
+
+def _is_import_failure(node: ET.Element) -> bool:
+    return _FAILURE_TYPE_RE.match(_failure_exception(node).strip()) is not None
+
+
+def _error_case(case_id: str, node: ET.Element, kind: str) -> dict[str, Any]:
+    case: dict[str, Any] = {"id": case_id, "status": "error", "fail_kind": kind, "channel": "pytest"}
+    lines = [node.get("message") or "", *(node.text or "").splitlines()]
+    hits = [ln for ln in lines if _IMPORT_RE.search(ln)]
+    hit = next((ln for ln in hits if re.match(r"^\s*E\s", ln)), hits[0] if hits else "")
+    if hit:
+        line = re.sub(r"^E\s+", "", hit.strip()).strip()
+    else:
+        raw = node.get("message") or node.text or ""
+        line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+    if line:
+        case["message"] = line.encode("utf-8")[:500].decode("utf-8", errors="ignore")
+    return case
+
+
 def map_junit_case(el: ET.Element) -> dict[str, Any]:
     name = el.get("name") or ""
-    loc = el.get("file") or el.get("classname") or ""
+    file, classname = el.get("file"), el.get("classname")
+    loc = file or classname or ""
+    if file and classname:
+        # Pytest uses a dotted module in classname; its rootdir can omit
+        # leading path components. Try the longest module match first.
+        module_path = Path(file).as_posix().removesuffix(".py")
+        while module_path:
+            module = module_path.replace("/", ".")
+            if classname == module:
+                break
+            if classname.startswith(module + "."):
+                classes = classname[len(module) + 1:].replace(".", "::")
+                loc = f"{file}::{classes}"
+                break
+            module_path = module_path.partition("/")[2]
     case_id = f"{loc}::{name}" if loc else name
-    if el.find("failure") is not None:
+    failure = el.find("failure")
+    if failure is not None and _is_import_failure(failure):
+        return _error_case(case_id, failure, "import")
+    if failure is not None:
         return {"id": case_id, "status": "fail", "fail_kind": "assertion", "channel": "pytest"}
     error = el.find("error")
     if error is not None:
         text = f"{error.get('message') or ''}{error.text or ''}"
-        kind = "import" if _import_error(text) else "collection"
-        case: dict[str, Any] = {"id": case_id, "status": "error", "fail_kind": kind, "channel": "pytest"}
-        lines = [error.get("message") or "", *(error.text or "").splitlines()]
-        hits = [ln for ln in lines if _IMPORT_RE.search(ln)]
-        hit = next((ln for ln in hits if re.match(r"^\s*E\s", ln)), hits[0] if hits else "")
-        if hit:
-            line = re.sub(r"^E\s+", "", hit.strip()).strip()
-        else:
-            raw = error.get("message") or error.text or ""
-            line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
-        if line:
-            case["message"] = line.encode("utf-8")[:500].decode("utf-8", errors="ignore")
-        return case
+        return _error_case(case_id, error, "import" if _import_error(text) else "collection")
     if el.find("skipped") is not None:
         return {"id": case_id, "status": "skip", "fail_kind": None, "channel": "pytest"}
     return {"id": case_id, "status": "pass", "fail_kind": None, "channel": "pytest"}
