@@ -207,7 +207,11 @@ sys.exit(rc)
     )
     saved = json.loads(state.read_text(encoding="utf-8"))
     assert (result.returncode == 0) is (mode in {"success", "metadata-only", "token"}), result.stderr + result.stdout
-    assert {path.relative_to(evidence_root).as_posix(): path.read_bytes() for path in evidence_root.rglob("*") if path.is_file()} == original_files
+    # 回读逐文件一致后，步骤删掉本次独占目录；失败路径（上传没成功）必须原样保留。
+    if mode in {"success", "metadata-only", "token"}:
+        assert not evidence_root.exists(), "verified archive removes this run's host copy"
+    else:
+        assert {path.relative_to(evidence_root).as_posix(): path.read_bytes() for path in evidence_root.rglob("*") if path.is_file()} == original_files
     puts = {key for method, key in saved["calls"] if method == "PUT"}
     gets = {key for method, key in saved["calls"] if method == "GET"}
     objects = {key: base64.b64decode(value) for key, value in saved["objects"].items()}
