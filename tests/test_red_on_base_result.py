@@ -111,6 +111,110 @@ def test_pytest_junit_class_ids_survive_synthesis(tmp_path):
             assert sorted(case["id"] for case in tree["cases"]) == sorted(ids)
 
 
+def _body_import_mod() -> str:
+    return (
+        "class TestOld:\n"
+        "    def test_shared(self):\n"
+        "        import definitely_missing_red_on_base_mod\n\n"
+        "class TestNew:\n"
+        "    def test_shared(self):\n"
+        "        raise ImportError(\"cannot import name 'x' from 'y'\")\n\n"
+        "def test_assert():\n"
+        "    assert False, \"boom\"\n\n"
+        "def test_pass():\n"
+        "    assert True\n"
+    )
+
+
+def test_call_stage_import_is_error_not_assertion(tmp_path):
+    """A missing import inside the test body is error/import, not a red-on-base hit."""
+    (tmp_path / "mod.py").write_text(_body_import_mod(), encoding="utf-8")
+    by_family = {}
+    for family in ("xunit1", "xunit2"):
+        xml = tmp_path / f"{family}.xml"
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir=.",
+             "-o", f"junit_family={family}", f"--junitxml={xml}", "mod.py"],
+            cwd=tmp_path, check=False, capture_output=True, text=True,
+        )
+        assert proc.returncode != 0 and xml.is_file()
+        raw = list(ET.parse(xml).getroot().iter("testcase"))
+        failures = [child for el in raw if (child := el.find("failure")) is not None]
+        assert len(failures) == 3 and all(child.get("type") is None for child in failures)
+        cases = {case["id"]: case for case in parse_junit(xml)}
+        class_prefix = "mod.py::" if family == "xunit1" else "mod."
+        func_prefix = "mod.py::" if family == "xunit1" else "mod::"
+        by_family[family] = cases
+        assert set(cases) == {
+            f"{class_prefix}TestOld::test_shared", f"{class_prefix}TestNew::test_shared",
+            f"{func_prefix}test_assert", f"{func_prefix}test_pass",
+        }
+        for case_id in (f"{class_prefix}TestOld::test_shared", f"{class_prefix}TestNew::test_shared"):
+            assert cases[case_id]["status"] == "error" and cases[case_id]["fail_kind"] == "import"
+        assert cases[f"{func_prefix}test_assert"] == {
+            "id": f"{func_prefix}test_assert", "status": "fail", "fail_kind": "assertion", "channel": "pytest",
+        }
+        assert cases[f"{func_prefix}test_pass"]["status"] == "pass"
+    assert by_family["xunit1"]["mod.py::TestOld::test_shared"]["message"].startswith("ModuleNotFoundError:")
+    assert "definitely_missing_red_on_base_mod" in by_family["xunit1"]["mod.py::TestOld::test_shared"]["message"]
+    assert by_family["xunit2"]["mod.TestNew::test_shared"]["message"].startswith("ImportError:")
+
+    c, t, out = tmp_path / "c", tmp_path / "t", tmp_path / "result.json"
+    _tree(c, role="contrast", sha=C_SHA, tree=C_TREE, junit=tmp_path / "xunit1.xml", pytest_exit="1")
+    _tree(t, role="tip", sha=T_SHA, tree=T_TREE, junit=tmp_path / "xunit2.xml", pytest_exit="1")
+    subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "red_on_base_result.py"),
+         "--dispatch-id", "dlg-import", "--run-id", "1", "--run-attempt", "1",
+         "--contrast-sha", C_SHA, "--tip-sha", T_SHA, "--contrast-tree", C_TREE, "--tip-tree", T_TREE,
+         "--pytest-files", '["mod.py"]', "--shell-files", "[]",
+         "--contrast-dir", str(c), "--tip-dir", str(t), "--out", str(out)],
+        check=True, capture_output=True, text=True,
+    )
+    raw_bytes = out.read_bytes()
+    doc = json.loads(raw_bytes)
+    jsonschema.validate(doc, SCHEMA)
+    assert doc["evidence_status"] == "complete" and "insufficient_code" not in doc
+    contrast = {case["id"]: case for case in doc["trees"]["contrast"]["cases"]}
+    tip = {case["id"]: case for case in doc["trees"]["tip"]["cases"]}
+    assert contrast["mod.py::TestOld::test_shared"]["fail_kind"] == "import"
+    assert tip["mod.TestNew::test_shared"]["fail_kind"] == "import"
+    assert b'"fail_kind": "import"' in raw_bytes
+    assert b"definitely_missing_red_on_base_mod" in raw_bytes
+    assert not any(
+        case["status"] == "fail" and case["fail_kind"] == "assertion" and "test_shared" in case["id"]
+        for case in (*contrast.values(), *tip.values())
+    )
+
+
+@pytest.mark.parametrize(
+    ("failure_type", "message", "expect"),
+    [
+        ("builtins.ModuleNotFoundError", "assert 1 == 2", "import"),
+        ("ImportError", "boom", "import"),
+        ("pkg.errors.ImportError", "boom", "import"),
+        ("", "ModuleNotFoundError: No module named 'x'", "import"),
+        ("", "ImportError: cannot import name 'x'", "import"),
+        ("AssertionError", "ImportError: mentioned only in the traceback body", "assertion"),
+        ("", "AssertionError: ImportError appears after the colon", "assertion"),
+        ("", "E   ImportError: only inside the traceback", "assertion"),
+    ],
+)
+def test_failure_classification_uses_declared_type_else_message_head(failure_type, message, expect):
+    attrs = {"classname": "mod.TestOld", "name": "test_shared", "file": "mod.py"}
+    el = ET.Element("testcase", attrs)
+    failure_attrs = {"message": message}
+    if failure_type:
+        failure_attrs["type"] = failure_type
+    failure = ET.SubElement(el, "failure", failure_attrs)
+    failure.text = "Traceback: ImportError: No module named 'from_the_body'"
+    case = map_junit_case(el)
+    assert case["id"] == "mod.py::TestOld::test_shared"
+    if expect == "import":
+        assert case["status"] == "error" and case["fail_kind"] == "import"
+    else:
+        assert case == {"id": case["id"], "status": "fail", "fail_kind": "assertion", "channel": "pytest"}
+
+
 def test_map_junit_case_matches_classname_module_path():
     examples = [
         ("tests/sub/test_x.py", "sub.test_x", "tests/sub/test_x.py::test_shared"),
