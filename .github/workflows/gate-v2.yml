@@ -2216,7 +2216,50 @@ jobs:
             rm -rf "$scrubbed_dir"
             exit 1
           fi
-          rm -rf "$scrubbed_dir"
+          # 生产者自清（gate-hub#2780）：只在回读逐文件一致后删本次独占目录。
+          # put-dir 会多写一个清单对象，本地没有，比对时排除。
+          archive_prefix="archive/${{ github.repository_id }}/$ARTIFACT_NAME/"
+          readback_dir=$(mktemp -d -p "${RUNNER_TEMP:?RUNNER_TEMP is required}" primary-raw-evidence-readback.XXXXXX)
+          chmod 700 "$readback_dir"
+          if ! "$SILO_EXEC" get --prefix "$archive_prefix" --dest "$readback_dir" >&2; then
+            echo "::error::REVIEW-EVIDENCE-SELF-CLEAN-READBACK-FAILED prefix=$archive_prefix" >&2
+            rm -rf "$readback_dir" "$scrubbed_dir"
+            exit 1
+          fi
+          # pipefail 下 `if ! cmd <<EOF` 会把成功也判进失败分支（bash 5.2 实测），
+          # 所以先记下退出码，再按退出码分支。
+          compare_rc=0
+          python3 - "$scrubbed_dir" "$readback_dir" <<'PY' || compare_rc=$?
+          import sys
+          from pathlib import Path
+
+          staged = Path(sys.argv[1])
+          readback = Path(sys.argv[2])
+          manifest = "archive-manifest-v1.json"
+
+          def files_under(root):
+              found = {}
+              for path in root.rglob("*"):
+                  if not path.is_file() or path.is_symlink():
+                      continue
+                  found[path.relative_to(root).as_posix()] = path.stat().st_size
+              return found
+
+          uploaded = files_under(staged)
+          archived = files_under(readback)
+          archived.pop(manifest, None)
+          if set(uploaded) != set(archived) or any(
+              uploaded[name] != archived[name] for name in uploaded
+          ):
+              raise SystemExit(1)
+          PY
+          if [ "$compare_rc" -eq 0 ]; then
+            rm -rf "$readback_dir" "$scrubbed_dir" "$evidence_dir"
+          else
+            echo "::error::REVIEW-EVIDENCE-SELF-CLEAN-MISMATCH prefix=$archive_prefix" >&2
+            rm -rf "$readback_dir" "$scrubbed_dir"
+            exit 1
+          fi
 
       - name: Diagnose silo network after job failure
         if: failure()

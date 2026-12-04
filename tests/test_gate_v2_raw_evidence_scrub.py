@@ -54,6 +54,12 @@ def _install_silo_src(cwd: Path, *, broken: bool = False):
 
 
 def _install_fake_silo_exec(cwd: Path):
+    """Record every invocation, keep the staged bytes, and serve them back on get.
+
+    The archive step reads the prefix back before it deletes the host copy, so a
+    double that only understands put-dir makes the step fail before any assertion.
+    The readback includes the manifest object put-dir writes and the step ignores.
+    """
     fake = cwd / "fake-silo-exec.sh"
     args_log = cwd / "silo-args.log"
     dest = cwd / "uploaded"
@@ -61,15 +67,30 @@ def _install_fake_silo_exec(cwd: Path):
         "#!/bin/bash\n"
         "set -euo pipefail\n"
         f'printf \'%s\\n\' "$@" >> "{args_log}"\n'
+        'printf \'\\n---\\n\' >> "' + str(args_log) + '"\n'
+        'cmd="${1:-}"\n'
         'dir=""\n'
+        'dest_dir=""\n'
         'while [ $# -gt 0 ]; do\n'
         '  case "$1" in\n'
         '    --dir) dir="$2"; shift 2;;\n'
+        '    --dest) dest_dir="$2"; shift 2;;\n'
         '    *) shift;;\n'
         '  esac\n'
         'done\n'
-        f'mkdir -p "{dest}"\n'
-        'cp -a "$dir/." "' + str(dest) + '/"\n',
+        'if [ "$cmd" = "put-dir" ]; then\n'
+        f'  mkdir -p "{dest}"\n'
+        '  cp -a "$dir/." "' + str(dest) + '/"\n'
+        '  exit 0\n'
+        'fi\n'
+        'if [ "$cmd" = "get" ]; then\n'
+        '  mkdir -p "$dest_dir"\n'
+        '  cp -a "' + str(dest) + '/." "$dest_dir/"\n'
+        '  printf \'{{"schema_version":1}}\\n\' > "$dest_dir/archive-manifest-v1.json"\n'
+        '  exit 0\n'
+        'fi\n'
+        'echo "unexpected silo command: $cmd" >&2\n'
+        'exit 1\n',
         encoding="utf-8",
     )
     fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
@@ -117,8 +138,12 @@ def _run_archive(tmp_path: Path, files: dict[str, bytes], *, broken_scrub: bool 
     after = {
         p.relative_to(evidence_dir).as_posix(): p.read_bytes()
         for p in evidence_dir.rglob("*") if p.is_file()
-    }
+    } if evidence_dir.exists() else None
     return result, uploaded, called, original, after, args_log
+
+
+def evidence_dir_after_success(tmp_path: Path) -> bool:
+    return (tmp_path / "evidence").exists()
 
 
 TOKEN_HUNK = (
@@ -138,8 +163,8 @@ def test_token_hunk_is_scrubbed_before_upload(tmp_path):
     assert b"[REDACTED:TOKEN]" in uploaded["review.diff"]
     assert b"synthetic-owner-token" not in uploaded["review.diff"]
     assert uploaded["clean.json"] == b'{"ok": true}\n'
-    assert after == original, "original evidence directory must not be modified"
-    assert b"synthetic-owner-token" in after["review.diff"]
+    assert b"synthetic-owner-token" in original["review.diff"]
+    assert not evidence_dir_after_success(tmp_path), "verified archive removes the host copy"
 
 
 def test_clean_files_upload_byte_identical(tmp_path):
@@ -149,7 +174,7 @@ def test_clean_files_upload_byte_identical(tmp_path):
     assert called
     assert "raw-evidence-scrubbed categories=none files=0/2" in result.stdout
     assert uploaded == original
-    assert after == original
+    assert not evidence_dir_after_success(tmp_path), "verified archive removes the host copy"
 
 
 def test_sol_scratch_clones_are_not_staged(tmp_path):
@@ -190,6 +215,7 @@ def test_sol_scratch_clones_are_not_staged(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "reason=non_utf8_file" not in result.stdout + result.stderr
     assert called
+    assert not evidence_dir_after_success(tmp_path), "verified archive removes the host copy"
     args = args_log.read_text(encoding="utf-8").splitlines()
     staged = Path(args[args.index("--dir") + 1])
     assert staged.parent == tmp_path and staged.name.startswith("primary-raw-evidence.")
@@ -203,7 +229,6 @@ def test_sol_scratch_clones_are_not_staged(tmp_path):
         b"+added line\n"
     )
     assert uploaded == {path: data for path, data in files.items() if path != diff}
-    assert after == original
 
 
 def test_non_utf8_file_fails_loud_without_upload(tmp_path):
