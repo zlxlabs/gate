@@ -402,6 +402,51 @@ env:
     consumer_step=cat-file; object_type=$(git -C "$workspace" cat-file -t "$sha")
     consumer_step=checkout; git -C "$workspace" checkout --force --detach "$sha"
     emit_result "$mirror_hit" "$reason" ",\"origin_fetch_pack_bytes\":$fetch_pack_bytes,\"object_type\":\"$object_type\""
+  # gate-hub#2865 (this repo's half): give review-primary's setup a locally
+  # resolvable default-branch tracking ref, so gate-hub's
+  # scripts/review/review_policy_source.py hits its preferred
+  # `refs/remotes/origin/<default>` rev-parse instead of a per-turn, un-retried
+  # `git ls-remote` (evidence: gate-hub run 47403168861 attempt 1 died exit 3,
+  # review-policy-source-unresolved). Must run AFTER actions/checkout: the
+  # mirror prefetch's refs die with that script's own cleanup, and the
+  # persisted checkout credentials (persist-credentials stays default-on) are
+  # written to the workspace .git/config only by that step. The branch name
+  # travels through env — never interpolated into this script — and must pass
+  # the same allowlist as gate-hub review_policy_source.py's _safe_branch_name
+  # (^[A-Za-z0-9][A-Za-z0-9._/-]*$, no "..", no "\\"). Retries reuse the shared
+  # GATE_NET_* budget; on exhaustion the step fails loudly with
+  # GATE-POLICY-TIP-FETCH-FAILED and never falls back (no ls-remote, no
+  # PR base/head): review-primary fails closed on a missing tip anyway.
+  GATE_POLICY_TIP_FETCH_SCRIPT: |
+    set -euo pipefail
+    default_branch=${GATE_POLICY_TIP_BRANCH-}
+    case "$default_branch" in
+      "" | [!A-Za-z0-9]* | *[!A-Za-z0-9._/-]* | *..*)
+        echo "::error::GATE-POLICY-TIP-FETCH-FAILED: default branch rejected by allowlist: ${default_branch:-<empty>}" >&2
+        exit 1 ;;
+    esac
+    attempts=${GATE_NET_RETRY_ATTEMPTS:-3}
+    read -ra backoff <<< "${GATE_NET_RETRY_BACKOFF_SECS:-5 15}"
+    attempt_timeout=${GATE_NET_ATTEMPT_TIMEOUT_SECS:-25}
+    fetch_status=0
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+      if timeout "$attempt_timeout" git fetch --no-tags --depth=1 origin \
+        "+refs/heads/$default_branch:refs/remotes/origin/$default_branch"
+      then
+        fetch_status=0
+        break
+      else
+        # Inside else, $? still holds the if-condition's status.
+        fetch_status=$?
+        echo "GATE-POLICY-TIP-FETCH-ATTEMPT $attempt/$attempts failed: exit=$fetch_status" >&2
+        [ "$attempt" -lt "$attempts" ] || break
+        sleep "${backoff[$((attempt - 1))]:-${backoff[-1]}}"
+      fi
+    done
+    if [ "$fetch_status" -ne 0 ]; then
+      echo "::error::GATE-POLICY-TIP-FETCH-FAILED: git fetch origin refs/heads/$default_branch failed after $attempts attempts (last exit=$fetch_status)" >&2
+      exit 1
+    fi
 
   SILO_ENDPOINT: https://zlx-vm-work-i5-infra.taile9071.ts.net:9000
   SILO_BUCKET: ci-artifacts
@@ -1577,6 +1622,17 @@ jobs:
           printf 'GATE-CHECKOUT-BYTES-V1 %s rx_bytes=%s\n' "$GATE_CHECKOUT_CONTEXT" "$total"
           [ ! -d "$GITHUB_WORKSPACE/.git" ] || git -C "$GITHUB_WORKSPACE" update-ref -d refs/internal/gate-checkout-target >/dev/null 2>&1
           exit 0
+
+      - name: Fetch default branch tip for review policy source
+        # gate-hub#2865: hand review-primary's resolver its preferred
+        # refs/remotes/origin/<default> ref (script: GATE_POLICY_TIP_FETCH_SCRIPT,
+        # shared GATE_NET_* retry budget). The branch name rides through env from
+        # the trusted event payload, never interpolated into the script; the
+        # script's allowlist must match gate-hub review_policy_source.py's
+        # _safe_branch_name before the name reaches a refspec.
+        env:
+          GATE_POLICY_TIP_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash -euo pipefail -c "$GATE_POLICY_TIP_FETCH_SCRIPT"
 
       - name: Compute and validate review-primary's internal timeout budget
         # GitHub Actions expression syntax has NO arithmetic operators (the
