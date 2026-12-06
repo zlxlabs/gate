@@ -1,0 +1,29 @@
+{
+  "provenance": {
+    "repository": "zlxlabs/gate-hub",
+    "commit": "a9797f8729a5d116892e959381583a403944ab29",
+    "path": "scripts/review/sol_async_entry.py",
+    "blob_sha": "ca01797f3cc0409ff019d31a234230c6d474eb1d",
+    "note": "Transcribed from the real producer's argparse (_parse_args) and module constants at the commit above; tests/test_gate_v2_sol_async_job.py asserts gate-v2.yml's sol_async entry argv against this contract. Update it together with the producer, never to fit the workflow."
+  },
+  "script": "scripts/review/sol_async_entry.py",
+  "options": {
+    "--repo": { "required": true, "metavar": "OWNER/NAME" },
+    "--pr": { "required": true, "type": "positive-int" },
+    "--base": { "required": true, "type": "sha40" },
+    "--head": { "required": true, "type": "sha40" },
+    "--primary-audit": { "required": true, "metavar": "PATH" },
+    "--repo-root": { "required": false, "default": ".", "metavar": "PATH" },
+    "--out-dir": { "required": true, "metavar": "PATH" }
+  },
+  "artifacts": {
+    "record": "sol-async-record.json",
+    "comment": "sol-async-comment.md"
+  },
+  "comment_marker": "<!-- sol-async-review -->",
+  "exit_codes": {
+    "0": "a record was written, including an explicit failure-status record",
+    "2": "SOL-ASYNC-REFUSED before any spend; nothing written",
+    "1": "unexpected crash; no record"
+  }
+}

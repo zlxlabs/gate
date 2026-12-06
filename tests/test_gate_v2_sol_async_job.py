@@ -1,0 +1,360 @@
+"""Contract + cross-boundary tests for gate-v2.yml's non-required ``sol_async`` job.
+
+Design docs/designs/261206-sol-async-comment.md card 3 (gate repo). The job runs the
+gate-hub producer ``scripts/review/sol_async_entry.py`` after a green primary, then
+uploads the ``sol-async-v1`` audit record to Silo and publishes ONE PR comment.
+
+What is locked here:
+
+* the ``if`` predicate, evaluated against real scenarios (primary fail/skip, switch
+  ``1``/missing/other, fork PR) — the job must not even start in those;
+* ``sol_async`` is absent from every other job's ``needs`` and from the gate/ledger
+  conclusion path, so a red or skipped async job can neither redden nor green a PR;
+* per-PR concurrency with ``cancel-in-progress`` and a group of its own;
+* the entry step declares no GitHub/Silo/AWS credential (the model subprocess only
+  gets gate-hub's existing ``REPLAY_ENV_ALLOWLIST``);
+* the entry argv matches the real producer's CLI (``tests/fixtures/sol_async/entry_cli.json``,
+  transcribed from gate-hub at a pinned commit) and the job consumes exactly the
+  producer's artifact filenames;
+* the Silo key is the shared ``d30`` contract literal, computed through the real
+  ``scripts/silo_store.build_key``;
+* the verdict channel round-trips byte-exact: primary's real publish run block
+  produces the payload, this job's real decode run block consumes it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+from pathlib import Path
+
+import yaml
+
+from scripts import silo_store
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-v2.yml"
+FIXTURES = REPO_ROOT / "tests" / "fixtures" / "sol_async"
+ENTRY_CLI = json.loads((FIXTURES / "entry_cli.json").read_text(encoding="utf-8"))
+JOB = "sol_async"
+CREDENTIAL_KEY = re.compile(r"^(GITHUB_TOKEN|GH_TOKEN|SILO_|AWS_)")
+
+# Concrete values for the workflow expressions the sol_async steps interpolate.
+GHA_VALUES = {
+    "${{ github.repository_id }}": "1011924119",
+    "${{ github.event.pull_request.number }}": "513",
+    "${{ github.event.pull_request.head.sha }}": "c" * 40,
+    "${{ github.run_id }}": "38216552886",
+    "${{ github.run_attempt }}": "1",
+    "${{ runner.temp }}": "/runner/_temp",
+    "${{ github.workspace }}": "/workspace",
+}
+
+
+def _raw() -> dict:
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def _job() -> dict:
+    return _raw()["jobs"][JOB]
+
+
+def _step(job: dict, name: str) -> dict:
+    return next(step for step in job["steps"] if step.get("name") == name)
+
+
+def _joined(run: str) -> list[str]:
+    """Run-block lines with shell line continuations folded away."""
+    return re.sub(r"\\\n\s*", " ", run).splitlines()
+
+
+def _substitute(value: str) -> str:
+    for expression, literal in GHA_VALUES.items():
+        value = value.replace(expression, literal)
+    assert "${{" not in value, value
+    return value
+
+
+def _bash(run: str, env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", run],
+        cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True, timeout=120,
+    )
+
+
+# ── if: predicate ───────────────────────────────────────────────────────────
+
+
+def _context(**overrides) -> dict:
+    context = {
+        "needs": {"primary": {"result": "success"}},
+        "vars": {"SOL_VERIFIER_SOFT_LANDING": "async"},
+        "github": {
+            "repository": "zlxlabs/gate",
+            "event": {"pull_request": {"head": {"repo": {"full_name": "zlxlabs/gate"}}}},
+        },
+    }
+    for path, value in overrides.items():
+        node = context
+        parts = path.split(".")
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        if value is None:
+            node.pop(parts[-1], None)
+        else:
+            node[parts[-1]] = value
+    return context
+
+
+def _resolve(path: str, context: dict):
+    value = context
+    for part in path.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def _evaluate(condition: str, context: dict) -> bool:
+    """Evaluate the job's own ``if`` (a flat conjunction of ``path == 'literal'``)."""
+    body = condition.strip()
+    assert body.startswith("${{") and body.endswith("}}"), condition
+    expression = body[3:-2].strip()
+    assert "||" not in expression, "sol_async must not start when any conjunct is false"
+    for operand in expression.split("&&"):
+        match = re.fullmatch(
+            r"\s*([A-Za-z0-9_.]+)\s*(==|!=)\s*(?:'([^']*)'|([A-Za-z0-9_.]+))\s*", operand
+        )
+        assert match, f"unsupported sol_async if operand: {operand!r}"
+        left, operator, literal, right_path = match.groups()
+        actual = _resolve(left, context)
+        expected = literal if right_path is None else _resolve(right_path, context)
+        if (operator == "==") != (actual == expected):
+            return False
+    return True
+
+
+def test_sol_async_runs_only_for_a_green_primary_async_switch_and_same_repo_pr():
+    condition = _job()["if"]
+    assert _evaluate(condition, _context()) is True
+    scenarios = {
+        "primary failed": {"needs.primary.result": "failure"},
+        "primary cancelled": {"needs.primary.result": "cancelled"},
+        "primary skipped": {"needs.primary.result": "skipped"},
+        "switch is the sync literal 1": {"vars.SOL_VERIFIER_SOFT_LANDING": "1"},
+        "switch missing": {"vars.SOL_VERIFIER_SOFT_LANDING": None},
+        "switch is another value": {"vars.SOL_VERIFIER_SOFT_LANDING": "ASYNC"},
+        "fork pull request": {
+            "github.event.pull_request.head.repo.full_name": "attacker/gate",
+        },
+    }
+    for label, overrides in scenarios.items():
+        assert _evaluate(condition, _context(**overrides)) is False, label
+
+
+# ── aggregation independence ────────────────────────────────────────────────
+
+
+def test_sol_async_is_not_part_of_the_gate_aggregation():
+    raw = _raw()
+    assert raw["jobs"][JOB]["needs"] == ["primary"]
+    for name, job in raw["jobs"].items():
+        needs = job.get("needs") or []
+        needs = [needs] if isinstance(needs, str) else list(needs)
+        assert JOB not in needs, name
+    assert raw["jobs"]["gate"]["needs"] == ["quality", "primary", "classify_pr_paths"]
+    assert raw["jobs"]["ledger"]["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
+    for name in ("gate", "ledger", "quality", "primary"):
+        assert JOB not in yaml.safe_dump(raw["jobs"][name], allow_unicode=True), name
+    # A red async job stays visible (no job-level continue-on-error) but cannot be
+    # a required check: nothing depends on it.
+    assert raw["jobs"][JOB].get("continue-on-error") is None
+
+
+def test_sol_async_concurrency_cancels_stale_runs_per_pr_in_its_own_group():
+    raw = _raw()
+    concurrency = raw["jobs"][JOB]["concurrency"]
+    assert concurrency["cancel-in-progress"] is True
+    group = concurrency["group"]
+    assert "github.event.pull_request.number" in group
+    assert "sol-async" in group
+    other_groups = {
+        name: job["concurrency"]["group"]
+        for name, job in raw["jobs"].items()
+        if name != JOB and "concurrency" in job
+    }
+    assert group not in other_groups.values(), other_groups
+
+
+# ── credential isolation ────────────────────────────────────────────────────
+
+
+def test_sol_async_entry_step_declares_no_github_silo_or_aws_credential():
+    job = _job()
+    assert not (job.get("env") or {}), "sol_async must not declare job-level env"
+    entry = _step(job, "Run sol async entry")
+    offenders = sorted(key for key in (entry.get("env") or {}) if CREDENTIAL_KEY.match(key))
+    assert offenders == [], offenders
+    run = entry["run"]
+    assert "github.token" not in run and "secrets." not in run
+    # The credentials exist only in the two steps after the entry.
+    publish = _step(job, "Publish sol async comment")
+    assert publish["env"]["GH_TOKEN"] == "${{ github.token }}"
+    upload = _step(job, "Upload sol async audit record")
+    assert upload["env"]["AWS_ACCESS_KEY_ID"] == "${{ secrets.SILO_ACCESS_KEY }}"
+    assert upload["env"]["AWS_SECRET_ACCESS_KEY"] == "${{ secrets.SILO_SECRET_KEY }}"
+
+
+# ── producer argv / artifacts (cross-repo contract) ─────────────────────────
+
+
+def test_sol_async_entry_argv_matches_the_gate_hub_producer_cli():
+    job = _job()
+    entry = _step(job, "Run sol async entry")
+    invocation = next(
+        line for line in _joined(entry["run"]) if ENTRY_CLI["script"] in line
+    )
+    tokens = shlex.split(invocation)
+    assert tokens[0] == "python3"
+    assert tokens[1].endswith(ENTRY_CLI["script"])
+    flags = re.findall(r"--[a-z-]+", invocation)
+    assert len(flags) == len(set(flags)), flags
+    assert sorted(flags) == sorted(ENTRY_CLI["options"]), flags
+    for option, spec in ENTRY_CLI["options"].items():
+        if spec["required"]:
+            assert option in flags, option
+
+    # The job consumes exactly the producer's artifacts, and the audit path is the
+    # one this job decoded from primary's job output.
+    decode = _step(job, "Decode canonical primary audit for sol async")
+    assert decode["env"]["AUDIT_PAYLOAD_GZ_B64"] == "${{ needs.primary.outputs.audit_json_gz_b64 }}"
+    assert entry["env"]["PRIMARY_AUDIT_PATH"] == decode["env"]["AUDIT_PATH"]
+    out_dir = entry["env"]["OUT_DIR"]
+    verify = _step(job, "Verify sol async artifacts")
+    assert verify["env"]["RECORD_PATH"] == f"{out_dir}/{ENTRY_CLI['artifacts']['record']}"
+    assert verify["env"]["COMMENT_PATH"] == f"{out_dir}/{ENTRY_CLI['artifacts']['comment']}"
+
+
+def test_sol_async_publishes_after_the_entry_with_the_reviewed_head():
+    job = _job()
+    names = [step.get("name") or step.get("uses") for step in job["steps"]]
+    order = [
+        "Run sol async entry",
+        "Verify sol async artifacts",
+        "Upload sol async audit record",
+        "Publish sol async comment",
+    ]
+    indexes = [names.index(name) for name in order]
+    assert indexes == sorted(indexes), names
+    publish = _step(job, "Publish sol async comment")
+    invocation = next(
+        line for line in _joined(publish["run"]) if "sol_async_publish.py" in line
+    )
+    assert re.findall(r"--[a-z-]+", invocation) == [
+        "--repository", "--pr", "--head", "--comment-file",
+    ]
+    assert publish["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert publish["env"]["COMMENT_PATH"].endswith(ENTRY_CLI["artifacts"]["comment"])
+
+
+# ── Silo key (shared contract with the weekly card) ─────────────────────────
+
+
+def test_sol_async_audit_key_matches_the_shared_d30_contract():
+    job = _job()
+    upload = _step(job, "Upload sol async audit record")
+    assert upload["env"]["ARTIFACT_NAME"] == (
+        "sol-async-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}"
+        "-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
+    )
+    assert upload.get("continue-on-error") is None, "audit upload must fail loud"
+    assert "GATE-ARCHIVE-DEFERRED" not in upload["run"]
+    invocation = next(line for line in _joined(upload["run"]) if " put " in line)
+    tokens = shlex.split(invocation)
+    assert tokens[1] == "put"
+    options = dict(zip(tokens[2::2], tokens[3::2]))
+    assert options["--tier"] == "d30"
+
+    def env_value(option: str) -> str:
+        return _substitute(upload["env"][options[option].strip("$")])
+
+    repo_id = env_value("--repo-id")
+    name = env_value("--name")
+    record = Path(env_value("--file"))
+    assert record.name == ENTRY_CLI["artifacts"]["record"]
+    assert silo_store.build_key(options["--tier"], repo_id, name, record.name) == (
+        "d30/1011924119/sol-async-v1-1011924119-513-" + "c" * 40
+        + "-38216552886-1/sol-async-record.json"
+    )
+
+
+# ── budget / permissions ────────────────────────────────────────────────────
+
+
+def test_sol_async_review_gate_timeout_matches_the_job_timeout():
+    job = _job()
+    entry = _step(job, "Run sol async entry")
+    timeout = job["timeout-minutes"]
+    assert type(timeout) is int and timeout > 5
+    assert int(entry["env"]["REVIEW_GATE_TIMEOUT_S"]) == (timeout - 5) * 60
+
+
+def test_sol_async_permissions_are_minimal_and_inside_the_workflow_ceiling():
+    raw = _raw()
+    ceiling = raw["permissions"]
+    declared = raw["jobs"][JOB]["permissions"]
+    assert declared == {"contents": "read", "pull-requests": "write"}
+    for scope, level in declared.items():
+        assert ceiling.get(scope) == "write" or level == "read", scope
+
+
+# ── verdict channel round-trip (producer → this job) ────────────────────────
+
+
+def test_sol_async_decodes_primarys_published_audit_byte_exact(tmp_path):
+    samples = sorted((REPO_ROOT / "tests" / "fixtures").glob("*live-sample.json"))
+    assert len(samples) == 1, samples
+    audit_bytes = samples[0].read_bytes()
+    publish = _step(_raw()["jobs"]["primary"], "Publish canonical primary audit to job output")
+    decode = _step(_job(), "Decode canonical primary audit for sol async")
+
+    source = tmp_path / "primary-review-audit.json"
+    source.write_bytes(audit_bytes)
+    output = tmp_path / "github_output"
+    output.write_text("", encoding="utf-8")
+    produced = _bash(
+        _substitute(publish["run"]),
+        {
+            "AUDIT_PATH": str(source),
+            "AUDIT_KEY": "audit-key-fixture",
+            "MAX_PAYLOAD_CHARS": "120000",
+            "GITHUB_OUTPUT": str(output),
+        },
+        tmp_path,
+    )
+    assert produced.returncode == 0, produced.stderr
+    payload = dict(
+        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
+    )["audit_json_gz_b64"]
+
+    target = tmp_path / "sol-async" / "primary-review-audit.json"
+    consumed = _bash(
+        decode["run"],
+        {"AUDIT_PAYLOAD_GZ_B64": payload, "AUDIT_PATH": str(target)},
+        tmp_path,
+    )
+    assert consumed.returncode == 0, consumed.stderr
+    assert target.read_bytes() == audit_bytes
+
+    # An empty payload is a hard failure: the async leg never runs on a guess.
+    missing = tmp_path / "never-written.json"
+    refused = _bash(
+        decode["run"],
+        {"AUDIT_PAYLOAD_GZ_B64": "", "AUDIT_PATH": str(missing)},
+        tmp_path,
+    )
+    assert refused.returncode != 0
+    assert not missing.exists()
