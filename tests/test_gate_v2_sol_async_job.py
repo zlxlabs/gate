@@ -125,6 +125,8 @@ def _evaluate(condition: str, context: dict) -> bool:
     expression = body[3:-2].strip()
     assert "||" not in expression, "sol_async must not start when any conjunct is false"
     for operand in expression.split("&&"):
+        if operand.strip() == "always()":
+            continue
         match = re.fullmatch(
             r"\s*([A-Za-z0-9_.]+)\s*(==|!=)\s*(?:'([^']*)'|([A-Za-z0-9_.]+))\s*", operand
         )
@@ -251,7 +253,9 @@ def test_sol_async_publishes_after_the_entry_with_the_reviewed_head():
     job = raw["jobs"][JOB]
     publish_job = raw["jobs"]["sol_async_publish"]
     assert publish_job["needs"] == [JOB]
-    assert publish_job["if"] == "${{ needs.sol_async.result == 'success' && needs.sol_async.outputs.comment_gz_b64 != '' }}"
+    assert "always()" in publish_job["if"]
+    assert _evaluate(publish_job["if"], {"needs": {JOB: {"result": "failure", "outputs": {"comment_gz_b64": "payload"}}}})
+    assert not _evaluate(publish_job["if"], {"needs": {JOB: {"result": "failure", "outputs": {"comment_gz_b64": ""}}}})
     encode = _step(job, "Encode sol async comment for job output")
     decode = _step(publish_job, "Decode sol async comment")
     assert job["outputs"]["comment_gz_b64"] == "${{ steps.sol_comment.outputs.comment_gz_b64 }}"
@@ -335,6 +339,26 @@ def test_sol_async_audit_failures_emit_the_actual_deferred_key(tmp_path):
     retry.write_text("raise SystemExit(1)\n")
     result = _bash(upload["run"], env, tmp_path)
     assert result.returncode != 0 and warning in result.stdout and not calls.exists()
+
+
+def test_sol_async_upload_failure_fails_job_before_network_diagnosis(tmp_path):
+    job = _job()
+    upload = _step(job, "Upload sol async audit record")
+    fail = _step(job, "Fail sol async job when audit record upload failed")
+    assert "always()" in fail["if"]
+    for outcome, expected in (("failure", True), ("success", False), ("skipped", False)):
+        assert _evaluate(fail["if"], {"steps": {upload["id"]: {"outcome": outcome}}}) is expected
+    names = [step.get("name") for step in job["steps"]]
+    assert names.index(upload["name"]) < names.index(fail["name"]) < names.index("Diagnose silo network after job failure") == len(names) - 1
+    assert fail["env"]["ARTIFACT_NAME"] == upload["env"]["ARTIFACT_NAME"]
+    assert fail["env"]["REPOSITORY_ID"] == upload["env"]["REPOSITORY_ID"]
+    env = {key: _substitute(value) for key, value in fail["env"].items()}
+    result = _bash(fail["run"], env, tmp_path)
+    assert result.returncode != 0
+    assert result.stdout.strip() == (
+        "::error::SOL-ASYNC-AUDIT-UPLOAD-FAILED key=d30/1011924119/"
+        + env["ARTIFACT_NAME"] + "/sol-async-record.json"
+    )
 
 
 # ── budget / permissions ────────────────────────────────────────────────────
