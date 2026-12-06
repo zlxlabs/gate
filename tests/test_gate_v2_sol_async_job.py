@@ -211,7 +211,7 @@ def test_sol_async_entry_step_uses_primary_token_without_silo_or_aws_credentials
     publish_job = raw["jobs"]["sol_async_publish"]
     publish = _step(publish_job, "Publish sol async comment")
     assert publish["env"]["GH_TOKEN"] == "${{ github.token }}"
-    upload = _step(publish_job, "Upload sol async audit record")
+    upload = _step(job, "Upload sol async audit record")
     assert upload["env"]["AWS_ACCESS_KEY_ID"] == "${{ secrets.SILO_ACCESS_KEY }}"
     assert upload["env"]["AWS_SECRET_ACCESS_KEY"] == "${{ secrets.SILO_SECRET_KEY }}"
 
@@ -251,16 +251,17 @@ def test_sol_async_publishes_after_the_entry_with_the_reviewed_head():
     job = raw["jobs"][JOB]
     publish_job = raw["jobs"]["sol_async_publish"]
     assert publish_job["needs"] == [JOB]
-    assert publish_job["if"] == "${{ needs.sol_async.result == 'success' && needs.sol_async.outputs.artifact_id != '' }}"
-    upload = _step(job, "Upload sol async artifacts")
-    download = _step(publish_job, "Download sol async artifacts")
-    assert upload["with"]["name"] == download["with"]["name"] == "sol-async-output"
-    assert upload["with"]["path"].rstrip("/") == download["with"]["path"]
-    assert upload["with"]["if-no-files-found"] == "error"
-    assert job["outputs"]["artifact_id"] == "${{ steps.sol_artifact.outputs.artifact-id }}"
-    assert upload["id"] == "sol_artifact"
-    names = [step.get("name") for step in publish_job["steps"]]
-    assert names.index("Download sol async artifacts") < names.index("Upload sol async audit record") < names.index("Publish sol async comment")
+    assert publish_job["if"] == "${{ needs.sol_async.result == 'success' && needs.sol_async.outputs.comment_gz_b64 != '' }}"
+    encode = _step(job, "Encode sol async comment for job output")
+    decode = _step(publish_job, "Decode sol async comment")
+    assert job["outputs"]["comment_gz_b64"] == "${{ steps.sol_comment.outputs.comment_gz_b64 }}"
+    assert encode["id"] == "sol_comment"
+    assert decode["env"]["COMMENT_PAYLOAD_GZ_B64"] == "${{ needs.sol_async.outputs.comment_gz_b64 }}"
+    assert decode["env"]["COMMENT_PATH"] == _step(publish_job, "Publish sol async comment")["env"]["COMMENT_PATH"]
+    names = [step.get("name") for step in job["steps"]]
+    assert names.index("Run sol async entry") < names.index("Upload sol async audit record")
+    assert not any("actions/upload-artifact@" in step.get("uses", "") or "actions/download-artifact@" in step.get("uses", "") for j in (job, publish_job) for step in j["steps"])
+    assert all(not any(key.startswith(("AWS_", "SILO_")) for key in step.get("env", {})) for step in publish_job["steps"])
     publish = _step(publish_job, "Publish sol async comment")
     invocation = next(line for line in _joined(publish["run"]) if "sol_async_publish.py" in line)
     assert re.findall(r"--[a-z-]+", invocation) == [
@@ -278,7 +279,7 @@ def test_sol_async_publishes_after_the_entry_with_the_reviewed_head():
 
 
 def test_sol_async_audit_key_matches_the_shared_d30_contract():
-    job = _raw()["jobs"]["sol_async_publish"]
+    job = _job()
     upload = _step(job, "Upload sol async audit record")
     assert upload["env"]["ARTIFACT_NAME"] == (
         "sol-async-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}"
@@ -378,3 +379,27 @@ def test_sol_async_decodes_primarys_published_audit_byte_exact(tmp_path):
     )
     assert refused.returncode != 0
     assert not missing.exists()
+
+
+def test_sol_async_comment_output_round_trips_and_rejects_missing_or_oversize(tmp_path):
+    job = _job()
+    encode = _step(job, "Encode sol async comment for job output")
+    decode = _step(_raw()["jobs"]["sol_async_publish"], "Decode sol async comment")
+    source = tmp_path / "comment.md"
+    comment = "复审结果 ✅\n".encode() * 100
+    source.write_bytes(comment)
+    output = tmp_path / "output"
+    output.write_text("")
+    env = {"COMMENT_PATH": str(source), "MAX_PAYLOAD_CHARS": "120000", "GITHUB_OUTPUT": str(output)}
+    result = _bash(encode["run"], env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    key, payload = output.read_text().strip().split("=", 1)
+    assert key == "comment_gz_b64"
+    target = tmp_path / "decoded" / "comment.md"
+    result = _bash(decode["run"], {"COMMENT_PAYLOAD_GZ_B64": payload, "COMMENT_PATH": str(target)}, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert target.read_bytes() == comment
+    assert _bash(encode["run"], {**env, "MAX_PAYLOAD_CHARS": "1"}, tmp_path).returncode != 0
+    assert _bash(decode["run"], {"COMMENT_PAYLOAD_GZ_B64": "", "COMMENT_PATH": str(target)}, tmp_path).returncode != 0
+    source.unlink()
+    assert _bash(encode["run"], env, tmp_path).returncode != 0
