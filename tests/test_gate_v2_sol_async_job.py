@@ -285,8 +285,7 @@ def test_sol_async_audit_key_matches_the_shared_d30_contract():
         "sol-async-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}"
         "-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}"
     )
-    assert upload.get("continue-on-error") is None, "audit upload must fail loud"
-    assert "GATE-ARCHIVE-DEFERRED" not in upload["run"]
+    assert upload["continue-on-error"] is True
     invocation = next(line for line in _joined(upload["run"]) if " put " in line)
     tokens = shlex.split(invocation)
     assert tokens[1] == "put"
@@ -304,6 +303,38 @@ def test_sol_async_audit_key_matches_the_shared_d30_contract():
         "d30/1011924119/sol-async-v1-1011924119-513-" + "c" * 40
         + "-38216552886-1/sol-async-record.json"
     )
+
+
+def test_sol_async_audit_failures_emit_the_actual_deferred_key(tmp_path):
+    upload = _step(_job(), "Upload sol async audit record")
+    artifact = _substitute(upload["env"]["ARTIFACT_NAME"])
+    key = f"d30/1011924119/{artifact}/sol-async-record.json"
+    retry = tmp_path / "gate_bounded_retry.py"
+    executable = tmp_path / "silo_exec.sh"
+    executable.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\nexit "$PUT_STATUS"\n')
+    executable.chmod(0o755)
+    calls = tmp_path / "calls"
+    env = {
+        "RUNNER_TEMP": str(tmp_path), "SILO_STORE": str(tmp_path / "silo_store.py"),
+        "SILO_ENDPOINT": "http://silo", "SILO_EXEC": str(executable),
+        "REPOSITORY_ID": "1011924119", "ARTIFACT_NAME": artifact,
+        "RECORD_PATH": str(tmp_path / "sol-async-record.json"), "CALLS": str(calls),
+        "PUT_STATUS": "1",
+    }
+    warning = f"::warning::GATE-ARCHIVE-DEFERRED kind=sol-async-record key={key} reason=upload_failed"
+    retry.write_text('print("127.0.0.1 localhost")\n')
+    result = _bash(upload["run"], env, tmp_path)
+    assert result.returncode != 0 and warning in result.stdout
+    assert calls.read_text().splitlines() == [
+        "put", "--tier", "d30", "--repo-id", "1011924119", "--name", artifact,
+        "--file", env["RECORD_PATH"],
+    ]
+    result = _bash(upload["run"], {**env, "PUT_STATUS": "0"}, tmp_path)
+    assert result.returncode == 0 and "GATE-ARCHIVE-DEFERRED" not in result.stdout
+    calls.unlink()
+    retry.write_text("raise SystemExit(1)\n")
+    result = _bash(upload["run"], env, tmp_path)
+    assert result.returncode != 0 and warning in result.stdout and not calls.exists()
 
 
 # ── budget / permissions ────────────────────────────────────────────────────

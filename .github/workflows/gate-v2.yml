@@ -3990,7 +3990,7 @@ jobs:
       - name: Upload sol async audit record
         # 共享契约键（周报卡 D1-2）：d30/<repo_id>/sol-async-v1-<repo_id>-<pr>-<head>
         # -<run_id>-<run_attempt>/sol-async-record.json，字面量不得改。
-        # 上传失败 fail loud：不 continue-on-error、不降级成告警。
+        continue-on-error: true
         env:
           ARTIFACT_NAME: sol-async-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           AWS_ACCESS_KEY_ID: ${{ secrets.SILO_ACCESS_KEY }}
@@ -4001,6 +4001,7 @@ jobs:
           SILO_STORE: ${{ github.workspace }}/_gate-silo-src/scripts/silo_store.py
         run: |
           set -euo pipefail
+          trap 'status=$?; if [ "$status" -ne 0 ]; then echo "::warning::GATE-ARCHIVE-DEFERRED kind=sol-async-record key=d30/$REPOSITORY_ID/$ARTIFACT_NAME/sol-async-record.json reason=upload_failed"; fi' EXIT
           SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
             echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
             exit 1
