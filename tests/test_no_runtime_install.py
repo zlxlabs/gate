@@ -112,6 +112,8 @@ ENTRY_FILES = {
     "scripts/v2_tag_guard.py": "tag 门禁入口",
     "scripts/v2_tag_promotion_evidence.py": "tag 晋升证据入口",
     "scripts/v2_source_failure_probe.sh": "tag 同步自托管失败路径探针（v2 抬升前置，gate-hub#1426）",
+    # sol_async 槽：唯一写 GitHub 评论的入口（纯标准库 + gh CLI）。
+    "scripts/sol_async_publish.py": "sol_async 槽单条评论发布/更新（marker + bot 双重识别、发布前核对 head）",
 }
 
 # 运行期取包启动器（黑名单只锁 payload，白名单锁清单，见模块 docstring）。
