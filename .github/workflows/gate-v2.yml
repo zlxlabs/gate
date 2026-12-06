@@ -3930,11 +3930,11 @@ jobs:
           PY
 
       - name: Run sol async entry
-        # 模型子进程只用入口既有的 REPLAY_ENV_ALLOWLIST：本 step 不声明
-        # GITHUB_TOKEN / GH_TOKEN / SILO_* / AWS_*，job 级也不声明任何 env，
-        # 评论发布与审计上传都在后面的独立 step 里做。
+        # 入口用 GH_TOKEN 只读 PR facts；模型子进程使用既有的
+        # REPLAY_ENV_ALLOWLIST。Silo 凭据只在后续上传 step 中声明。
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OUT_DIR: ${{ runner.temp }}/sol-async/out
           PRIMARY_AUDIT_PATH: ${{ runner.temp }}/sol-async/primary-review-audit.json

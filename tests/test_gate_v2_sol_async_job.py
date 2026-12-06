@@ -11,8 +11,8 @@ What is locked here:
 * ``sol_async`` is absent from every other job's ``needs`` and from the gate/ledger
   conclusion path, so a red or skipped async job can neither redden nor green a PR;
 * per-PR concurrency with ``cancel-in-progress`` and a group of its own;
-* the entry step declares no GitHub/Silo/AWS credential (the model subprocess only
-  gets gate-hub's existing ``REPLAY_ENV_ALLOWLIST``);
+* the entry step uses primary's GitHub token source and no Silo/AWS credentials
+  (the model subprocess only gets gate-hub's existing ``REPLAY_ENV_ALLOWLIST``);
 * the entry argv matches the real producer's CLI (``tests/fixtures/sol_async/entry_cli.json``,
   transcribed from gate-hub at a pinned commit) and the job consumes exactly the
   producer's artifact filenames;
@@ -40,7 +40,7 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-v2.yml"
 FIXTURES = REPO_ROOT / "tests" / "fixtures" / "sol_async"
 ENTRY_CLI = json.loads((FIXTURES / "entry_cli.json").read_text(encoding="utf-8"))
 JOB = "sol_async"
-CREDENTIAL_KEY = re.compile(r"^(GITHUB_TOKEN|GH_TOKEN|SILO_|AWS_)")
+CREDENTIAL_KEY = re.compile(r"^(GITHUB_TOKEN|SILO_|AWS_)")
 
 # Concrete values for the workflow expressions the sol_async steps interpolate.
 GHA_VALUES = {
@@ -192,15 +192,18 @@ def test_sol_async_concurrency_cancels_stale_runs_per_pr_in_its_own_group():
 # ── credential isolation ────────────────────────────────────────────────────
 
 
-def test_sol_async_entry_step_declares_no_github_silo_or_aws_credential():
-    job = _job()
+def test_sol_async_entry_step_uses_primary_token_without_silo_or_aws_credentials():
+    raw = _raw()
+    job = raw["jobs"][JOB]
     assert not (job.get("env") or {}), "sol_async must not declare job-level env"
     entry = _step(job, "Run sol async entry")
+    primary = _step(raw["jobs"]["primary"], "Run review-primary")
+    assert entry["env"]["GH_TOKEN"] == primary["env"]["GH_TOKEN"]
     offenders = sorted(key for key in (entry.get("env") or {}) if CREDENTIAL_KEY.match(key))
     assert offenders == [], offenders
     run = entry["run"]
     assert "github.token" not in run and "secrets." not in run
-    # The credentials exist only in the two steps after the entry.
+    # Publishing and uploading have their own step-scoped credentials.
     publish = _step(job, "Publish sol async comment")
     assert publish["env"]["GH_TOKEN"] == "${{ github.token }}"
     upload = _step(job, "Upload sol async audit record")
