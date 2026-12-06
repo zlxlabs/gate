@@ -1491,8 +1491,8 @@ def test_shadow_and_disposition_share_the_same_declaration_scripts(source_host):
 
 
 def test_every_workflow_bootstrap_shares_the_one_script():
-    # gate-v2: 8 个既有调用点 + sol_async 的 gate 工具 checkout（卡 3）。
-    for path, expected in ((WORKFLOW, 9), (DISPOSITION_WORKFLOW, 1)):
+    # gate-v2: 8 个既有调用点 + 两个 sol_async job 的工具 checkout。
+    for path, expected in ((WORKFLOW, 10), (DISPOSITION_WORKFLOW, 1)):
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         runs = [
             step["run"] for job in raw["jobs"].values()
