@@ -23,7 +23,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 # GATE_V2_WORKFLOW_PATH is a mutation hook for the red-verification run.
 WORKFLOW = Path(os.environ.get("GATE_V2_WORKFLOW_PATH") or REPO_ROOT / ".github/workflows/gate-v2.yml")
 CI_JOBS = ("quality",)
-REVIEW_JOBS = ("primary", "ledger", "advisor_classify", "advisor")
+# sol_async 与 primary 同槽（review 槽），因此同属 review 类：canary 窗口里
+# extra_runner_label_review 替换 codex 标签时它必须跟着走，否则永远排不上。
+REVIEW_JOBS = ("primary", "ledger", "advisor_classify", "advisor", "sol_async", "sol_async_publish")
 TARGET_JOBS = CI_JOBS + REVIEW_JOBS
 
 # The pre-#1724 runs-on parts, verbatim (base commit ea62830).
@@ -32,7 +34,7 @@ _GUARD_AUTHOR = """(inputs.runner == 'self' && github.event.pull_request.head.re
 _GUARD_CI = """(inputs.runner == 'self' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"')))"""
 PRE_CHANGE = {
     **{job: (_GUARD_CONTROL, ["self-hosted", "linux", "codex"]) for job in ("classify_pr_paths", "gate", "ledger")},
-    **{job: (_GUARD_AUTHOR, ["self-hosted", "linux", "codex"]) for job in ("primary", "advisor_classify", "advisor")},
+    **{job: (_GUARD_AUTHOR, ["self-hosted", "linux", "codex"]) for job in ("primary", "advisor_classify", "advisor", "sol_async", "sol_async_publish")},
     "quality": (_GUARD_CI, ["self-hosted", "linux", "ci"]),
 }
 

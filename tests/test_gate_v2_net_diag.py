@@ -50,7 +50,7 @@ def test_all_github_https_probes_use_the_same_unmetered_head_target():
         for steps in _diagnostics(workflow).values()
         for step in steps
     ]
-    assert len(runs) == 3
+    assert len(runs) == 4
     for run in runs:
         assert "https://api.github.com/zen" not in run
         assert "github_url=${GATE_NET_DIAG_GITHUB_URL:-https://github.com}" in run
@@ -62,6 +62,8 @@ def test_each_silo_job_has_one_failure_only_diagnostic_as_its_last_step():
     workflow = _workflow()
     silo_jobs = _silo_jobs(workflow)
     diagnostics = _diagnostics(workflow)
+    assert "sol_async" in silo_jobs
+    assert "sol_async_publish" not in silo_jobs
     assert silo_jobs == {job for job, steps in diagnostics.items() if steps}
     assert silo_jobs
     for job_id in silo_jobs:
