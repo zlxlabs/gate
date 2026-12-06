@@ -164,7 +164,11 @@ def test_sol_async_is_not_part_of_the_gate_aggregation():
     for name, job in raw["jobs"].items():
         needs = job.get("needs") or []
         needs = [needs] if isinstance(needs, str) else list(needs)
-        assert JOB not in needs, name
+        if name == "sol_async_publish":
+            assert needs == [JOB]
+        else:
+            assert JOB not in needs, name
+        assert "sol_async_publish" not in needs, name
     assert raw["jobs"]["gate"]["needs"] == ["quality", "primary", "classify_pr_paths"]
     assert raw["jobs"]["ledger"]["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
     for name in ("gate", "ledger", "quality", "primary"):
@@ -204,9 +208,10 @@ def test_sol_async_entry_step_uses_primary_token_without_silo_or_aws_credentials
     run = entry["run"]
     assert "github.token" not in run and "secrets." not in run
     # Publishing and uploading have their own step-scoped credentials.
-    publish = _step(job, "Publish sol async comment")
+    publish_job = raw["jobs"]["sol_async_publish"]
+    publish = _step(publish_job, "Publish sol async comment")
     assert publish["env"]["GH_TOKEN"] == "${{ github.token }}"
-    upload = _step(job, "Upload sol async audit record")
+    upload = _step(publish_job, "Upload sol async audit record")
     assert upload["env"]["AWS_ACCESS_KEY_ID"] == "${{ secrets.SILO_ACCESS_KEY }}"
     assert upload["env"]["AWS_SECRET_ACCESS_KEY"] == "${{ secrets.SILO_SECRET_KEY }}"
 
@@ -242,32 +247,38 @@ def test_sol_async_entry_argv_matches_the_gate_hub_producer_cli():
 
 
 def test_sol_async_publishes_after_the_entry_with_the_reviewed_head():
-    job = _job()
-    names = [step.get("name") or step.get("uses") for step in job["steps"]]
-    order = [
-        "Run sol async entry",
-        "Verify sol async artifacts",
-        "Upload sol async audit record",
-        "Publish sol async comment",
-    ]
-    indexes = [names.index(name) for name in order]
-    assert indexes == sorted(indexes), names
-    publish = _step(job, "Publish sol async comment")
-    invocation = next(
-        line for line in _joined(publish["run"]) if "sol_async_publish.py" in line
-    )
+    raw = _raw()
+    job = raw["jobs"][JOB]
+    publish_job = raw["jobs"]["sol_async_publish"]
+    assert publish_job["needs"] == [JOB]
+    assert publish_job["if"] == "${{ needs.sol_async.result == 'success' && needs.sol_async.outputs.artifact_id != '' }}"
+    upload = _step(job, "Upload sol async artifacts")
+    download = _step(publish_job, "Download sol async artifacts")
+    assert upload["with"]["name"] == download["with"]["name"] == "sol-async-output"
+    assert upload["with"]["path"].rstrip("/") == download["with"]["path"]
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert job["outputs"]["artifact_id"] == "${{ steps.sol_artifact.outputs.artifact-id }}"
+    assert upload["id"] == "sol_artifact"
+    names = [step.get("name") for step in publish_job["steps"]]
+    assert names.index("Download sol async artifacts") < names.index("Upload sol async audit record") < names.index("Publish sol async comment")
+    publish = _step(publish_job, "Publish sol async comment")
+    invocation = next(line for line in _joined(publish["run"]) if "sol_async_publish.py" in line)
     assert re.findall(r"--[a-z-]+", invocation) == [
         "--repository", "--pr", "--head", "--comment-file",
     ]
     assert publish["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert publish["env"]["COMMENT_PATH"].endswith(ENTRY_CLI["artifacts"]["comment"])
+    concurrency = publish_job["concurrency"]
+    assert concurrency["cancel-in-progress"] is True
+    assert "github.event.pull_request.number" in concurrency["group"]
+    assert concurrency["group"] != job["concurrency"]["group"]
 
 
 # ── Silo key (shared contract with the weekly card) ─────────────────────────
 
 
 def test_sol_async_audit_key_matches_the_shared_d30_contract():
-    job = _job()
+    job = _raw()["jobs"]["sol_async_publish"]
     upload = _step(job, "Upload sol async audit record")
     assert upload["env"]["ARTIFACT_NAME"] == (
         "sol-async-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}"
@@ -309,7 +320,13 @@ def test_sol_async_permissions_are_minimal_and_inside_the_workflow_ceiling():
     raw = _raw()
     ceiling = raw["permissions"]
     declared = raw["jobs"][JOB]["permissions"]
-    assert declared == {"contents": "read", "pull-requests": "write"}
+    assert declared == {"actions": "read", "contents": "read", "pull-requests": "read"}
+    publish = raw["jobs"]["sol_async_publish"]
+    assert publish["permissions"] == {"contents": "read", "pull-requests": "write"}
+    sol_jobs = {name: job for name, job in raw["jobs"].items() if name.startswith("sol_async")}
+    assert [name for name, job in sol_jobs.items() if job["permissions"].get("pull-requests") == "write"] == ["sol_async_publish"]
+    assert "sol_async_entry.py" not in yaml.safe_dump(publish["steps"])
+    assert all(level != "write" for level in declared.values())
     for scope, level in declared.items():
         assert ceiling.get(scope) == "write" or level == "read", scope
 
