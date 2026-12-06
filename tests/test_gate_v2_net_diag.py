@@ -62,6 +62,8 @@ def test_each_silo_job_has_one_failure_only_diagnostic_as_its_last_step():
     workflow = _workflow()
     silo_jobs = _silo_jobs(workflow)
     diagnostics = _diagnostics(workflow)
+    assert "sol_async" in silo_jobs
+    assert "sol_async_publish" not in silo_jobs
     assert silo_jobs == {job for job, steps in diagnostics.items() if steps}
     assert silo_jobs
     for job_id in silo_jobs:

@@ -3986,6 +3986,7 @@ jobs:
           fi
           echo "comment_gz_b64=$payload" >> "$GITHUB_OUTPUT"
 
+      # gate-silo-region: bookkeeping
       - name: Upload sol async audit record
         # 共享契约键（周报卡 D1-2）：d30/<repo_id>/sol-async-v1-<repo_id>-<pr>-<head>
         # -<run_id>-<run_attempt>/sol-async-record.json，字面量不得改。
@@ -4014,6 +4015,27 @@ jobs:
           else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
           fi
           "$SILO_EXEC" put --tier d30 --repo-id "$REPOSITORY_ID" --name "$ARTIFACT_NAME" --file "$RECORD_PATH"
+
+      - name: Diagnose silo network after job failure
+        if: failure()
+        env:
+          GATE_NET_DIAG_JOB: ${{ github.job }}
+        run: |
+          endpoint=${SILO_ENDPOINT:-}
+          authority=${endpoint#*://}; authority=${authority%%/*}
+          silo_host=${authority%%:*}; silo_port=${authority##*:}
+          dns_host=${GATE_NET_DIAG_TAILNET_DNS_HOST:-100.100.100.100}
+          dns_port=${GATE_NET_DIAG_TAILNET_DNS_PORT:-53}
+          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$dns_host" "$dns_port" 2>/dev/null; then dns=ok; else dns=fail:connect; fi
+          if timeout 5 getent hosts "$silo_host" >/dev/null 2>&1; then resolved=ok; else resolved=fail:lookup; fi
+          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$silo_host" "$silo_port" 2>/dev/null; then tcp=ok; else tcp=fail:connect; fi
+          if code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "${endpoint%/}/minio/health/live" 2>/dev/null); then silo_http=http_${code}; else rc=$?; silo_http=fail:curl_${rc}; fi
+          github_url=${GATE_NET_DIAG_GITHUB_URL:-https://github.com}
+          if code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 5 "$github_url" 2>/dev/null); then github_https=http_${code}; else rc=$?; github_https=fail:curl_${rc}; fi
+          result="GATE-NET-DIAG-V1 job=${GATE_NET_DIAG_JOB} tailnet_dns_tcp=${dns} silo_resolve=${resolved} silo_tcp=${tcp} silo_http=${silo_http} github_https=${github_https}"
+          printf '%s\n' "$result"
+          printf '::warning::%s\n' "$result"
+          exit 0
 
   sol_async_publish:
     needs: [sol_async]
@@ -4068,24 +4090,3 @@ jobs:
             --pr "$PR_NUMBER" \
             --head "$HEAD_SHA" \
             --comment-file "$COMMENT_PATH"
-
-      - name: Diagnose silo network after job failure
-        if: failure()
-        env:
-          GATE_NET_DIAG_JOB: ${{ github.job }}
-        run: |
-          endpoint=${SILO_ENDPOINT:-}
-          authority=${endpoint#*://}; authority=${authority%%/*}
-          silo_host=${authority%%:*}; silo_port=${authority##*:}
-          dns_host=${GATE_NET_DIAG_TAILNET_DNS_HOST:-100.100.100.100}
-          dns_port=${GATE_NET_DIAG_TAILNET_DNS_PORT:-53}
-          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$dns_host" "$dns_port" 2>/dev/null; then dns=ok; else dns=fail:connect; fi
-          if timeout 5 getent hosts "$silo_host" >/dev/null 2>&1; then resolved=ok; else resolved=fail:lookup; fi
-          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$silo_host" "$silo_port" 2>/dev/null; then tcp=ok; else tcp=fail:connect; fi
-          if code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "${endpoint%/}/minio/health/live" 2>/dev/null); then silo_http=http_${code}; else rc=$?; silo_http=fail:curl_${rc}; fi
-          github_url=${GATE_NET_DIAG_GITHUB_URL:-https://github.com}
-          if code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 5 "$github_url" 2>/dev/null); then github_https=http_${code}; else rc=$?; github_https=fail:curl_${rc}; fi
-          result="GATE-NET-DIAG-V1 job=${GATE_NET_DIAG_JOB} tailnet_dns_tcp=${dns} silo_resolve=${resolved} silo_tcp=${tcp} silo_http=${silo_http} github_https=${github_https}"
-          printf '%s\n' "$result"
-          printf '::warning::%s\n' "$result"
-          exit 0
