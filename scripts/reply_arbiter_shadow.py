@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""reply-arbiter-shadow record builder (#2649 step 9, gate repo card B).
+
+Shadow-only observation channel: after primary published its canonical audit, this
+script routes the ``reply_arbiter_shadow`` job and builds the ``reply-arbiter-shadow/v1``
+record from the real producer artifacts (``review-reply-author`` → ``author-replies/v1``,
+``review-arbiter --author-replies`` → ``arbiter-audit/v1``). It never decides the gate:
+the required ``gate``/``ledger`` jobs do not depend on the shadow job, and nothing here
+reads or writes gate state.
+
+Routing (``preflight``): a missing/unparseable audit routes ``missing_audit``; an audit
+whose head does not match the checkout head routes ``head_mismatch``; an audit without
+``gate_action=must_respond`` findings routes ``no_must_respond`` — all three end the run
+with zero model calls. Otherwise ``ok`` and the job runs the two model entries. Preflight
+prints one human marker line to stdout and writes ``key=value`` lines for the step's
+``GITHUB_OUTPUT``.
+
+Recording (``record``): joins the audit's must_respond findings with the producer
+artifacts by finding id and emits per-finding author/arbiter decisions, the reply digest
+(same canonical-JSON sha256 rule as gate-hub's ``review.arbiter_replies.reply_digest``),
+families and typed reasons, plus summary counters. An ok-routed run whose entries failed
+is recorded ``entry_failed`` with the real exit codes and a scrubbed stderr tail
+(``scrub_outbound``, the repo's established outbound sanitizer, incl. runner runtime
+values) and still exits 0 — a shadow failure must never redden the job, only the record
+and the job summary. A scope-prepare failure (``scope_prepare_failed``, written by the
+materialize step) lands as a failed record too; non-zero exits never contribute artifacts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from scrub_outbound import runtime_values_from_environment, scrub_outbound_text  # noqa: E402
+
+SCHEMA_NAME = "reply-arbiter-shadow/v1"
+PREFLIGHT_MARKER = "REPLY-ARBITER-SHADOW-PREFLIGHT"
+
+STATUS_OK = "ok"
+STATUS_MISSING_AUDIT = "missing_audit"
+STATUS_HEAD_MISMATCH = "head_mismatch"
+STATUS_NO_MUST_RESPOND = "no_must_respond"
+STATUS_SCOPE_PREPARE_FAILED = "scope_prepare_failed"
+REASON_ENTRY_FAILED = "entry_failed"
+MUST_RESPOND = "must_respond"
+
+AUTHOR_UNAVAILABLE = "unavailable"
+ARBITER_RELEASED = "overturn"
+
+STDERR_TAIL_BYTES = 4096
+
+COUNT_KEYS = (
+    "must_respond", "concede", "rebut", "unavailable",
+    "released", "uphold", "undetermined",
+)
+
+
+def _load_json(path: Path) -> dict | None:
+    """Parse a JSON object file; anything unreadable or non-object is None (routed, not raised)."""
+    try:
+        payload = json.loads(path.read_bytes())
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _must_respond_findings(audit: dict) -> list[dict]:
+    """The audit's ``gate_action=must_respond`` findings, in audit order (reply scope)."""
+    findings = (audit.get("result") or {}).get("findings")
+    if not isinstance(findings, list):
+        return []
+    return [
+        finding for finding in findings
+        if isinstance(finding, dict) and finding.get("gate_action") == MUST_RESPOND
+        and isinstance(finding.get("id"), str)
+    ]
+
+
+def _audit_bytes_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _reply_digest(reply: dict) -> str:
+    """Same rule as gate-hub review.arbiter_replies.reply_digest (canonical JSON sha256)."""
+    canonical = json.dumps(reply, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _emit_preflight(out: Path, values: dict[str, str]) -> None:
+    print(f"{PREFLIGHT_MARKER} " + " ".join(f"{key}={value}" for key, value in values.items()))
+    lines = "".join(f"{key}={value}\n" for key, value in values.items())
+    tmp = out.with_name(out.name + ".tmp")
+    tmp.write_text(lines, encoding="utf-8")
+    os.replace(tmp, out)
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    audit_path = Path(args.audit)
+    audit = _load_json(audit_path)
+    values: dict[str, str] = {
+        "status": STATUS_MISSING_AUDIT, "must_respond": "0",
+        "audit_sha256": "-", "head": "-", "base": "-", "merge_base": "-",
+    }
+    head_sha = audit.get("head_sha") if audit else None
+    base_sha = audit.get("base_sha") if audit else None
+    merge_base = audit.get("merge_base_sha") if audit else None
+    scope_ready = all(
+        isinstance(sha, str) and len(sha) == 40 and sha.strip("0123456789abcdef") == ""
+        for sha in (head_sha, base_sha, merge_base)
+    )
+    if audit is not None and scope_ready and audit.get("repository"):
+        values.update(head=head_sha, base=base_sha, merge_base=merge_base,
+                      audit_sha256=_audit_bytes_digest(audit_path))
+        must_respond = _must_respond_findings(audit)
+        values["must_respond"] = str(len(must_respond))
+        values["status"] = (
+            STATUS_HEAD_MISMATCH if head_sha != args.head
+            else STATUS_NO_MUST_RESPOND if not must_respond
+            else STATUS_OK
+        )
+    _emit_preflight(Path(args.out), values)
+    return 0
+
+
+def _scrubbed_stderr_tail(path: str | None) -> str | None:
+    """Last STDERR_TAIL_BYTES bytes of an entry's stderr, scrubbed for outbound publication
+    (static patterns plus the runner-local runtime values, e.g. RUNNER_TEMP paths)."""
+    if not path:
+        return None
+    try:
+        raw = Path(path).read_bytes()[-STDERR_TAIL_BYTES:]
+    except OSError:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    if not text.strip():
+        return None
+    scrubbed, _categories = scrub_outbound_text(
+        text, runtime_values=runtime_values_from_environment())
+    return scrubbed
+
+
+def _entry_failure(code: str, exit_code: int | None, stderr_tail: str | None) -> dict:
+    failure = {"code": code, "exit": exit_code}
+    if stderr_tail:
+        failure["stderr_tail"] = stderr_tail
+    return failure
+
+
+def _build_entries(
+    audit: dict, replies: dict | None, arbiter: dict | None,
+) -> tuple[list[dict], dict[str, int]]:
+    """Join must_respond findings with producer artifacts by finding id; derive counters."""
+    replies_by_id: dict[str, dict] = {}
+    if replies:
+        for reply in replies.get("replies") or []:
+            if isinstance(reply, dict) and isinstance(reply.get("finding_id"), str):
+                replies_by_id[reply["finding_id"]] = reply
+    decisions_by_id: dict[str, dict] = {}
+    if arbiter:
+        for decision in arbiter.get("decisions") or []:
+            if isinstance(decision, dict) and isinstance(decision.get("finding_id"), str):
+                decisions_by_id[decision["finding_id"]] = decision
+
+    entries: list[dict] = []
+    counts = dict.fromkeys(COUNT_KEYS, 0)
+    for finding in _must_respond_findings(audit):
+        counts["must_respond"] += 1
+        finding_id = finding["id"]
+        reply = replies_by_id.get(finding_id)
+        decision = decisions_by_id.get(finding_id)
+        author_decision = reply.get("decision") if reply else None
+        arbiter_decision = decision.get("decision") if decision else None
+        digest = (decision or {}).get("author_reply_digest")
+        if digest is None and reply is not None:
+            digest = _reply_digest(reply)
+        unavailable_reason = None
+        if decision is not None:
+            if decision.get("decision") == "undetermined" and decision.get("reason"):
+                unavailable_reason = decision["reason"]
+        entries.append({
+            "finding_id": finding_id,
+            "author_decision": author_decision,
+            "author_reply_digest": digest,
+            "arbiter_decision": arbiter_decision,
+            "producer_family": (decision or {}).get("producer_family"),
+            "arbiter_family": (decision or {}).get("arbiter_family"),
+            "unavailable_reason": unavailable_reason,
+        })
+        if author_decision in ("concede", "rebut", AUTHOR_UNAVAILABLE):
+            counts[author_decision] += 1
+        if arbiter_decision == "uphold":
+            counts["uphold"] += 1
+        elif arbiter_decision == ARBITER_RELEASED:
+            counts["released"] += 1
+        elif arbiter_decision == "undetermined":
+            counts["undetermined"] += 1
+    return entries, counts
+
+
+def _entry_failures(args: argparse.Namespace, replies: dict | None, arbiter: dict | None) -> dict:
+    """Typed entry-failure rows: non-zero exit, or exit 0 without the promised artifact."""
+    failures: dict[str, dict] = {}
+    author_exit = None if args.author_exit == "" else int(args.author_exit)
+    arbiter_exit = None if args.arbiter_exit == "" else int(args.arbiter_exit)
+    if author_exit is not None:
+        if author_exit != 0:
+            failures["author"] = _entry_failure(
+                "author_entry_failed", author_exit, _scrubbed_stderr_tail(args.author_stderr))
+        elif replies is None:
+            failures["author"] = _entry_failure(
+                "author_artifact_missing", author_exit, _scrubbed_stderr_tail(args.author_stderr))
+    if arbiter_exit is not None:
+        if arbiter_exit != 0:
+            failures["arbiter"] = _entry_failure(
+                "arbiter_entry_failed", arbiter_exit, _scrubbed_stderr_tail(args.arbiter_stderr))
+        elif arbiter is None:
+            failures["arbiter"] = _entry_failure(
+                "arbiter_artifact_missing", arbiter_exit, _scrubbed_stderr_tail(args.arbiter_stderr))
+    return failures
+
+
+def _write_summary(path: str, reason: str, counts: dict[str, int],
+                   failures: dict[str, dict], arbiter_unavailable: str | None) -> None:
+    codes = ",".join(f"{side}:{failure['code']}" for side, failure in sorted(failures.items()))
+    line = (
+        f"REPLY-ARBITER-SHADOW-SUMMARY-V1 reason={reason} "
+        + " ".join(f"{key}={counts[key]}" for key in COUNT_KEYS)
+        + f" entry_failures={codes or 'none'}"
+        + f" arbiter_unavailable_reason={arbiter_unavailable or 'none'}"
+    )
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(f"## reply-arbiter-shadow\n\n```\n{line}\n```\n")
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    audit_path = Path(args.audit)
+    audit = _load_json(audit_path)
+    if args.status == STATUS_MISSING_AUDIT:
+        audit = None
+    if args.status != STATUS_MISSING_AUDIT and audit is None:
+        # preflight routed this run as decodable; the audit vanishing since is a bug, not data.
+        print(f"reply-arbiter-shadow: audit unreadable for status={args.status}", file=sys.stderr)
+        return 2
+    # Residue guard: an entry that exited non-zero must not contribute artifacts — the
+    # caller removes them, and this side additionally ignores the paths so a stale or
+    # half-written file can never be joined into the record as if the leg succeeded.
+    author_leg_ok = args.author_exit in ("", "0")
+    arbiter_leg_ok = author_leg_ok and args.arbiter_exit in ("", "0")
+    replies = _load_json(Path(args.replies)) if args.replies and author_leg_ok else None
+    arbiter = _load_json(Path(args.arbiter)) if args.arbiter and arbiter_leg_ok else None
+    # Only the ok path ran the entries; head_mismatch / no_must_respond stay entry-free and
+    # report the audit's must_respond count informationally (zero model calls either way).
+    if audit is not None and args.status == STATUS_OK:
+        entries, counts = _build_entries(audit, replies, arbiter)
+    else:
+        entries = []
+        counts = dict.fromkeys(COUNT_KEYS, 0)
+        counts["must_respond"] = len(_must_respond_findings(audit)) if audit else 0
+    failures = _entry_failures(args, replies, arbiter)
+    # An ok-routed run whose entries failed is recorded as entry_failed: the reason field
+    # answers "did this shadow run produce a complete observation".
+    reason = args.status
+    if args.status == STATUS_OK and failures:
+        reason = REASON_ENTRY_FAILED
+    arbiter_unavailable = (arbiter or {}).get("unavailable_reason")
+    if not isinstance(arbiter_unavailable, str):
+        arbiter_unavailable = None
+    must_respond_ids = [entry["finding_id"] for entry in entries]
+    if audit is not None and args.status != STATUS_OK:
+        # entry-free terminal states still report the audit's own must_respond id set.
+        must_respond_ids = [finding["id"] for finding in _must_respond_findings(audit)]
+    record = {
+        "schema": SCHEMA_NAME,
+        "repository": args.repository,
+        "pr": args.pr,
+        "head_sha": args.head,
+        "run_id": args.run_id,
+        "run_attempt": args.run_attempt,
+        "reason": reason,
+        "audit": {
+            "source_attempt": args.audit_attempt or None,
+            "sha256": _audit_bytes_digest(audit_path) if audit else None,
+            "bytes": audit_path.stat().st_size if audit else None,
+        },
+        "must_respond_ids": must_respond_ids,
+        "entries": entries,
+        "counts": counts,
+        "entry_failures": failures,
+        "arbiter_unavailable_reason": arbiter_unavailable,
+    }
+    tmp = Path(args.out).with_name(Path(args.out).name + ".tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, args.out)
+    if args.summary_path:
+        _write_summary(args.summary_path, reason, counts, failures, arbiter_unavailable)
+    print(f"REPLY-ARBITER-SHADOW-RECORD path={args.out} reason={reason} "
+          + " ".join(f"{key}={counts[key]}" for key in COUNT_KEYS))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    preflight = sub.add_parser("preflight", help="route the shadow run; zero model calls off the ok path")
+    preflight.add_argument("--audit", required=True)
+    preflight.add_argument("--head", required=True, help="checkout head the audit must match")
+    preflight.add_argument("--out", required=True, help="key=value file for GITHUB_OUTPUT")
+    preflight.set_defaults(func=cmd_preflight)
+
+    record = sub.add_parser("record", help="build the reply-arbiter-shadow/v1 record")
+    record.add_argument("--out", required=True)
+    record.add_argument("--audit", required=True)
+    record.add_argument("--audit-attempt", default="")
+    record.add_argument("--head", required=True)
+    record.add_argument("--repository", required=True)
+    record.add_argument("--pr", type=int, required=True)
+    record.add_argument("--run-id", required=True)
+    record.add_argument("--run-attempt", required=True)
+    record.add_argument("--status", required=True,
+                        choices=[STATUS_OK, STATUS_MISSING_AUDIT, STATUS_HEAD_MISMATCH,
+                                 STATUS_NO_MUST_RESPOND, STATUS_SCOPE_PREPARE_FAILED])
+    record.add_argument("--replies", default="")
+    record.add_argument("--arbiter", default="")
+    record.add_argument("--author-exit", default="")
+    record.add_argument("--arbiter-exit", default="")
+    record.add_argument("--author-stderr", default="")
+    record.add_argument("--arbiter-stderr", default="")
+    record.add_argument("--summary-path", default="")
+    record.set_defaults(func=cmd_record)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
