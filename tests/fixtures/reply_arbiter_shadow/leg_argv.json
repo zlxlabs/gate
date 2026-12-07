@@ -1,0 +1,44 @@
+{
+  "provenance": {
+    "repository": "zlxlabs/gate-hub",
+    "commit": "1677004ce0ef7ba34166c439a1cc58568b93ded3",
+    "blobs": {
+      "scripts/review/review-reply-author": "247b1270aefffe2f552c17089300e248d9d2f345",
+      "scripts/review/review-arbiter": "4f0fe3bb7bae37ea297930023996d3f18725a14f",
+      "scripts/review/schema/author-replies.json": "e98ba8f7756c3ce229985f49bbdb160d89ff4519",
+      "scripts/review/schema/arbiter-audit.json": "3d448ced269e3d5ecf3d3a621b25ce7f53fb3219",
+      "tests/data/arbiter/primary-audit-fixture.json": "4516e882c7d8a45efb3a62c413006723c00c11ba"
+    },
+    "note": "Transcribed from the real producers' hand-rolled _parse_args and module constants at the commit above; tests/test_gate_v2_reply_arbiter_shadow.py asserts gate-v2.yml's shadow leg argv and the record-script sample shapes against this contract. Update together with the producers, never to fit the workflow."
+  },
+  "author_leg": {
+    "script": "scripts/review/review-reply-author",
+    "options": {
+      "--primary-audit": { "required": true, "metavar": "PATH" },
+      "--out": { "required": true, "metavar": "PATH" }
+    },
+    "artifacts": { "replies": "author-replies.json" },
+    "exit_codes": {
+      "0": "author-replies/v1 written whatever the decisions",
+      "2": "input invalid",
+      "3": "registry/policy invalid",
+      "4": "artifact unwritable"
+    }
+  },
+  "arbiter_leg": {
+    "script": "scripts/review/review-arbiter",
+    "options": {
+      "--primary-audit": { "required": true, "metavar": "PATH" },
+      "--out": { "required": true, "metavar": "PATH" },
+      "--prior-rounds": { "required": true, "metavar": "NON-NEGATIVE-INT" },
+      "--author-replies": { "required": false, "metavar": "PATH" }
+    },
+    "artifacts": { "audit": "arbiter-audit.json" },
+    "exit_codes": {
+      "0": "arbiter-audit/v1 written whatever the decisions",
+      "2": "input invalid incl. reply head mismatch",
+      "3": "registry/policy invalid",
+      "4": "artifact unwritable"
+    }
+  }
+}

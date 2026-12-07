@@ -1,0 +1,63 @@
+{
+  "schema": "arbiter-audit/v1",
+  "repository": "acme/widgets",
+  "pr": 7,
+  "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "prior_rounds": 0,
+  "primary_audit_digest": "2f1f3faf2fbcfb627dc62762afb353c2bedd505ec9a483d8f737fb8eafb2892d",
+  "primary_reviewer": "codex-sub",
+  "primary_family": "openai",
+  "arbiter_reviewer": "deepseek-leg",
+  "arbiter_family": "deepseek",
+  "unavailable_reason": null,
+  "decisions": [
+    {
+      "finding_id": "correctness.data-loss",
+      "finding_key": "correctness.data-loss",
+      "severity": "major",
+      "redline": "数据丢失",
+      "decision": "overturn",
+      "reason": "核查输出证明引用代码与 finding 描述不符",
+      "evidence_check_ids": [
+        "correctness.data-loss:1"
+      ],
+      "producer_family": "openai",
+      "arbiter_family": "deepseek",
+      "author_reply_digest": "31688fbc97ed3984f9ee94b58aa011c519774e061509020233336855cc3a71c4"
+    },
+    {
+      "finding_id": "correctness.unannotated",
+      "finding_key": "correctness.unannotated",
+      "severity": "major",
+      "redline": "none",
+      "decision": "undetermined",
+      "reason": "author_reply_conceded",
+      "evidence_check_ids": [],
+      "producer_family": "openai",
+      "arbiter_family": "deepseek",
+      "author_reply_digest": "bf7bd0a7cf69164bc339fa3686174376ea1579245dd554cf7ec5732e88f5ecc7"
+    }
+  ],
+  "premise_checks": [
+    {
+      "id": "correctness.data-loss",
+      "severity": "major",
+      "file": "app.py",
+      "line": 1,
+      "checks": [
+        {
+          "id": "correctness.data-loss:1",
+          "kind": "read_range",
+          "params": {
+            "file": "app.py",
+            "start_line": 1,
+            "end_line": 5
+          },
+          "status": "ok",
+          "output_bytes": 64
+        }
+      ]
+    }
+  ],
+  "arbiter_audit_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

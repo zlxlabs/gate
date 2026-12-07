@@ -1,0 +1,26 @@
+{
+  "schema": "author-replies/v1",
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "replies": [
+    {
+      "finding_id": "correctness.data-loss",
+      "decision": "rebut",
+      "reason": "head 树第 1 行证明前提不成立",
+      "citations": [
+        {
+          "file": "app.py",
+          "line": 1,
+          "quote": "VALUE = 2"
+        }
+      ],
+      "dropped_citation_count": 0
+    },
+    {
+      "finding_id": "correctness.unannotated",
+      "decision": "concede",
+      "reason": "确实有问题，下个提交修复",
+      "citations": [],
+      "dropped_citation_count": 0
+    }
+  ]
+}
