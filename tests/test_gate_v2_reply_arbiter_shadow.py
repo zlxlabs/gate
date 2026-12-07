@@ -440,9 +440,10 @@ def test_preflight_decodes_primary_payload_and_routes_the_four_terminal_states(t
 
 def _run_record(tmp_path, *, status="ok", head=None, audit_path=None, replies=None,
                 arbiter=None, author_exit="0", arbiter_exit="0", author_stderr=None,
-                arbiter_stderr=None, audit_attempt="7", runtime_env=None) -> tuple[int, dict, str]:
+                arbiter_stderr=None, audit_attempt="7", runtime_env=None,
+                out=None) -> tuple[int, dict, str]:
     script = REPO_ROOT / "scripts" / "reply_arbiter_shadow.py"
-    record_path = tmp_path / "reply-arbiter-shadow-record.json"
+    record_path = Path(out) if out is not None else tmp_path / "reply-arbiter-shadow-record.json"
     summary_path = tmp_path / "job-summary.md"
     audit = audit_path if audit_path is not None else AUDIT_SAMPLE
     argv = [
@@ -563,6 +564,21 @@ def test_record_routes_terminal_states_with_zero_entries_and_exit_zero(tmp_path)
     assert rc == 0
     assert record["reason"] == "no_must_respond"
     assert record["counts"]["must_respond"] == 0 and record["entries"] == []
+
+
+def test_record_no_must_respond_writes_when_out_parent_is_missing(tmp_path):
+    """no_must_respond skips the model-leg mkdir of out/; record must create that parent.
+
+    gate-hub run 47788027726 (job reply_arbiter_shadow) died with FileNotFoundError
+    writing the .tmp under a directory that only the skipped leg step created.
+    """
+    out = tmp_path / "reply-arbiter-shadow" / "out" / "reply-arbiter-shadow-record.json"
+    assert not out.parent.exists()
+    rc, record, _summary = _run_record(tmp_path, status="no_must_respond", out=out)
+    assert rc == 0
+    assert out.is_file()
+    assert record["reason"] == "no_must_respond"
+    assert not out.with_name(out.name + ".tmp").exists()
 
 
 def test_record_entry_failures_capture_exit_codes_and_scrubbed_stderr_tails(tmp_path):

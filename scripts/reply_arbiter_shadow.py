@@ -294,6 +294,10 @@ def cmd_record(args: argparse.Namespace) -> int:
         "entry_failures": failures,
         "arbiter_unavailable_reason": arbiter_unavailable,
     }
+    # out/ is created only by the model-leg step, which non-ok routes skip
+    # (no_must_respond, head_mismatch, scope_prepare_failed, missing_audit).
+    # Record is the sole writer of --out, so it creates the parent itself.
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(args.out).with_name(Path(args.out).name + ".tmp")
     tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, args.out)
