@@ -99,6 +99,9 @@ ENTRY_FILES = {
     "scripts/gate_bounded_retry.py": "各槽 checkout 与 MagicDNS",
     # 被多个入口导入的发布脱敏。
     "scripts/scrub_outbound.py": "被入口导入的脱敏库",
+    # reply_arbiter_shadow 影子槽（gate-v2）：preflight 路由与 d30 记录构建入口，
+    # 仅标准库 + 仓内 scrub_outbound（dlg-20261207-075208-2607e7 续修登记）。
+    "scripts/reply_arbiter_shadow.py": "reply_arbiter_shadow 影子作业 preflight/记录入口（影子槽，仅标准库+scrub_outbound）",
     "scripts/install_result_telemetry.py": "quality 槽共享 install-result 遥测（标准库 + du）",
     "scripts/legacy_python_pytest.py": "quality 槽 legacy Python 调用方 pytest 执行助手（纯标准库，不负责门禁运行时依赖安装）",
     # quality/primary 入口判定（review-expected 分类）。
@@ -135,6 +138,7 @@ BANNED_LAUNCHERS = (
 IMPORT_ALLOWLIST_EXTRA = frozenset({
     "__future__",
     "scripts",
+    "scrub_outbound",
     "gate_convergence_contract",
     "gate_disposition_receipts",
     "gate_dispositions",

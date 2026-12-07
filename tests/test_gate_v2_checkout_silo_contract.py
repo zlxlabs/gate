@@ -111,7 +111,7 @@ def test_workflow_sha_checkouts_use_centralized_bounded_retry():
                 assert_workflow_sha_checkout(step)
             if uses.startswith("actions/checkout"):
                 assert (step.get("with") or {}).get("ref") != "${{ job.workflow_sha }}"
-    assert len(sites) == 10
+    assert len(sites) == 11
     producer = next(
         step for step in disposition["jobs"]["control"]["steps"]
         if step.get("name") == "Checkout disposition producer"
@@ -197,9 +197,9 @@ def test_quality_and_primary_have_independent_cancel_true_pr_locks():
 def test_non_writer_non_expensive_jobs_have_no_concurrency():
     raw, _ = _load_workflow()
     # sol_async 跑付费腿，sol_async_publish 写评论和 Silo：各自按 PR 取消旧运行
-    # 的并发组是卡 3 的去重前半。
+    # 的并发组是卡 3 的去重前半。reply_arbiter_shadow 跑两段付费模型腿，同属 expensive。
     for job_name, job in raw["jobs"].items():
-        if job_name not in {"gate", "quality", "primary", "sol_async", "sol_async_publish"}:
+        if job_name not in {"gate", "quality", "primary", "sol_async", "sol_async_publish", "reply_arbiter_shadow"}:
             assert "concurrency" not in job
 def test_all_workflow_concurrency_mappings_use_only_github_supported_keys():
     allowed_keys = {"group", "cancel-in-progress"}
@@ -222,11 +222,11 @@ def test_all_workflow_concurrency_mappings_use_only_github_supported_keys():
 
 def test_all_required_jobs_present():
     raw, _ = _load_workflow()
-    # sol_async 是非必需 job：存在但不被 gate/ledger 的 needs 引用（见
-    # tests/test_gate_v2_sol_async_job.py）。
+    # sol_async / reply_arbiter_shadow 是非必需 job：存在但不被 gate/ledger 的 needs 引用（见
+    # tests/test_gate_v2_sol_async_job.py、tests/test_gate_v2_reply_arbiter_shadow.py）。
     assert set(raw["jobs"].keys()) == {
         "classify_pr_paths", "quality", "primary", "advisor_classify", "advisor", "gate", "ledger",
-        "sol_async", "sol_async_publish",
+        "sol_async", "sol_async_publish", "reply_arbiter_shadow",
     }
 
 def test_secrets_explicit_and_feishu_compatibility():

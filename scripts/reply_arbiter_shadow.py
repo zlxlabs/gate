@@ -18,10 +18,12 @@ prints one human marker line to stdout and writes ``key=value`` lines for the st
 Recording (``record``): joins the audit's must_respond findings with the producer
 artifacts by finding id and emits per-finding author/arbiter decisions, the reply digest
 (same canonical-JSON sha256 rule as gate-hub's ``review.arbiter_replies.reply_digest``),
-families and typed reasons, plus summary counters. Entry-level failures (non-zero exit
-or missing artifact) are recorded with the exit code and a scrubbed stderr tail
-(``scrub_outbound``, the repo's established outbound sanitizer) and still exit 0 — a
-shadow failure must never redden the job, only the record and the job summary.
+families and typed reasons, plus summary counters. An ok-routed run whose entries failed
+is recorded ``entry_failed`` with the real exit codes and a scrubbed stderr tail
+(``scrub_outbound``, the repo's established outbound sanitizer, incl. runner runtime
+values) and still exits 0 — a shadow failure must never redden the job, only the record
+and the job summary. A scope-prepare failure (``scope_prepare_failed``, written by the
+materialize step) lands as a failed record too; non-zero exits never contribute artifacts.
 """
 
 from __future__ import annotations
@@ -44,6 +46,8 @@ STATUS_OK = "ok"
 STATUS_MISSING_AUDIT = "missing_audit"
 STATUS_HEAD_MISMATCH = "head_mismatch"
 STATUS_NO_MUST_RESPOND = "no_must_respond"
+STATUS_SCOPE_PREPARE_FAILED = "scope_prepare_failed"
+REASON_ENTRY_FAILED = "entry_failed"
 MUST_RESPOND = "must_respond"
 
 AUTHOR_UNAVAILABLE = "unavailable"
@@ -243,8 +247,13 @@ def cmd_record(args: argparse.Namespace) -> int:
         # preflight routed this run as decodable; the audit vanishing since is a bug, not data.
         print(f"reply-arbiter-shadow: audit unreadable for status={args.status}", file=sys.stderr)
         return 2
-    replies = _load_json(Path(args.replies)) if args.replies else None
-    arbiter = _load_json(Path(args.arbiter)) if args.arbiter else None
+    # Residue guard: an entry that exited non-zero must not contribute artifacts — the
+    # caller removes them, and this side additionally ignores the paths so a stale or
+    # half-written file can never be joined into the record as if the leg succeeded.
+    author_leg_ok = args.author_exit in ("", "0")
+    arbiter_leg_ok = author_leg_ok and args.arbiter_exit in ("", "0")
+    replies = _load_json(Path(args.replies)) if args.replies and author_leg_ok else None
+    arbiter = _load_json(Path(args.arbiter)) if args.arbiter and arbiter_leg_ok else None
     # Only the ok path ran the entries; head_mismatch / no_must_respond stay entry-free and
     # report the audit's must_respond count informationally (zero model calls either way).
     if audit is not None and args.status == STATUS_OK:
@@ -254,6 +263,11 @@ def cmd_record(args: argparse.Namespace) -> int:
         counts = dict.fromkeys(COUNT_KEYS, 0)
         counts["must_respond"] = len(_must_respond_findings(audit)) if audit else 0
     failures = _entry_failures(args, replies, arbiter)
+    # An ok-routed run whose entries failed is recorded as entry_failed: the reason field
+    # answers "did this shadow run produce a complete observation".
+    reason = args.status
+    if args.status == STATUS_OK and failures:
+        reason = REASON_ENTRY_FAILED
     arbiter_unavailable = (arbiter or {}).get("unavailable_reason")
     if not isinstance(arbiter_unavailable, str):
         arbiter_unavailable = None
@@ -268,7 +282,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         "head_sha": args.head,
         "run_id": args.run_id,
         "run_attempt": args.run_attempt,
-        "reason": args.status,
+        "reason": reason,
         "audit": {
             "source_attempt": args.audit_attempt or None,
             "sha256": _audit_bytes_digest(audit_path) if audit else None,
@@ -284,8 +298,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, args.out)
     if args.summary_path:
-        _write_summary(args.summary_path, args.status, counts, failures, arbiter_unavailable)
-    print(f"REPLY-ARBITER-SHADOW-RECORD path={args.out} reason={args.status} "
+        _write_summary(args.summary_path, reason, counts, failures, arbiter_unavailable)
+    print(f"REPLY-ARBITER-SHADOW-RECORD path={args.out} reason={reason} "
           + " ".join(f"{key}={counts[key]}" for key in COUNT_KEYS))
     return 0
 
@@ -311,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--run-attempt", required=True)
     record.add_argument("--status", required=True,
                         choices=[STATUS_OK, STATUS_MISSING_AUDIT, STATUS_HEAD_MISMATCH,
-                                 STATUS_NO_MUST_RESPOND])
+                                 STATUS_NO_MUST_RESPOND, STATUS_SCOPE_PREPARE_FAILED])
     record.add_argument("--replies", default="")
     record.add_argument("--arbiter", default="")
     record.add_argument("--author-exit", default="")

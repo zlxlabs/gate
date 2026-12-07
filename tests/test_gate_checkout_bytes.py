@@ -32,8 +32,9 @@ def _checkouts():
 
 def test_every_checkout_is_bracketed_by_fail_open_measurements():
     checkouts = _checkouts()
-    # gate-v2: quality / primary / sol_async (review 槽), gate-shadow-v2: classify_pr_paths / shadow。
-    assert len(checkouts) == 5
+    # gate-v2: quality / primary / sol_async (review 槽) / reply_arbiter_shadow (影子槽),
+    # gate-shadow-v2: classify_pr_paths / shadow。
+    assert len(checkouts) == 6
     sequences = {}
     for workflow_name, job_id, steps, index, checkout in checkouts:
         key = (workflow_name, job_id)

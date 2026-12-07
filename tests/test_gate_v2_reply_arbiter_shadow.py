@@ -161,7 +161,7 @@ def _evaluate(condition: str, context: dict, *, expected_disjunctions: int = 0) 
     disjunctions = 0
     for conjunct in _split_top_level(expression, "&&"):
         conjunct = conjunct.strip()
-        if conjunct == "always()":
+        if conjunct in ("always()", "!cancelled()"):
             continue
         if conjunct.startswith("(") and conjunct.endswith(")"):
             alternatives = _split_top_level(conjunct[1:-1], "||")
@@ -217,6 +217,10 @@ def _context(**overrides) -> dict:
 
 def test_reply_arbiter_shadow_runs_only_when_switch_is_the_literal_1_primary_terminated_and_same_repo():
     condition = _job()["if"]
+    # A job-level ``if`` without a status function gets an implicit ``success()`` prefix,
+    # which would make the primary-failure branch unreachable (gate#516
+    # correctness.shadow-job-failure-condition): the expression must START with one.
+    assert condition.startswith("${{ !cancelled() &&") or condition.startswith("${{ always() &&"), condition
     assert _evaluate(condition, _context(), expected_disjunctions=1) is True
     # The core observation scenario: must_respond fails primary on purpose and the audit is
     # still published — the shadow must start on a RED primary.
@@ -349,6 +353,16 @@ def test_reply_arbiter_shadow_leg_argv_matches_the_gate_hub_producer_clis():
     assert record["env"]["AUTHOR_STDERR"] == "${{ steps.shadow_legs.outputs.author_stderr }}"
     assert record["env"]["ARBITER_STDERR"] == "${{ steps.shadow_legs.outputs.arbiter_stderr }}"
     assert "cat" not in legs["run"]
+    # Scope-prepare failure attribution (gate#516 reliability.shadow_scope_failure_unrecorded):
+    # the materialize step writes its failure code and the record step overrides the status
+    # with it; the upload keeps its always() condition so the failed record still ships.
+    scope = _step(job, "Materialize review scope commits")
+    assert scope["id"] == "shadow_scope"
+    assert 'echo "scope_status=scope_prepare_failed" >> "$GITHUB_OUTPUT"' in scope["run"]
+    assert 'exit 1' in scope["run"]
+    assert record["env"]["SCOPE_STATUS"] == "${{ steps.shadow_scope.outputs.scope_status }}"
+    upload = _step(job, "Upload reply arbiter shadow record")
+    assert upload["if"] == "always() && steps.shadow_preflight.outputs.status != ''"
 
 
 def test_reply_arbiter_shadow_audit_channel_is_byte_linked_end_to_end():
@@ -502,12 +516,17 @@ def test_record_ok_path_joins_the_real_producer_shapes_and_counts_the_shared_buc
 
 def test_record_digest_falls_back_to_the_producer_rule_when_the_arbiter_never_ran(tmp_path):
     """author_reply_digest without an arbiter decision uses the same canonical-JSON sha256
-    rule gate-hub's review.arbiter_replies.reply_digest defines (documented equivalence)."""
+    rule gate-hub's review.arbiter_replies.reply_digest defines (documented equivalence);
+    the run lands as entry_failed and a STALE arbiter artifact at the same path is never
+    joined (non-zero exit contributes nothing)."""
+    stale_arbiter = tmp_path / "arbiter-audit.json"
+    stale_arbiter.write_text("{\"schema\": \"arbiter-audit/v1\", \"stale\": true}", encoding="utf-8")
     rc, record, _summary = _run_record(
-        tmp_path, replies=REPLIES_SAMPLE, arbiter=tmp_path / "absent.json",
+        tmp_path, replies=REPLIES_SAMPLE, arbiter=stale_arbiter,
         arbiter_exit="2", author_stderr=None,
         arbiter_stderr=None)
     assert rc == 0
+    assert record["reason"] == "entry_failed"
     assert record["counts"]["rebut"] == 1 and record["counts"]["released"] == 0
     assert record["entry_failures"]["arbiter"]["code"] == "arbiter_entry_failed"
     assert record["entry_failures"]["arbiter"]["exit"] == 2
@@ -557,25 +576,47 @@ def test_record_entry_failures_capture_exit_codes_and_scrubbed_stderr_tails(tmp_
         "artifact dropped /runner/_temp/reply-arbiter-shadow/author-stderr.log\n",
         encoding="utf-8",
     )
+    # A STALE artifact left at the out path by an earlier write is never joined: the run is
+    # entry_failed with the real rc (gate#516 correctness.shadow-entry-exit-status).
+    stale_replies = tmp_path / "author-replies.json"
+    stale_replies.write_text("{\"schema\": \"author-replies/v1\", \"stale\": true}", encoding="utf-8")
     rc, record, summary = _run_record(
-        tmp_path, replies=tmp_path / "absent-replies.json", author_exit="3",
+        tmp_path, replies=stale_replies, author_exit="3",
         author_stderr=stderr, runtime_env={"RUNNER_TEMP": "/runner/_temp"})
     assert rc == 0  # entry failure never fails the shadow job
+    assert record["reason"] == "entry_failed"
     failure = record["entry_failures"]["author"]
     assert failure["code"] == "author_entry_failed" and failure["exit"] == 3
+    assert record["entries"][0]["author_decision"] is None  # stale artifact not joined
+    assert record["counts"]["concede"] == 0 and record["counts"]["rebut"] == 0
+    assert record["counts"]["must_respond"] == 2  # the audit's must_respond set is still counted
     tail = failure["stderr_tail"]
     assert len(tail.encode("utf-8")) <= 4096 + 100  # tail budget (plus redaction markers)
     assert "/opt/review-auth" not in tail and "/runner/_work" not in tail
     assert "/runner/_temp" not in tail and "[REDACTED:" in tail
-    assert "author:author_entry_failed" in summary
+    assert "author:author_entry_failed" in summary and "reason=entry_failed" in summary
     # exit 0 without the promised artifact is its own typed failure, not a silent ok.
     rc, record, _ = _run_record(
         tmp_path, replies=tmp_path / "still-absent.json", author_exit="0")
     assert rc == 0
     assert record["entry_failures"]["author"] == {
         "code": "author_artifact_missing", "exit": 0}
+    assert record["reason"] == "entry_failed"
     assert record["counts"]["must_respond"] == 2  # the audit's must_respond set is still counted
     assert record["entries"][0]["author_decision"] is None
+
+
+def test_record_scope_prepare_failure_lands_as_a_failed_record_with_audit_counts(tmp_path):
+    """gate#516 reliability.shadow_scope_failure_unrecorded: a scope-prepare failure overrides
+    the ok preflight status — failed record with the audit's counts, never ok, exit 0."""
+    rc, record, summary = _run_record(tmp_path, status="scope_prepare_failed")
+    assert rc == 0
+    assert record["reason"] == "scope_prepare_failed"
+    assert record["entries"] == []
+    assert record["counts"]["must_respond"] == 2
+    assert record["must_respond_ids"] == ["correctness.data-loss", "correctness.unannotated"]
+    assert record["audit"]["sha256"] == hashlib.sha256(AUDIT_SAMPLE.read_bytes()).hexdigest()
+    assert "reason=scope_prepare_failed" in summary
 
 
 # ── Silo key (shared contract) ──────────────────────────────────────────────
@@ -623,3 +664,116 @@ def test_reply_arbiter_shadow_upload_failure_fails_the_job_with_the_real_key(tmp
         "::error::REPLY-ARBITER-SHADOW-RECORD-UPLOAD-FAILED key=d30/1011924119/"
         + artifact + "/reply-arbiter-shadow-record.json"
     )
+
+
+# ── leg step behavior (real run block, stub entries) ─────────────────────
+
+
+def _stub_gate_hub(tmp_path: Path, *, author_exit: int, arbiter_canary: Path | None = None) -> Path:
+    """A fake gate-hub whose entries write their promised artifact then exit as told."""
+    hub = tmp_path / "stub-gate-hub"
+    scripts = hub / "scripts" / "review"
+    scripts.mkdir(parents=True)
+    (scripts / "review-reply-author").write_text(
+        "import sys\n"
+        "args = sys.argv\n"
+        "out = args[args.index('--out') + 1]\n"
+        "with open(out, 'w', encoding='utf-8') as handle:\n"
+        "    handle.write('{\"schema\": \"author-replies/v1\", \"head\": \"\" }')\n"
+        f"sys.exit({author_exit})\n",
+        encoding="utf-8",
+    )
+    (scripts / "review-arbiter").write_text(
+        (f"open('{arbiter_canary}', 'w').close()\n" if arbiter_canary else "")
+        + "import sys\n"
+        "args = sys.argv\n"
+        "out = args[args.index('--out') + 1]\n"
+        "with open(out, 'w', encoding='utf-8') as handle:\n"
+        "    handle.write('{\"schema\": \"arbiter-audit/v1\"}')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    return hub
+
+
+def test_legs_step_captures_real_exit_codes_and_never_trusts_stale_artifacts(tmp_path):
+    """gate#516 correctness.shadow-entry-exit-status: `if ! cmd; then rc=$?` records the
+    NEGATED status (0), not the real one. The step must publish the real exit code and
+    remove the artifact a failed entry may have left at the out path."""
+    legs = _step(_job(), "Run reply author and arbiter legs")
+    stub = _stub_gate_hub(tmp_path, author_exit=3)
+    out_dir = tmp_path / "out"
+    github_output = tmp_path / "github_output"
+    github_output.write_text("", encoding="utf-8")
+    env = {
+        "GATE_HUB_DIR": str(stub),
+        "AUDIT_PATH": str(tmp_path / "audit.json"),
+        "OUT_DIR": str(out_dir),
+        "AUTHOR_STDERR": str(tmp_path / "author-stderr.log"),
+        "ARBITER_STDERR": str(tmp_path / "arbiter-stderr.log"),
+        "GITHUB_OUTPUT": str(github_output),
+    }
+    result = _bash(legs["run"], env, tmp_path)
+    assert result.returncode == 0, result.stderr  # an entry failure never fails the step
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text(encoding="utf-8").splitlines()
+    )
+    assert outputs["author_exit"] == "3"
+    assert outputs["arbiter_exit"] == ""
+    # The stale artifact the failed entry wrote at the out path is gone: the record step
+    # can never join it as if the leg succeeded.
+    assert not Path(outputs["replies_path"]).exists()
+    assert not Path(outputs["arbiter_path"]).exists()
+
+    github_output.write_text("", encoding="utf-8")
+    stub = _stub_gate_hub(tmp_path / "ok-run", author_exit=0,
+                          arbiter_canary=tmp_path / "ok-run" / "arbiter-called")
+    env = {**env, "GATE_HUB_DIR": str(stub), "OUT_DIR": str(tmp_path / "ok-run" / "out")}
+    result = _bash(legs["run"], env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    outputs = dict(
+        line.split("=", 1) for line in github_output.read_text(encoding="utf-8").splitlines()
+    )
+    assert outputs["author_exit"] == "0" and outputs["arbiter_exit"] == "0"
+    assert Path(outputs["replies_path"]).exists() and Path(outputs["arbiter_path"]).exists()
+
+
+def test_materialize_failure_writes_scope_prepare_failed_and_fails_the_step(tmp_path):
+    """gate#516 reliability.shadow_scope_failure_unrecorded: a scope-prepare failure must be
+    attributable — the step writes scope_prepare_failed for the record step and exits 1."""
+    scope = _step(_job(), "Materialize review scope commits")
+    assert scope["id"] == "shadow_scope"
+    _sparse_scripts(tmp_path)
+    (tmp_path / "audit.json").write_bytes(AUDIT_SAMPLE.read_bytes())
+    (tmp_path / "runner-temp").mkdir()
+    github_output = tmp_path / "github_output"
+    github_output.write_text("", encoding="utf-8")
+    env = {
+        "AUDIT_PATH": str(tmp_path / "audit.json"),
+        "RUNNER_TEMP": str(tmp_path / "runner-temp"),
+        "GITHUB_OUTPUT": str(github_output),
+    }
+    # The cwd is not a git repository: every sha probe/fetch fails, the step fails loudly.
+    result = _bash(_substitute(scope["run"]), env, tmp_path)
+    assert result.returncode != 0
+    assert "scope_status=scope_prepare_failed" in github_output.read_text(encoding="utf-8")
+
+    def _git(args: list[str]) -> str:
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    _git(["init", "-q"]); _git(["config", "user.email", "t@e"]); _git(["config", "user.name", "t"])
+    (tmp_path / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(["add", "-A"]); _git(["commit", "-qm", "base"])
+    base = _git(["rev-parse", "HEAD"])
+    (tmp_path / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    _git(["add", "-A"]); _git(["commit", "-qm", "change"])
+    head = _git(["rev-parse", "HEAD"])
+    audit = json.loads(AUDIT_SAMPLE.read_bytes())
+    audit.update(head_sha=head, base_sha=base, merge_base_sha=base, candidate_commit_sha=head)
+    (tmp_path / "audit.json").write_text(json.dumps(audit), encoding="utf-8")
+    github_output.write_text("", encoding="utf-8")
+    result = _bash(_substitute(scope["run"]), env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "REPLY-ARBITER-SHADOW-SCOPE-READY" in result.stdout
+    assert github_output.read_text(encoding="utf-8") == ""
