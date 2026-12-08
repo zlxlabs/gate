@@ -19,6 +19,14 @@ sys.path[:0] = [str(GATE_ROOT)]
 
 from scripts.scrub_outbound import runtime_values_from_environment, scrub_for_publish
 
+import importlib.util as _importlib_util
+_ARB_SPEC = _importlib_util.spec_from_file_location(
+    "review_ledger_arbiter_release", Path(__file__).with_name("arbiter_release_ledger.py"),
+)
+_ARB = _importlib_util.module_from_spec(_ARB_SPEC)
+_ARB_SPEC.loader.exec_module(_ARB)
+validate_arbiter_release = _ARB.validate_arbiter_release
+
 
 DISPOSITION_STATUSES = frozenset({"success", "failure"})
 PRIMARY_STATUS_BY_VERDICT = {
@@ -70,7 +78,7 @@ LEDGER_ENTRY_REQUIRED_FIELDS = (
 )
 LEDGER_ENTRY_OPTIONAL_FIELDS = (
     "disposition_receipt_consumption", "terminal_source_attempt", "finding_relation", "risk",
-    "carry_blockers",
+    "carry_blockers", "arbiter_release",
 )
 _RELATION_VALUES = frozenset({"new", "repeat", "conflict"})
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -711,6 +719,8 @@ def build_entry(
             entry["terminal_source_attempt"] = source_attempt
         if "finding_relation" in terminal_envelope:
             entry["finding_relation"] = _validate_finding_relation(terminal_envelope["finding_relation"])
+        if "arbiter_release" in terminal_envelope:
+            entry["arbiter_release"] = validate_arbiter_release(terminal_envelope["arbiter_release"])
         if "carry_blockers" in terminal_envelope:
             blockers = terminal_envelope["carry_blockers"]
             if not isinstance(blockers, list) or any(

@@ -171,7 +171,7 @@ def test_sol_async_is_not_part_of_the_gate_aggregation():
         else:
             assert JOB not in needs, name
         assert "sol_async_publish" not in needs, name
-    assert raw["jobs"]["gate"]["needs"] == ["quality", "primary", "classify_pr_paths"]
+    assert raw["jobs"]["gate"]["needs"] == ["quality", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
     assert raw["jobs"]["ledger"]["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
     for name in ("gate", "ledger", "quality", "primary"):
         assert JOB not in yaml.safe_dump(raw["jobs"][name], allow_unicode=True), name

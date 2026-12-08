@@ -2589,7 +2589,7 @@ jobs:
   # ── gate (final aggregator — required check) ────────────────────────────
   gate:
     name: ${{ format('gate{0}', github.event.pull_request.draft && ' (draft)' || '') }}
-    needs: [quality, primary, classify_pr_paths]
+    needs: [quality, primary, classify_pr_paths, reply_arbiter_enforce]
     # always(): an aggregator gated by the default `success()` would itself be
     # skipped whenever a dependency fails/is skipped, and GitHub treats a
     # skipped required job as a passing check — exactly the hole the plan's
@@ -2739,6 +2739,9 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           AUDIT_SOURCE_ATTEMPT: ${{ needs.primary.outputs.audit_attempt }}
           AUDIT_ARTIFACT_NAME: primary-audit-v2-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ needs.primary.outputs.audit_attempt }}
+          ARBITER_RELEASE_B64: ${{ needs.reply_arbiter_enforce.outputs.release_b64 }}
+          ARBITER_RELEASE_ATTEMPT: ${{ needs.reply_arbiter_enforce.outputs.release_attempt }}
+          ARBITER_RELEASE_SWITCH_STATE: ${{ inputs.tier == 'personal' && vars.REPLY_ARBITER_ENFORCE_PERSONAL || inputs.tier == 'internal' && vars.REPLY_ARBITER_ENFORCE_INTERNAL || inputs.tier == 'saas' && vars.REPLY_ARBITER_ENFORCE_SAAS || '' }}
           TERMINAL_PATH: ${{ runner.temp }}/gate-terminal.json
           CONVERGENCE_RECEIPT_PATH: ${{ runner.temp }}/convergence-receipt/convergence-receipt.json
           GH_TOKEN: ${{ github.token }}
@@ -2768,7 +2771,10 @@ jobs:
             --audit-dir "${{ runner.temp }}/primary-audit" \
             --summary-path "$GITHUB_STEP_SUMMARY" \
             --terminal-path "$TERMINAL_PATH" \
-            --convergence-receipt-path "$CONVERGENCE_RECEIPT_PATH"
+            --convergence-receipt-path "$CONVERGENCE_RECEIPT_PATH" \
+            --arbiter-release-b64 "$ARBITER_RELEASE_B64" \
+            --arbiter-release-attempt "$ARBITER_RELEASE_ATTEMPT" \
+            --arbiter-release-switch "$ARBITER_RELEASE_SWITCH_STATE"
           rc=$?
           set -e
           if [ -f "$CONVERGENCE_RECEIPT_PATH" ]; then
@@ -4102,6 +4108,355 @@ jobs:
             --head "$HEAD_SHA" \
             --comment-file "$COMMENT_PATH"
 
+  # ── 实权放行作业（#2649 卡 D2）────────────────────────────────
+  # 按档开关字面量为 '1'、且影子开关不是 '1' 时，跑 review-reply-author 与
+  # review-arbiter --author-replies。产物以 gzip+base64 交给 gate；入口非 0 或产物
+  # 缺失时输出为空、作业仍成功，聚合器按无放行处理。
+  reply_arbiter_enforce:
+    needs: [primary]
+    # must_respond 会让 primary 失败而 audit 照常发布，这正是要放行的场景，所以
+    # primary 的 success / failure 两态都启动。作业级 if 必须以 !cancelled() 开头。
+    # 按档三段静态条件，且与影子互斥（vars.REPLY_ARBITER_SHADOW != '1'）。
+    if: ${{ !cancelled() && (needs.primary.result == 'success' || needs.primary.result == 'failure') && github.event.pull_request.head.repo.full_name == github.repository && ((inputs.tier == 'personal' && vars.REPLY_ARBITER_ENFORCE_PERSONAL == '1') || (inputs.tier == 'internal' && vars.REPLY_ARBITER_ENFORCE_INTERNAL == '1') || (inputs.tier == 'saas' && vars.REPLY_ARBITER_ENFORCE_SAAS == '1')) && vars.REPLY_ARBITER_SHADOW != '1' }}
+    # 与 sol_async 同一 review 槽：runner 镜像里已有 gate-hub、/opt/review-auth、/opt/pi-state。
+    runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
+    # 35 分钟 = 作者腿 900s + 裁决腿 900s + 5 分钟收尾余量；两段预算各自由
+    # REVIEW_GATE_TIMEOUT_S=900 锁死，tests/test_gate_v2_reply_arbiter_enforce.py
+    # 锁两者的算术关系（timeout == 900*2/60 + 5）。
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    # 每 PR 一个并发组并取消旧运行。独立组名，不与 primary / sol_async 共用。
+    concurrency:
+      group: gate-required-v2-reply-arbiter-enforce-${{ github.workflow }}-${{ github.repository_id }}-${{ github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: true
+    outputs:
+      release_b64: ${{ steps.publish-release-output.outputs.release_b64 }}
+      release_attempt: ${{ steps.publish-release-output.outputs.release_attempt }}
+    steps:
+      - name: Record network bytes before checkout (reply_arbiter_enforce-1)
+        env:
+          GATE_CHECKOUT_CONTEXT: workflow=gate-v2 job=reply_arbiter_enforce step=reply_arbiter_enforce-1 repo=${{ github.repository }}
+          GATE_CHECKOUT_SEQUENCE: "1"
+          NET_SYSFS_ROOT: ${{ vars.NET_SYSFS_ROOT }}
+        run: |
+          set +e
+          root=${NET_SYSFS_ROOT:-/sys/class/net}; total=0
+          [ -r "$root" ] || total=unavailable
+          for path in "$root"/*; do [ -d "$path" ] || continue; [ "${path##*/}" = lo ] && continue; value=$(cat "$path/statistics/rx_bytes" 2>/dev/null); case "$value" in ''|*[!0-9]*) total=unavailable; break;; esac; [ "$total" = unavailable ] || total=$((total + 10#$value)); done
+          printf 'GATE_CHECKOUT_RX_BYTES_%s=%s\n' "$GATE_CHECKOUT_SEQUENCE" "$total" >> "$GITHUB_ENV"
+          exit 0
+      - name: Prime checkout from host Git mirror
+        env:
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: bash -euo pipefail -c "$GATE_CHECKOUT_MIRROR_SCRIPT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: { fetch-depth: 1 }
+      - name: Record network bytes after checkout (reply_arbiter_enforce-1)
+        if: always()
+        env:
+          GATE_CHECKOUT_CONTEXT: workflow=gate-v2 job=reply_arbiter_enforce step=reply_arbiter_enforce-1 repo=${{ github.repository }}
+          GATE_CHECKOUT_SEQUENCE: "1"
+          NET_SYSFS_ROOT: ${{ vars.NET_SYSFS_ROOT }}
+        run: |
+          set +e
+          root=${NET_SYSFS_ROOT:-/sys/class/net}; total=0
+          [ -r "$root" ] || total=unavailable
+          for path in "$root"/*; do [ -d "$path" ] || continue; [ "${path##*/}" = lo ] && continue; value=$(cat "$path/statistics/rx_bytes" 2>/dev/null); case "$value" in ''|*[!0-9]*) total=unavailable; break;; esac; [ "$total" = unavailable ] || total=$((total + 10#$value)); done
+          variable=GATE_CHECKOUT_RX_BYTES_${GATE_CHECKOUT_SEQUENCE}; before=$(printenv "$variable" 2>/dev/null)
+          case "$before" in ''|unavailable) total=unavailable;; *) [ "$total" = unavailable ] || total=$((total - 10#$before));; esac
+          printf 'GATE-CHECKOUT-BYTES-V1 %s rx_bytes=%s\n' "$GATE_CHECKOUT_CONTEXT" "$total"
+          [ ! -d "$GITHUB_WORKSPACE/.git" ] || git -C "$GITHUB_WORKSPACE" update-ref -d refs/internal/gate-checkout-target >/dev/null 2>&1
+          exit 0
+      - name: Checkout gate tools for reply arbiter enforce
+        env:
+          GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
+          GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
+          GATE_CHECKOUT_PATH: _gate-silo-src
+          GATE_CHECKOUT_SPARSE: |
+            scripts/gate_source.py
+            scripts/silo_store.py
+            scripts/silo_exec.sh
+            scripts/scrub_outbound.py
+            scripts/reply_arbiter_enforce.py
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
+          python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
+
+      # gate-silo-region: verdict
+      - name: Decode canonical primary audit and preflight
+        # 判定通道消费端：payload 缺失/不可解 → missing_audit；audit head 与 checkout
+        # head 不一致 → head_mismatch；无 must_respond 条目 → no_must_respond。三者都
+        # 正常结束（零模型调用），只有 status=ok 才跑作者腿与裁决腿。入口后的深校验
+        # 由 review-reply-author / review-arbiter 自己做（exit 2 被记为入口失败）。
+        id: enforce_preflight
+        env:
+          AUDIT_PAYLOAD_GZ_B64: ${{ needs.primary.outputs.audit_json_gz_b64 }}
+          AUDIT_PATH: ${{ runner.temp }}/reply-arbiter-enforce/primary-review-audit.json
+          CHECKOUT_HEAD: ${{ github.event.pull_request.head.sha }}
+          PREFLIGHT_OUT: ${{ runner.temp }}/reply-arbiter-enforce/preflight.env
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$AUDIT_PATH")" "$(dirname "$PREFLIGHT_OUT")"
+          rm -f "$AUDIT_PATH"
+          if [ -n "$AUDIT_PAYLOAD_GZ_B64" ]; then
+            printf '%s' "$AUDIT_PAYLOAD_GZ_B64" | base64 -d | gzip -dc > "$AUDIT_PATH" 2>/dev/null \
+              || rm -f "$AUDIT_PATH"
+          fi
+          python3 _gate-silo-src/scripts/reply_arbiter_enforce.py preflight \
+            --audit "$AUDIT_PATH" --head "$CHECKOUT_HEAD" --out "$PREFLIGHT_OUT"
+          while IFS= read -r pair; do echo "$pair" >> "$GITHUB_OUTPUT"; done < "$PREFLIGHT_OUT"
+
+      - name: Materialize review scope commits
+        # 与 sol_async 同一口径：入口的 resolve_review_diff_scope 需要本地可解析
+        # base/head/merge-base（service 模式走 gate_source.ensure_commits，origin
+        # 模式按 SHA 补拉），随后与 review-primary 一致地备齐三个提交对象。失败
+        # （gate#516 reliability.enforce_scope_failure_unrecorded）必须可归因：把
+        # scope_prepare_failed 写进本步 output，record 步骤据此落失败态记录；本步
+        # 自身仍 exit 1（失败可见），后续模型腿因隐式 success() 被跳过。
+        id: enforce_scope
+        if: steps.enforce_preflight.outputs.status == 'ok'
+        env:
+          AUDIT_PATH: ${{ runner.temp }}/reply-arbiter-enforce/primary-review-audit.json
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/reply_arbiter_enforce_scope.py" <<'PY'
+          import importlib.util
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location(
+              "gate_source", "_gate-silo-src/scripts/gate_source.py")
+          gate_source = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(gate_source)
+
+          audit = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          repository = audit["repository"]
+          head, base, merge_base = audit["head_sha"], audit["base_sha"], audit["merge_base_sha"]
+          repo = Path.cwd()
+
+          def present(sha):
+              probe = subprocess.run(
+                  ["git", "cat-file", "-e", sha + "^{commit}"], cwd=repo,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+              return probe.returncode == 0
+
+          mode = gate_source.declared_mode()
+          if mode == gate_source.MODE_SERVICE:
+              gate_source.ensure_commits(repo, repository, head, merge_base)
+              gate_source.ensure_commits(repo, repository, base, merge_base)
+          else:
+              for sha in (head, base, merge_base):
+                  if not present(sha):
+                      subprocess.run(
+                          ["git", "fetch", "--no-tags", "--depth=1", "origin", sha],
+                          cwd=repo, check=True)
+          for sha in (head, base, merge_base):
+              if not present(sha):
+                  raise SystemExit("REPLY-ARBITER-ENFORCE-SCOPE-MISSING sha=" + sha)
+          print("REPLY-ARBITER-ENFORCE-SCOPE-READY mode=" + mode + " head=" + head
+                + " base=" + base + " merge_base=" + merge_base)
+          PY
+          if ! python3 "${RUNNER_TEMP}/reply_arbiter_enforce_scope.py" "$AUDIT_PATH"; then
+            echo "scope_status=scope_prepare_failed" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+      - name: Run reply author and arbiter legs
+        # 影子模型路径：作者腿产出 author-replies/v1，裁决腿 --author-replies 消费它。
+        # 两段预算各自 REVIEW_GATE_TIMEOUT_S（入口内部预算），顺序执行。任一入口非 0
+        # 不失败本步骤：退出码与 stderr（含模型完整输出，重定向进文件，不进公开日志）
+        # 交给 record 步骤脱敏落盘。作者腿没有产出时不跑裁决腿（省一次无意义付费）。
+        id: enforce_legs
+        if: steps.enforce_preflight.outputs.status == 'ok'
+        env:
+          AUDIT_PATH: ${{ runner.temp }}/reply-arbiter-enforce/primary-review-audit.json
+          OUT_DIR: ${{ runner.temp }}/reply-arbiter-enforce/out
+          AUTHOR_STDERR: ${{ runner.temp }}/reply-arbiter-enforce/author-stderr.log
+          ARBITER_STDERR: ${{ runner.temp }}/reply-arbiter-enforce/arbiter-stderr.log
+          GH_TOKEN: ${{ github.token }}
+          # resolve_review_diff_scope 硬性要求显式模式（缺省即 ReviewScopeError），
+          # 与 review-primary 的运行步骤同一约定；GATE_TIER 进 prompt 背景。
+          REVIEW_RUN_MODE: PAYLOAD_ONLY
+          GATE_TIER: ${{ inputs.tier }}
+          REVIEW_GATE_TIMEOUT_S: "900"
+        run: |
+          set -u
+          mkdir -p "$OUT_DIR"
+          REPLIES_OUT="$OUT_DIR/author-replies.json"
+          ARBITER_OUT="$OUT_DIR/arbiter-audit.json"
+          # 退出码可靠捕获（gate#516 correctness.shadow-entry-exit-status）：`if ! cmd`
+          # 分支里的 $? 是取反后的 0，拿不到真实 rc；且 errexit 下裸命令失败会中断整步。
+          # set +e 顺序执行后取 $?，两腿都如此；入口非 0 时同路径可能有半写/残留产物，
+          # 先预清、失败后再删，保证 record 拿到的路径要么不存在、要么是 exit 0 原子写的产物。
+          set +e
+          author_rc=0
+          arb_rc=
+          rm -f "$REPLIES_OUT" "$ARBITER_OUT"
+          python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-reply-author" \
+            --primary-audit "$AUDIT_PATH" \
+            --out "$REPLIES_OUT" \
+            >"$AUTHOR_STDERR" 2>&1
+          author_rc=$?
+          if [ "$author_rc" -ne 0 ]; then
+            rm -f "$REPLIES_OUT"
+          else
+            python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-arbiter" \
+              --primary-audit "$AUDIT_PATH" \
+              --author-replies "$REPLIES_OUT" \
+              --out "$ARBITER_OUT" --prior-rounds 0 \
+              >"$ARBITER_STDERR" 2>&1
+            arb_rc=$?
+            if [ "$arb_rc" -ne 0 ]; then
+              rm -f "$ARBITER_OUT"
+            fi
+          fi
+          set -e
+          {
+            echo "author_exit=$author_rc"
+            echo "arbiter_exit=$arb_rc"
+            echo "replies_path=$REPLIES_OUT"
+            echo "arbiter_path=$ARBITER_OUT"
+            echo "author_stderr=$AUTHOR_STDERR"
+            echo "arbiter_stderr=$ARBITER_STDERR"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build reply arbiter enforce record
+        # 记录通道：按 sol_async 的 Silo 归档范式写 d30，记录名前缀
+        # reply-arbiter-enforce-v1-。入口失败/产物缺失都以原因码进记录与 Summary，
+        # 本步骤永远 exit 0（脚本 bug 除外，fail fast）；Summary 只写计数与原因码。
+        id: enforce_record
+        if: always() && steps.enforce_preflight.outputs.status != ''
+        env:
+          AUDIT_PATH: ${{ runner.temp }}/reply-arbiter-enforce/primary-review-audit.json
+          AUDIT_ATTEMPT: ${{ needs.primary.outputs.audit_attempt }}
+          PREFLIGHT_STATUS: ${{ steps.enforce_preflight.outputs.status }}
+          SCOPE_STATUS: ${{ steps.enforce_scope.outputs.scope_status }}
+          AUTHOR_EXIT: ${{ steps.enforce_legs.outputs.author_exit }}
+          ARBITER_EXIT: ${{ steps.enforce_legs.outputs.arbiter_exit }}
+          REPLIES_PATH: ${{ steps.enforce_legs.outputs.replies_path }}
+          ARBITER_PATH: ${{ steps.enforce_legs.outputs.arbiter_path }}
+          AUTHOR_STDERR: ${{ steps.enforce_legs.outputs.author_stderr }}
+          ARBITER_STDERR: ${{ steps.enforce_legs.outputs.arbiter_stderr }}
+          RECORD_PATH: ${{ runner.temp }}/reply-arbiter-enforce/out/reply-arbiter-enforce-record.json
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHECKOUT_HEAD: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          # 范围准备失败（gate#516 reliability.enforce_scope_failure_unrecorded）优先于
+          # preflight 状态：记录落 scope_prepare_failed 失败态，不能落成 ok。
+          status="$PREFLIGHT_STATUS"
+          if [ -n "${SCOPE_STATUS:-}" ]; then status="$SCOPE_STATUS"; fi
+          python3 _gate-silo-src/scripts/reply_arbiter_enforce.py record \
+            --out "$RECORD_PATH" \
+            --audit "$AUDIT_PATH" --audit-attempt "$AUDIT_ATTEMPT" \
+            --head "$CHECKOUT_HEAD" --repository "$REPOSITORY" --pr "$PR_NUMBER" \
+            --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
+            --status "$status" \
+            --replies "${REPLIES_PATH:-}" --arbiter "${ARBITER_PATH:-}" \
+            --author-exit "${AUTHOR_EXIT:-}" --arbiter-exit "${ARBITER_EXIT:-}" \
+            --author-stderr "${AUTHOR_STDERR:-}" --arbiter-stderr "${ARBITER_STDERR:-}" \
+            --summary-path "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish arbiter release to job output
+        # 放行通道：只有两腿都 exit 0 且裁决产物在盘上才发布。入口失败、产物缺失、
+        # 或 gzip+base64 超过单环境变量上限时输出留空（作业仍成功），聚合器把它
+        # 当成没有放行。MAX_PAYLOAD_CHARS 与 primary audit 通道同一上限。
+        id: publish-release-output
+        if: always() && steps.enforce_preflight.outputs.status == 'ok' && steps.enforce_legs.outputs.arbiter_exit == '0'
+        env:
+          ARBITER_PATH: ${{ steps.enforce_legs.outputs.arbiter_path }}
+          MAX_PAYLOAD_CHARS: "120000"
+        run: |
+          set -euo pipefail
+          if [ ! -s "$ARBITER_PATH" ]; then
+            echo "REPLY-ARBITER-ENFORCE-RELEASE-EMPTY reason=artifact_missing" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          payload=$(gzip -n -9 -c "$ARBITER_PATH" | base64 -w0)
+          if [ "${#payload}" -gt "$MAX_PAYLOAD_CHARS" ]; then
+            echo "REPLY-ARBITER-ENFORCE-RELEASE-EMPTY reason=payload_over_limit b64_chars=${#payload}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          {
+            echo "release_b64=$payload"
+            echo "release_attempt=${{ github.run_attempt }}"
+          } >> "$GITHUB_OUTPUT"
+
+      # gate-silo-region: bookkeeping
+      - name: Upload reply arbiter enforce record
+        # 共享契约键：d30/<repo_id>/reply-arbiter-enforce-v1-<repo_id>-<pr>-<head>
+        # -<run_id>-<run_attempt>/reply-arbiter-enforce-record.json，字面量不得改。
+        # always 条件：范围准备失败等前置失败也要把失败态记录传出（record 已落盘）。
+        id: enforce_upload
+        if: always() && steps.enforce_preflight.outputs.status != ''
+        continue-on-error: true
+        env:
+          ARTIFACT_NAME: reply-arbiter-enforce-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SILO_ACCESS_KEY }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SILO_SECRET_KEY }}
+          RECORD_PATH: ${{ runner.temp }}/reply-arbiter-enforce/out/reply-arbiter-enforce-record.json
+          REPOSITORY_ID: ${{ github.repository_id }}
+          SILO_EXEC: ${{ github.workspace }}/_gate-silo-src/scripts/silo_exec.sh
+          SILO_STORE: ${{ github.workspace }}/_gate-silo-src/scripts/silo_store.py
+        run: |
+          set -euo pipefail
+          trap 'status=$?; if [ "$status" -ne 0 ]; then echo "::warning::GATE-ARCHIVE-DEFERRED kind=reply-arbiter-enforce-record key=d30/$REPOSITORY_ID/$ARTIFACT_NAME/reply-arbiter-enforce-record.json reason=upload_failed"; fi' EXIT
+          SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          }
+          SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
+          if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          fi
+          if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
+          elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
+          else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
+          fi
+          "$SILO_EXEC" put --tier d30 --repo-id "$REPOSITORY_ID" --name "$ARTIFACT_NAME" --file "$RECORD_PATH"
+
+      - name: Fail reply arbiter enforce when record upload failed
+        # 影子观测本身丢失（记录没落盘）必须可见：与 sol_async 相同，显式把 job 打红。
+        # required gate 不依赖本作业，PR 结论不受影响。
+        if: ${{ always() && steps.enforce_upload.outcome == 'failure' }}
+        env:
+          ARTIFACT_NAME: reply-arbiter-enforce-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: |
+          echo "::error::REPLY-ARBITER-ENFORCE-RECORD-UPLOAD-FAILED key=d30/$REPOSITORY_ID/$ARTIFACT_NAME/reply-arbiter-enforce-record.json"
+          exit 1
+
+      - name: Diagnose silo network after job failure
+        if: failure()
+        env:
+          GATE_NET_DIAG_JOB: ${{ github.job }}
+        run: |
+          endpoint=${SILO_ENDPOINT:-}
+          authority=${endpoint#*://}; authority=${authority%%/*}
+          silo_host=${authority%%:*}; silo_port=${authority##*:}
+          dns_host=${GATE_NET_DIAG_TAILNET_DNS_HOST:-100.100.100.100}
+          dns_port=${GATE_NET_DIAG_TAILNET_DNS_PORT:-53}
+          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$dns_host" "$dns_port" 2>/dev/null; then dns=ok; else dns=fail:connect; fi
+          if timeout 5 getent hosts "$silo_host" >/dev/null 2>&1; then resolved=ok; else resolved=fail:lookup; fi
+          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$silo_host" "$silo_port" 2>/dev/null; then tcp=ok; else tcp=fail:connect; fi
+          if code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "${endpoint%/}/minio/health/live" 2>/dev/null); then silo_http=http_${code}; else rc=$?; silo_http=fail:curl_${rc}; fi
+          github_url=${GATE_NET_DIAG_GITHUB_URL:-https://github.com}
+          if code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 5 "$github_url" 2>/dev/null); then github_https=http_${code}; else rc=$?; github_https=fail:curl_${rc}; fi
+          result="GATE-NET-DIAG-V1 job=${GATE_NET_DIAG_JOB} tailnet_dns_tcp=${dns} silo_resolve=${resolved} silo_tcp=${tcp} silo_http=${silo_http} github_https=${github_https}"
+          printf '%s\n' "$result"
+          printf '::warning::%s\n' "$result"
+          exit 0
   # ── 答复制影子作业（#2649 第 9 步，gate-hub 卡 B）───────────────
   # 非必需 job：只在开关字面量为 '1' 时运行 review-reply-author（内置作者腿）与
   # review-arbiter --author-replies（真跨家族裁决），把结果归档为 Silo d30 记录。

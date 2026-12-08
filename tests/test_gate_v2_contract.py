@@ -637,7 +637,7 @@ def test_aggregator_check_name_separates_draft_events():
     gate = raw["jobs"]["gate"]
     assert gate.get("name") == GATE_AGGREGATOR_NAME_EXPRESSION
     assert gate["if"] == "${{ always() && (github.event_name != 'pull_request' || github.event.action != 'converted_to_draft') }}"
-    assert gate["needs"] == ["quality", "primary", "classify_pr_paths"]
+    assert gate["needs"] == ["quality", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
     assert raw["jobs"]["ledger"]["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
 
 

@@ -40,6 +40,11 @@ REASON_CODE_EXPLANATIONS = {
         "The primary audit reported findings, but every current P1 is covered by an active, "
         "evidence-bound gate-disposition receipt for this exact head and audit."
     ),
+    "arbiter_release_resolved": (
+        "The primary audit reported findings, but every remaining must_respond finding was "
+        "released by a cross-family arbiter overturn bound to this exact head, audit, and "
+        "attempt. Hard blocks are never released this way."
+    ),
     "primary_findings": (
         "The primary reviewer REJECTED this change — the specific findings are in the primary "
         "review result for this run (linked above); the Problems list below only mirrors the verdict."
@@ -279,6 +284,11 @@ def _action_sentence(
     if gate_result == "pass":
         if outcome.reason_code == "disposition_resolved":
             return "All current P1 findings are covered by active evidence-bound disposition receipts; the gate is green."
+        if outcome.reason_code == "arbiter_release_resolved":
+            return (
+                "Qualified arbiter releases cleared the remaining must_respond findings; the gate is green. "
+                "Hard blocks are unchanged."
+            )
         if outcome.recorded_disposition_claims:
             return (
                 "A disposition receipt claim was recorded; the gate conclusion is unchanged and green."
@@ -381,6 +391,11 @@ def render_summary(
         lines.extend([
             "",
             "当前主审 P1 已由绑定本轮审计的有效处置回执逐条覆盖；回执只覆盖列出的 finding。",
+        ])
+    if outcome.reason_code == "arbiter_release_resolved":
+        lines.extend([
+            "",
+            "当前 must_respond 已由绑定本轮审计的跨家族裁决放行逐条解除；block 不受影响，回执记录保持原样。",
         ])
     lines.append("")
     if outcome.notes:

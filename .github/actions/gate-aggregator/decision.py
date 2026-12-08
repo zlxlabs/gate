@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -94,6 +95,8 @@ def build_terminal_envelope(
         envelope["disposition_receipt_consumption"].update(
             scan_complete=False, scan_issues=list(outcome.disposition_scan_issues),
         )
+    if outcome.arbiter_release is not None:
+        envelope["arbiter_release"] = outcome.arbiter_release
     if outcome.primary_verdict is not None:
         envelope["primary_verdict"] = outcome.primary_verdict
     if outcome.convergence is not None:
@@ -249,6 +252,33 @@ def build_synthetic_audit(*, identity: Identity, status: str, reason: str) -> di
     )
     return payload
 
+def _applied_arbiter_release(block: Any) -> dict[str, Any] | None:
+    """Envelope block for a release that already passed consumer checks.
+
+    ``None`` (missing, empty, or malformed) leaves the disposition audit and the
+    terminal envelope untouched. The aggregator owns the fail-closed checks;
+    this only projects a non-empty ``released`` list onto the outcome.
+    """
+    if not isinstance(block, dict):
+        return None
+    released = block.get("released")
+    if not isinstance(released, list) or not released:
+        return None
+    if not all(
+        isinstance(item, dict) and isinstance(item.get("finding_id"), str) and item["finding_id"]
+        for item in released
+    ):
+        return None
+    rejected = block.get("rejected")
+    if not isinstance(rejected, list):
+        rejected = []
+    return {
+        "released": list(released),
+        "released_count": len(released),
+        "rejected": list(rejected),
+    }
+
+
 def evaluate(
     *,
     quality_result: str,
@@ -278,6 +308,7 @@ def evaluate(
     convergence_history_status: str = "history_unavailable",
     neighbor_evidence: Optional[dict[str, Any]] = None,
     inherited_rejection_matches: Optional[dict[tuple[str, str, str], str]] = None,
+    arbiter_release: Any = None,
 ) -> Outcome:
     """The pure decision core — no I/O, no GitHub API, fully unit-testable.
 
@@ -521,6 +552,7 @@ def evaluate(
         audit_available=audit_available, primary_verdict=primary_verdict,
         audit_source_attempt=audit_source, audit_artifact_name=artifact_name,
     )
+    release_block = None
     # This is deliberately the only convergence hand-off in the single-round
     # evaluator.  It runs only after the existing audit identity/job verdict
     # checks have succeeded; the old Outcome fields remain single-round facts.
@@ -571,7 +603,22 @@ def evaluate(
             gate_actions=gate_actions,
             inherited_rejection_matches=inherited_rejection_matches,
         )
+        # Receipt validation above is unchanged. A qualified release only
+        # rewrites the remaining id tuple that convergence, the terminal
+        # projection, and the green-flip read afterwards.
+        release_block = _applied_arbiter_release(arbiter_release)
+        if release_block is not None:
+            released_ids = {item["finding_id"] for item in release_block["released"]}
+            disposition_audit = replace(
+                disposition_audit,
+                remaining_p1_ids=tuple(
+                    finding_id for finding_id in disposition_audit.remaining_p1_ids
+                    if finding_id not in released_ids
+                ),
+            )
         outcome.disposition_audit = disposition_audit
+        if release_block is not None:
+            outcome.arbiter_release = release_block
         state = convergence_state or _CONVERGENCE.initial_state(scope)
         coverage_status = ((audit.get("result") or {}).get("coverage") or {}).get("status")
         round_decision = _CONVERGENCE.evaluate_round(
@@ -604,17 +651,24 @@ def evaluate(
         recorded_claim_lines = list(_CONVERGENCE.recorded_disposition_lines(disposition_audit))
         if recorded_claim_lines:
             outcome.recorded_disposition_claims = recorded_claim_lines
+        qualified_release = release_block is not None
         if (
             outcome.classification == "code_fail"
             and outcome.reason_code == "primary_findings"
             and audit["verdict"] == "fail"
-            and disposition_audit.recorded_receipts
+            and (disposition_audit.recorded_receipts or qualified_release)
             and not disposition_audit.remaining_p1_ids
         ):
             outcome.classification = "code_pass"
-            outcome.reason_code = "disposition_resolved"
+            if qualified_release:
+                outcome.reason_code = "arbiter_release_resolved"
+                outcome.notes.append(
+                    "qualified arbiter releases cleared the remaining must_respond findings for this head and audit"
+                )
+            else:
+                outcome.reason_code = "disposition_resolved"
+                outcome.notes.append("all current P1 findings are covered by active evidence-bound gate-disposition receipts")
             outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
-            outcome.notes.append("all current P1 findings are covered by active evidence-bound gate-disposition receipts")
     if scope is not None:
         eligible_this_round = (
             audit_available

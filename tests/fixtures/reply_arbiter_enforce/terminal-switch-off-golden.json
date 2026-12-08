@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "kind": "gate_terminal",
+  "repository": "zlxlabs/gate",
+  "repository_id": 123,
+  "pr_number": 42,
+  "run_id": 999,
+  "run_attempt": 1,
+  "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "quality_result": "success",
+  "primary_result": "failure",
+  "skip_reason": null,
+  "review_expected": true,
+  "is_draft": false,
+  "runner": "self",
+  "gate_result": "fail",
+  "classification": "code_fail",
+  "reason_code": "primary_findings",
+  "audit": {
+    "available": true,
+    "source_attempt": 1,
+    "artifact_name": "audit-artifact"
+  },
+  "disposition_receipt_consumption": {
+    "recorded": [],
+    "resolved": [],
+    "consumed_count": 0,
+    "rejected_count": 0,
+    "rejected_reasons": {},
+    "fail_closed": false,
+    "remaining_p1_ids": [
+      "p1"
+    ]
+  },
+  "primary_verdict": "fail",
+  "convergence_shadow": {
+    "history_status": "history_unavailable",
+    "limit": 5,
+    "terminal_decision": "history_unavailable",
+    "eligible_this_round": true
+  }
+}

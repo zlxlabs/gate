@@ -111,7 +111,7 @@ def test_gate_job_id_is_literally_gate_and_runs_always():
     assert str(gate_job.get("if", "")) == "${{ always() && (github.event_name != 'pull_request' || github.event.action != 'converted_to_draft') }}"
     needs = gate_job.get("needs")
     assert set(needs if isinstance(needs, list) else [needs]) == {
-        "quality", "primary", "classify_pr_paths",
+        "quality", "primary", "classify_pr_paths", "reply_arbiter_enforce",
     }
 def test_gate_and_notify_runs_on_use_the_same_guarded_control_plane_route():
     raw, _ = _load_workflow()

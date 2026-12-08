@@ -282,6 +282,16 @@ if _PREVIOUS_CONTEXT is None:
     _PREVIOUS_CONTEXT = importlib.util.module_from_spec(_PREVIOUS_CONTEXT_SPEC)
     sys.modules[_PREVIOUS_CONTEXT_NAME] = _PREVIOUS_CONTEXT
     _PREVIOUS_CONTEXT_SPEC.loader.exec_module(_PREVIOUS_CONTEXT)
+_RELEASE_NAME = "gate_arbiter_release"
+_RELEASE = sys.modules.get(_RELEASE_NAME)
+if _RELEASE is None:
+    _RELEASE_SPEC = importlib.util.spec_from_file_location(
+        _RELEASE_NAME, Path(__file__).with_name("arbiter_release.py")
+    )
+    assert _RELEASE_SPEC and _RELEASE_SPEC.loader
+    _RELEASE = importlib.util.module_from_spec(_RELEASE_SPEC)
+    sys.modules[_RELEASE_NAME] = _RELEASE
+    _RELEASE_SPEC.loader.exec_module(_RELEASE)
 
 from gate_aggregate_decision import (  # noqa: E402
     _CONVERGENCE_SCOPE_FIELDS, _canonical_p1_findings,
@@ -830,6 +840,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--panel-delivery-path", default=None, help="durable status-panel delivery diagnostic JSON output path")
     parser.add_argument("--summary-path", default=None, help="$GITHUB_STEP_SUMMARY")
     parser.add_argument("--publish-only", action="store_true", help="publish the panel after terminal artifact upload")
+    parser.add_argument(
+        "--arbiter-release-b64", default="",
+        help="gzip+base64 arbiter-audit/v1 from reply_arbiter_enforce (empty = no release)",
+    )
+    parser.add_argument(
+        "--arbiter-release-attempt", default="",
+        help="needs.reply_arbiter_enforce.outputs.release_attempt",
+    )
+    parser.add_argument(
+        "--arbiter-release-switch", default="",
+        help="this run's tier switch value; only the literal 1 may consume a release",
+    )
     args = parser.parse_args(argv_list)
 
     if args.publish_only:
@@ -980,6 +1002,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     elif inherited_candidates:
         print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=environment_missing")
+    arbiter_release = _RELEASE.consume_arbiter_release(
+        payload_b64=args.arbiter_release_b64,
+        release_attempt=args.arbiter_release_attempt,
+        switch_state=args.arbiter_release_switch,
+        audit=audit,
+        audit_bytes=audit_bytes,
+        identity=identity,
+        repository=args.repository,
+        audit_source_attempt=audit_source_attempt,
+    )
     outcome = evaluate(
         quality_result=args.quality_result,
         caller_checks=args.caller_checks,
@@ -1007,6 +1039,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         convergence_history_status=convergence_history_status,
         neighbor_evidence=neighbor_evidence,
         inherited_rejection_matches=inherited_rejection_matches,
+        arbiter_release=arbiter_release,
     )
     if isinstance(audit, dict):
         if "finding_relation" in audit:
