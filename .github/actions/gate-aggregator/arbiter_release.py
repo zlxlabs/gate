@@ -17,6 +17,7 @@ import gzip
 import hashlib
 import json
 import re
+import zlib
 from typing import Any
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -39,7 +40,12 @@ def _decode_arbiter_release(payload_b64: str) -> tuple[dict[str, Any] | None, st
     try:
         raw = gzip.decompress(base64.b64decode(payload_b64, validate=True))
         record = json.loads(raw)
-    except (OSError, ValueError, EOFError):
+    except (
+        # zlib.error: a readable gzip header over a corrupt deflate stream.
+        # RecursionError: pathologically nested JSON. The payload crosses a job
+        # boundary, so none of these may take the required gate job down.
+        OSError, ValueError, EOFError, zlib.error, RecursionError,
+    ):
         return None, "release_payload_invalid"
     if not isinstance(record, dict):
         return None, "release_payload_invalid"
@@ -61,10 +67,17 @@ def _evidence_ok(record: dict[str, Any], finding_id: str, cited: Any) -> bool:
     if not isinstance(cited, list) or not cited or not all(isinstance(item, str) and item for item in cited):
         return False
     own: dict[str, dict[str, Any]] = {}
-    for premise in record.get("premise_checks") or []:
+    # The payload is untrusted shape: a non-list here is "no evidence", never a crash.
+    premises = record.get("premise_checks")
+    if not isinstance(premises, list):
+        return False
+    for premise in premises:
         if not isinstance(premise, dict) or premise.get("id") != finding_id:
             continue
-        for check in premise.get("checks") or []:
+        checks = premise.get("checks")
+        if not isinstance(checks, list):
+            continue
+        for check in checks:
             if isinstance(check, dict) and isinstance(check.get("id"), str):
                 own[check["id"]] = check
     return any(

@@ -319,6 +319,39 @@ def test_unreadable_payload_and_duplicate_or_unknown_ids_do_not_release():
     assert consumed["rejected"] == [{"finding_id": "p1", "reason": "duplicate_finding_id"}]
 
 
+@pytest.mark.parametrize("label", [
+    "corrupt_deflate", "premise_checks_not_a_list", "checks_not_a_list", "deeply_nested_json",
+])
+def test_malformed_payload_is_a_reject_not_a_crash(label):
+    """A payload off the happy path releases nothing and never raises.
+
+    The job-output bytes cross a job boundary. A traceback here would take the
+    required gate job down instead of emitting today's verdict (this PR's own
+    primary review: reliability.malformed-release-crash).
+    """
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    if label == "corrupt_deflate":
+        # A valid gzip header (FLG=0) over a reserved deflate block: zlib.error,
+        # which is neither an OSError nor a ValueError.
+        payload = base64.b64encode(
+            b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" + b"\xff" * 64
+        ).decode("ascii")
+    elif label == "premise_checks_not_a_list":
+        payload = _b64({**record, "premise_checks": 5})
+    elif label == "checks_not_a_list":
+        payload = _b64({**record, "premise_checks": [{"id": "p1", "checks": 5}]})
+    else:
+        payload = base64.b64encode(gzip.compress(b"[" * 200000 + b"]" * 200000)).decode("ascii")
+    consumed = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=payload, release_attempt="1", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+    )
+    assert consumed is None
+    assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+
+
 def test_receipt_rows_stay_byte_identical_when_a_release_is_also_applied():
     """Item 5: recorded/rejected/statuses do not move; a receipt for a released id still counts."""
     audit = _audit()
