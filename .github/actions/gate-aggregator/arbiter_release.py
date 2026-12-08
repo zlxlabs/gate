@@ -77,6 +77,11 @@ def _audit_unavailable(record: dict[str, Any]) -> str | None:
     reason = record.get("unavailable_reason")
     if reason is not None:
         return "arbiter_unavailable"
+    if record.get("turn_failure") is not None:
+        # Optional top-level key since gate-hub #2985: present only when an adapter
+        # turn itself failed. The producer voids that round, but the consumer must
+        # not rely on it: one failed turn disqualifies the whole payload.
+        return "arbiter_turn_failure"
     decisions = record.get("decisions")
     if not isinstance(decisions, list):
         return "release_schema_invalid"

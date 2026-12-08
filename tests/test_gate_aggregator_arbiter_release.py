@@ -150,13 +150,27 @@ def _evaluate(audit, release):
     ))
 
 
+def _golden_terminal(audit, consumed):
+    """Today's envelope for ``audit``, built the way the golden was captured.
+
+    ``_terminal_for`` uses a different default artifact name, so a byte
+    comparison goes through the same builder the golden was captured with.
+    """
+    outcome = _evaluate(audit, consumed)
+    outcome.audit_artifact_name = "audit-artifact"
+    terminal = AGG.build_terminal_envelope(
+        repository=REPO, identity=IDENTITY, quality_result="success",
+        primary_result="failure", review_expected=True, is_draft=False,
+        runner="self", outcome=outcome,
+    )
+    return json.dumps(terminal, ensure_ascii=False, indent=2) + "\n"
+
+
 def test_switch_off_terminal_matches_the_pre_change_golden_byte_for_byte():
     """Item 2: a closed switch (including a present payload) emits today's envelope.
 
     The golden was captured from the aggregator before this card, with the
-    audit-artifact name the workflow publishes. ``_terminal_for`` uses a
-    different default name, so the comparison goes through the same builder
-    the golden was captured with.
+    audit-artifact name the workflow publishes.
     """
     audit = _audit()
     for switch, record in (
@@ -166,16 +180,28 @@ def test_switch_off_terminal_matches_the_pre_change_golden_byte_for_byte():
     ):
         consumed = _release(audit, record, switch=switch) if record is not None else None
         assert consumed is None
-        outcome = _evaluate(audit, consumed)
-        outcome.audit_artifact_name = "audit-artifact"
-        terminal = AGG.build_terminal_envelope(
-            repository=REPO, identity=IDENTITY, quality_result="success",
-            primary_result="failure", review_expected=True, is_draft=False,
-            runner="self", outcome=outcome,
-        )
-        assert json.dumps(terminal, ensure_ascii=False, indent=2) + "\n" == GOLDEN.read_text(
-            encoding="utf-8"
-        )
+        assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+
+
+# Top-level turn_failure of arbiter-audit/v1, transcribed from the real review-arbiter
+# write in gate-hub tests/test_review_arbiter_turn_failure.py
+# ::test_killed_plan_turn_announces_the_timeout_with_its_exit_code.
+TURN_FAILURE = {"stage": "arbiter-plan", "adapter_exit_code": 22, "reason": "评审超时且根因未知"}
+
+
+def test_top_level_turn_failure_releases_nothing_even_beside_a_qualified_overturn():
+    """gate-hub #2985: a failed adapter turn leaves ``turn_failure`` at the top level.
+
+    The producer voids that round, but the consumer must not rely on it. An
+    overturn next to a failed turn releases nothing, and the terminal envelope is
+    today's, byte for byte.
+    """
+    audit = _audit()
+    record = _bound_record(audit, _overturn(), turn_failure=TURN_FAILURE)
+    assert AGG._RELEASE._audit_unavailable(record) == "arbiter_turn_failure"
+    consumed = _release(audit, record)
+    assert consumed is None
+    assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
 
 
 def test_qualified_overturn_releases_one_must_respond_and_flips_green():
