@@ -352,6 +352,40 @@ def test_malformed_payload_is_a_reject_not_a_crash(label):
     assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
 
 
+def test_high_ratio_payload_over_the_cap_is_a_reject_not_a_release():
+    """A payload that inflates past the cap releases nothing and never crashes.
+
+    The padded document is valid JSON, so a cap-less consumer inflates the whole
+    stream and releases the finding (this PR's primary review:
+    reliability.unbounded-release-decompression). The padding is zero bytes, so
+    the job-output-sized payload stays a few KB while the inflated text is
+    several times the cap.
+    """
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    record["padding"] = "\u0000" * 1_000_000
+    padded = json.dumps(record, ensure_ascii=False).encode("utf-8")
+    payload = base64.b64encode(gzip.compress(padded)).decode("ascii")
+    assert len(payload) < 64 * 1024
+    assert AGG._RELEASE._decode_arbiter_release(payload) == (None, "release_payload_invalid")
+    consumed = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=payload, release_attempt="1", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+    )
+    assert consumed is None
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+    assert "arbiter_release" not in _terminal_for(outcome)
+    # The inflated text really is over the cap, and the same cap covers a raw
+    # zero-byte bomb that is not JSON at all.
+    assert len(padded) > AGG._RELEASE._MAX_RELEASE_PAYLOAD_BYTES
+    zeros = base64.b64encode(
+        gzip.compress(b"\0" * (AGG._RELEASE._MAX_RELEASE_PAYLOAD_BYTES + 1))
+    ).decode("ascii")
+    assert AGG._RELEASE._decode_arbiter_release(zeros) == (None, "release_payload_invalid")
+
+
 def test_receipt_rows_stay_byte_identical_when_a_release_is_also_applied():
     """Item 5: recorded/rejected/statuses do not move; a receipt for a released id still counts."""
     audit = _audit()

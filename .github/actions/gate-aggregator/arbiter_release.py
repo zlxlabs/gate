@@ -13,7 +13,6 @@ the released row as written, so the two can be told apart afterwards.
 from __future__ import annotations
 
 import base64
-import gzip
 import hashlib
 import json
 import re
@@ -29,6 +28,10 @@ _RELEASE_ITEM_FIELDS = (
 _TURN_FAILURE_MARKERS = (
     "turn_failed", "turn_timeout", "turn_failure", "budget_exhausted",
 )
+# A GitHub job output is capped at 1 MB, so a real arbiter-audit/v1 write is far
+# below this. A payload that inflates past it is a high-ratio stream, not a
+# release, and must not be materialized in the aggregator's memory.
+_MAX_RELEASE_PAYLOAD_BYTES = 4 * 1024 * 1024
 
 
 def _release_text(value: Any) -> bool:
@@ -38,7 +41,22 @@ def _release_text(value: Any) -> bool:
 def _decode_arbiter_release(payload_b64: str) -> tuple[dict[str, Any] | None, str | None]:
     """Decode the job-output bytes. A bad payload is a typed reject, not an exception."""
     try:
-        raw = gzip.decompress(base64.b64decode(payload_b64, validate=True))
+        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        # max_length stops the allocation one byte past the cap, so a high-ratio
+        # stream is never materialized in full. Non-empty unconsumed_tail means
+        # output beyond the cap is still pending; unused_data means bytes past
+        # the gzip member; eof False means the stream was truncated.
+        raw = inflater.decompress(
+            base64.b64decode(payload_b64, validate=True),
+            _MAX_RELEASE_PAYLOAD_BYTES + 1,
+        )
+        if (
+            len(raw) > _MAX_RELEASE_PAYLOAD_BYTES
+            or inflater.unconsumed_tail
+            or inflater.unused_data
+            or not inflater.eof
+        ):
+            return None, "release_payload_invalid"
         record = json.loads(raw)
     except (
         # zlib.error: a readable gzip header over a corrupt deflate stream.
