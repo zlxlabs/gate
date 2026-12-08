@@ -834,11 +834,14 @@ jobs:
 
       # gate-hub#1917 source provision: the review-ledger consumer is published
       # with this reusable workflow, so required quality materializes exactly
-      # those four files from `job.workflow_sha` — never the caller tree, never
+      # those files from `job.workflow_sha` — never the caller tree, never
       # a moving ref — and hands the absolute path to scripts/gate-quality via
       # GATE_LEDGER_CONSUMER_DIR. Entry mode only: legacy quality never reads
       # it. A missing sparse file or a wrong SHA fails the step before the
       # quality entry; no fallback to main, v2 or registry_commit exists.
+      # build_ledger.py loads its sibling arbiter_release_ledger.py at import:
+      # the list must stay its whole import closure
+      # (tests/test_review_ledger_provenance.py runs the builder from a copy).
       - name: Checkout review-ledger consumer source at this workflow's own commit
         if: ${{ steps.quality-entry.outputs.mode == 'entry' }}
         env:
@@ -849,6 +852,7 @@ jobs:
             .github/workflows/gate-v2.yml
             .github/actions/review-ledger/action.yml
             .github/actions/review-ledger/build_ledger.py
+            .github/actions/review-ledger/arbiter_release_ledger.py
             scripts/scrub_outbound.py
           GATE_GITHUB_TOKEN: ${{ github.token }}
         run: |
