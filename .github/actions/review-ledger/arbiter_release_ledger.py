@@ -46,8 +46,6 @@ def validate_arbiter_release(block: Any) -> dict[str, Any]:
             raise ValueError("arbiter_release.released item has invalid evidence_check_ids")
         if not _strict_int(item["source_attempt"]) or item["source_attempt"] <= 0:
             raise ValueError("arbiter_release.released item source_attempt must be a positive integer")
-        if item["producer_family"] == item["arbiter_family"]:
-            raise ValueError("arbiter_release.released item families must differ")
         projected.append({
             "finding_id": item["finding_id"],
             "producer_family": item["producer_family"],

@@ -95,10 +95,19 @@ def test_valid_block_is_copied_and_remaining_is_the_effective_value():
     assert entry["disposition_receipt_consumption"]["remaining_p1_ids"] == ["still-open"]
 
 
+def test_same_family_release_item_is_ledgered_with_both_families_as_written():
+    """Ruling 2026-12-08: the same family is a legitimate arbiter; the ledger copies it."""
+    module = _module()
+    block = _block(_release_item(arbiter_family="openai"))
+    entry = _entry(module, _envelope(arbiter_release=block))
+    assert entry["arbiter_release"] == block
+    assert entry["arbiter_release"]["released"][0]["producer_family"] == "openai"
+    assert entry["arbiter_release"]["released"][0]["arbiter_family"] == "openai"
+
+
 @pytest.mark.parametrize("block", [
     {"released": [], "released_count": 0, "rejected": []},
     {"released": [_release_item()], "released_count": 2, "rejected": []},
-    {"released": [_release_item(producer_family="deepseek")], "released_count": 1, "rejected": []},
     {"released": [_release_item(evidence_check_ids=[])], "released_count": 1, "rejected": []},
     {"released": [_release_item(author_reply_digest="short")], "released_count": 1, "rejected": []},
     {"released": [_release_item()], "released_count": 1, "rejected": [{"finding_id": 1, "reason": "x"}]},
