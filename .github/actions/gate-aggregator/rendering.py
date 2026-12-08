@@ -42,7 +42,7 @@ REASON_CODE_EXPLANATIONS = {
     ),
     "arbiter_release_resolved": (
         "The primary audit reported findings, but every remaining must_respond finding was "
-        "released by a cross-family arbiter overturn bound to this exact head, audit, and "
+        "released by an arbiter overturn bound to this exact head, audit, and "
         "attempt. Hard blocks are never released this way."
     ),
     "primary_findings": (
@@ -395,7 +395,7 @@ def render_summary(
     if outcome.reason_code == "arbiter_release_resolved":
         lines.extend([
             "",
-            "当前 must_respond 已由绑定本轮审计的跨家族裁决放行逐条解除；block 不受影响，回执记录保持原样。",
+            "当前 must_respond 已由绑定本轮审计的裁决放行逐条解除；block 不受影响，回执记录保持原样。",
         ])
     lines.append("")
     if outcome.notes:

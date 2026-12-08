@@ -248,6 +248,23 @@ def test_block_overturn_never_releases_and_keeps_the_gate_red():
     assert "p1" in outcome.disposition_audit.remaining_p1_ids
 
 
+def test_same_family_overturn_is_released_with_both_families_recorded_as_is():
+    """Ruling 2026-12-08: another family is preferred, the same family is allowed.
+
+    No cross-family leg can be available (the model pool then picks a same-family
+    arbiter), so an equal-family overturn is released like any other and the
+    terminal block carries both families exactly as the producer wrote them.
+    """
+    audit = _audit()
+    consumed = _release(audit, _bound_record(audit, _overturn(arbiter_family="openai")))
+    assert consumed is not None and consumed["rejected"] == []
+    assert consumed["released"][0]["producer_family"] == "openai"
+    assert consumed["released"][0]["arbiter_family"] == "openai"
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "pass" and outcome.reason_code == "arbiter_release_resolved"
+    assert _terminal_for(outcome)["arbiter_release"] == consumed
+
+
 @pytest.mark.parametrize("mutator,label", [
     (lambda record: record.update(schema="arbiter-audit/v0"), "schema"),
     (lambda record: record.update(head_sha="b" * 40), "head"),
@@ -256,8 +273,8 @@ def test_block_overturn_never_releases_and_keeps_the_gate_red():
     (lambda record: record.update(primary_audit_digest="d" * 64), "digest"),
     (lambda record: record.update(unavailable_reason="arbiter_plan_turn_failed"), "unavailable"),
     (lambda record: record["decisions"][0].update(reason="arbiter_decide_turn_failed"), "turn_failure"),
-    (lambda record: record["decisions"][0].update(producer_family="deepseek"), "same_family"),
-    (lambda record: record["decisions"][0].update(producer_family=""), "family_missing"),
+    (lambda record: record["decisions"][0].update(producer_family=""), "producer_family_missing"),
+    (lambda record: record["decisions"][0].update(arbiter_family=""), "arbiter_family_missing"),
     (lambda record: record["decisions"][0].pop("author_reply_digest"), "digest_missing"),
     (lambda record: record["decisions"][0].update(decision="undetermined"), "undetermined"),
     (lambda record: record["premise_checks"][0]["checks"][0].update(status="fail"), "evidence_status"),

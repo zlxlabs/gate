@@ -5,6 +5,10 @@ The aggregator calls ``consume_arbiter_release`` after it has the canonical
 audit bytes in hand. A closed switch, a bad payload, or an overturn that fails
 any binding check contributes nothing, so the terminal envelope stays identical
 to a run with the switch off.
+
+An overturn may come from another model family (preferred) or the same one
+(allowed when no cross-family leg is available). Both families are copied onto
+the released row as written, so the two can be told apart afterwards.
 """
 from __future__ import annotations
 
@@ -176,8 +180,6 @@ def consume_arbiter_release(
             reason = "author_reply_digest_missing"
         elif not _release_text(decision.get("producer_family")) or not _release_text(decision.get("arbiter_family")):
             reason = "family_missing"
-        elif decision["producer_family"] == decision["arbiter_family"]:
-            reason = "same_family"
         elif not _evidence_ok(record, finding_id, decision.get("evidence_check_ids")):
             reason = "evidence_gate_failed"
         seen.add(finding_id) if isinstance(finding_id, str) else None
