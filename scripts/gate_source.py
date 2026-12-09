@@ -491,6 +491,52 @@ def ensure_commits(
     })
 
 
+def clear_false_shallow_boundaries(repo: Path) -> None:
+    """Drop shallow boundaries whose recorded parents are all readable.
+
+    A fetch-depth-1 checkout of a merge commit lists that commit in
+    ``.git/shallow``. History walks then pretend it has no parents, so
+    ``git merge-base --is-ancestor <head> HEAD`` fails even after those parent
+    objects were ensured. ``git cat-file -p`` still prints the real parents;
+    once each of them resolves, the boundary is a false truncation and is
+    removed — the same repair review-primary performs (gate-hub#1057).
+    A boundary with a missing parent is left in place.
+    """
+    shown = subprocess.run(
+        ["git", "rev-parse", "--git-path", "shallow"],
+        cwd=repo, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    shallow_path = Path(shown.stdout.strip())
+    if not shallow_path.is_absolute():
+        shallow_path = repo / shallow_path
+    if not shallow_path.is_file():
+        return
+    boundaries = [
+        line.strip() for line in shallow_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    kept: list[str] = []
+    for boundary in boundaries:
+        dumped = subprocess.run(
+            ["git", "cat-file", "-p", boundary],
+            cwd=repo, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ).stdout
+        parents: list[str] = []
+        for header in dumped.splitlines():
+            if header == "":
+                break
+            if header.startswith("parent "):
+                parents.append(header.split(" ", 1)[1])
+        if parents and all(has_commit(repo, parent) for parent in parents):
+            continue
+        kept.append(boundary)
+    if kept == boundaries:
+        return
+    if kept:
+        shallow_path.write_text("".join(f"{entry}\n" for entry in kept), encoding="utf-8")
+    else:
+        shallow_path.unlink()
+
+
 def emit(payload: dict[str, Any]) -> None:
     print(f"{SOURCE_MARKER} {json.dumps(payload, separators=(',', ':'), sort_keys=True)}")
 
