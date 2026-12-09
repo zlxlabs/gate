@@ -32,6 +32,9 @@ CONSUMER_FILES = (
     ".github/workflows/gate-v2.yml",
     ".github/actions/review-ledger/action.yml",
     ".github/actions/review-ledger/build_ledger.py",
+    # build_ledger.py loads this sibling at import; without it the consumer
+    # fails before reading any input.
+    ".github/actions/review-ledger/arbiter_release_ledger.py",
     "scripts/scrub_outbound.py",
 )
 BOOTSTRAP_CALL = 'bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"'
@@ -182,7 +185,7 @@ def _service_host(tmp_path: Path, head: str) -> dict:
     CI checkouts are shallow (actions/checkout fetch-depth 1), and git refuses
     to push/fetch a shallow closure into a full repository, so the fixture
     builds a parentless snapshot commit from the bytes of `git show HEAD:<file>`
-    for exactly the files this chain consumes (the four consumer files plus the
+    for exactly the files this chain consumes (the consumer files plus the
     two bootstrap tools). Every snapshot file is byte-checked against the
     published HEAD blob, so the payload IS the released consumer; the snapshot
     SHA differs from `head` only by lineage, which the consumer chain never
@@ -231,7 +234,7 @@ def _service_host(tmp_path: Path, head: str) -> dict:
 
 def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path):
     """E2E: the workflow's REAL step body (its own env and run are the producer)
-    materializes the four consumer files from this repo's actual HEAD through
+    materializes the consumer files from this repo's actual HEAD through
     the service mirror. The payload is the released consumer — bytes equal
     `git show HEAD:<file>`, nothing else is tracked, runner.temp residue is
     cleared, the caller tree is untouched, no credential is persisted, and no
@@ -319,7 +322,7 @@ def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path
     assert _git("rev-parse", "HEAD", cwd=dest) == snapshot_sha
     # Sparse checkout keeps the full index (`ls-files` over-reports); the DISK
     # is what the consumer reads, so the materialized set must be exactly the
-    # four published files.
+    # published files.
     materialized = sorted(
         str(path.relative_to(dest))
         for path in dest.rglob("*")

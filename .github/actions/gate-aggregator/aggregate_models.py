@@ -26,7 +26,7 @@ PREFLIGHT_RESULT_DOMAIN = ("", "success", "blocked", "unavailable", "skipped", "
 
 TERMINAL_CLASSIFICATION_DOMAIN = ("code_pass", "code_fail", "expected_skip", "review_unavailable", "ci_failure", "integration_error")
 
-TERMINAL_REASON_DOMAIN = ("primary_pass", "primary_findings", "disposition_resolved", "disposition_scan_incomplete", "review_not_expected", "primary_unavailable", "primary_cancelled", "quality_failure", "quality_infra", "quality_cancelled", "quality_skipped", "audit_missing", "audit_invalid", "audit_source_mismatch", "job_audit_mismatch", "unexpected_primary_skip")
+TERMINAL_REASON_DOMAIN = ("primary_pass", "primary_findings", "disposition_resolved", "arbiter_release_resolved", "disposition_scan_incomplete", "review_not_expected", "primary_unavailable", "primary_cancelled", "quality_failure", "quality_infra", "quality_cancelled", "quality_skipped", "audit_missing", "audit_invalid", "audit_source_mismatch", "job_audit_mismatch", "unexpected_primary_skip")
 
 GATE_RESULT_DOMAIN = ("pass", "fail", "skipped", "unavailable")
 
@@ -190,6 +190,9 @@ class Outcome:
     disposition_audit: Optional[Any] = None
     disposition_scan_issues: tuple[str, ...] = ()
     finding_relation: Optional[dict[str, Any]] = None
+    # Present only when at least one arbiter overturn was consumed. Absent keeps
+    # the terminal envelope byte-identical to a run with the switch off.
+    arbiter_release: Optional[dict[str, Any]] = None
 
 @dataclass(frozen=True)
 class DispositionScan:

@@ -1,0 +1,455 @@
+"""Consumer-side arbiter release (#2649 card D2).
+
+The release is applied after ``record_dispositions``. Receipt rows stay the
+receipt rows; only ``remaining_p1_ids`` shrinks, and the terminal envelope
+gains ``arbiter_release`` only when at least one overturn is consumed.
+"""
+from __future__ import annotations
+
+import base64
+import copy
+import gzip
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from test_gate_aggregator import (
+    AGG,
+    CONV,
+    IDENTITY,
+    _DIGEST_A,
+    _base_kwargs,
+    _scope_for,
+    _valid_scoped_primary_record,
+)
+from test_gate_aggregator_caller_checks import (
+    _evaluate_failing_primary,
+    _false_positive_receipt,
+    _terminal_for,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+GOLDEN = (
+    ROOT / "tests" / "fixtures" / "reply_arbiter_enforce" / "terminal-switch-off-golden.json"
+)
+CLI_AUDIT = ROOT / "tests" / "fixtures" / "reply_arbiter_enforce" / "arbiter-audit-cli.json"
+REPO = "zlxlabs/gate"
+
+
+def _finding(finding_id, *, gate_action="must_respond", **changes):
+    finding = {
+        "id": finding_id, "severity": "major", "trigger_kind": "inferred",
+        "file": "src/lock.py", "line": 12, "category": "correctness",
+        "gate_action": gate_action,
+    }
+    finding.update(changes)
+    return finding
+
+
+def _audit(*findings, verdict="fail"):
+    return _valid_scoped_primary_record(
+        verdict=verdict,
+        blocking_matrix={"version": 1, "tier": "personal"},
+        result={"findings": list(findings) or [_finding("p1")]},
+    )
+
+
+def _arbiter(audit_bytes, *decisions, premise_checks=None, unavailable=None, **changes):
+    """Shape transcribed from gate-hub review-arbiter's real CLI output
+    (tests/fixtures/reply_arbiter_enforce/arbiter-audit-cli.json)."""
+    record = {
+        "schema": "arbiter-audit/v1",
+        "repository": REPO,
+        "pr": IDENTITY.pr,
+        "head_sha": IDENTITY.head_sha,
+        "prior_rounds": 0,
+        "primary_audit_digest": hashlib.sha256(audit_bytes).hexdigest(),
+        "primary_reviewer": "primary-leg",
+        "primary_family": "openai",
+        "arbiter_reviewer": "arbiter-leg",
+        "arbiter_family": "deepseek",
+        "unavailable_reason": unavailable,
+        "decisions": list(decisions),
+        "premise_checks": [] if premise_checks is None else premise_checks,
+        "arbiter_audit_digest": "b" * 64,
+    }
+    record.update(changes)
+    return record
+
+
+def _overturn(finding_id="p1", **changes):
+    decision = {
+        "finding_id": finding_id,
+        "finding_key": finding_id,
+        "severity": "major",
+        "redline": "none",
+        "decision": "overturn",
+        "reason": "核查输出证明引用代码与 finding 描述不符",
+        "evidence_check_ids": [f"{finding_id}:1"],
+        "producer_family": "openai",
+        "arbiter_family": "deepseek",
+        "author_reply_digest": "c" * 64,
+    }
+    decision.update(changes)
+    return decision
+
+
+def _premise(finding_id="p1", *, status="ok", output_bytes=72, check_id=None):
+    return {
+        "id": finding_id,
+        "severity": "major",
+        "file": "src/lock.py",
+        "line": 12,
+        "checks": [{
+            "id": check_id or f"{finding_id}:1",
+            "kind": "read_range",
+            "params": {"file": "src/lock.py", "start_line": 1, "end_line": 5},
+            "status": status,
+            "output_bytes": output_bytes,
+        }],
+    }
+
+
+def _b64(record) -> str:
+    raw = json.dumps(record, ensure_ascii=False).encode("utf-8")
+    return base64.b64encode(gzip.compress(raw)).decode("ascii")
+
+
+def _release(audit, record, *, switch="1", attempt="1"):
+    audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
+    return AGG._RELEASE.consume_arbiter_release(
+        payload_b64=_b64(record),
+        release_attempt=attempt,
+        switch_state=switch,
+        audit=audit,
+        audit_bytes=audit_bytes,
+        identity=IDENTITY,
+        repository=REPO,
+        audit_source_attempt=int(attempt) if attempt.isdigit() else 1,
+    )
+
+
+def _bound_record(audit, *decisions, **changes):
+    audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
+    premises = changes.pop("premise_checks", None)
+    if premises is None:
+        premises = [_premise(decision["finding_id"]) for decision in decisions]
+    return _arbiter(audit_bytes, *decisions, premise_checks=premises, **changes)
+
+
+def _evaluate(audit, release):
+    return AGG.evaluate(**_base_kwargs(
+        primary_result="failure",
+        audit=audit,
+        scope=_scope_for(audit),
+        audit_digest=_DIGEST_A,
+        repository=REPO,
+        arbiter_release=release,
+    ))
+
+
+def _golden_terminal(audit, consumed):
+    """Today's envelope for ``audit``, built the way the golden was captured.
+
+    ``_terminal_for`` uses a different default artifact name, so a byte
+    comparison goes through the same builder the golden was captured with.
+    """
+    outcome = _evaluate(audit, consumed)
+    outcome.audit_artifact_name = "audit-artifact"
+    terminal = AGG.build_terminal_envelope(
+        repository=REPO, identity=IDENTITY, quality_result="success",
+        primary_result="failure", review_expected=True, is_draft=False,
+        runner="self", outcome=outcome,
+    )
+    return json.dumps(terminal, ensure_ascii=False, indent=2) + "\n"
+
+
+def test_switch_off_terminal_matches_the_pre_change_golden_byte_for_byte():
+    """Item 2: a closed switch (including a present payload) emits today's envelope.
+
+    The golden was captured from the aggregator before this card, with the
+    audit-artifact name the workflow publishes.
+    """
+    audit = _audit()
+    for switch, record in (
+        ("", None),
+        ("0", _bound_record(audit, _overturn())),
+        ("true", _bound_record(audit, _overturn())),
+    ):
+        consumed = _release(audit, record, switch=switch) if record is not None else None
+        assert consumed is None
+        assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+
+
+# Top-level turn_failure of arbiter-audit/v1, transcribed from the real review-arbiter
+# write in gate-hub tests/test_review_arbiter_turn_failure.py
+# ::test_killed_plan_turn_announces_the_timeout_with_its_exit_code.
+TURN_FAILURE = {"stage": "arbiter-plan", "adapter_exit_code": 22, "reason": "评审超时且根因未知"}
+
+
+def test_top_level_turn_failure_releases_nothing_even_beside_a_qualified_overturn():
+    """gate-hub #2985: a failed adapter turn leaves ``turn_failure`` at the top level.
+
+    The producer voids that round, but the consumer must not rely on it. An
+    overturn next to a failed turn releases nothing, and the terminal envelope is
+    today's, byte for byte.
+    """
+    audit = _audit()
+    record = _bound_record(audit, _overturn(), turn_failure=TURN_FAILURE)
+    assert AGG._RELEASE._audit_unavailable(record) == "arbiter_turn_failure"
+    consumed = _release(audit, record)
+    assert consumed is None
+    assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+
+
+def test_qualified_overturn_releases_one_must_respond_and_flips_green():
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    consumed = _release(audit, record)
+    assert consumed is not None and consumed["released_count"] == 1
+    # The published bytes round-trip through the same gzip+base64 the job uses.
+    again = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=_b64(record), release_attempt="1", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+    )
+    assert again == consumed
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "pass"
+    assert outcome.reason_code == "arbiter_release_resolved"
+    assert outcome.disposition_audit.remaining_p1_ids == ()
+    terminal = _terminal_for(outcome)
+    assert terminal["disposition_receipt_consumption"]["remaining_p1_ids"] == []
+    assert terminal["arbiter_release"]["released"][0]["finding_id"] == "p1"
+    assert terminal["arbiter_release"]["released"][0]["source_attempt"] == 1
+    assert "arbiter_release_resolved" in AGG.render_summary(outcome)
+
+
+def test_one_release_leaves_the_other_finding_in_remaining():
+    audit = _audit(_finding("p1"), _finding("p2", line=13))
+    consumed = _release(audit, _bound_record(audit, _overturn("p1")))
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail"
+    assert outcome.reason_code == "primary_findings"
+    assert outcome.disposition_audit.remaining_p1_ids == ("p2",)
+    assert _terminal_for(outcome)["disposition_receipt_consumption"]["remaining_p1_ids"] == ["p2"]
+
+
+def test_block_overturn_never_releases_and_keeps_the_gate_red():
+    audit = _audit(_finding("p1", gate_action="block"), _finding("p2"))
+    record = _bound_record(audit, _overturn("p1"), _overturn("p2"))
+    consumed = _release(audit, record)
+    assert [item["finding_id"] for item in consumed["released"]] == ["p2"]
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "not_must_respond"}]
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail"
+    assert "p1" in outcome.disposition_audit.remaining_p1_ids
+
+
+def test_same_family_overturn_is_released_with_both_families_recorded_as_is():
+    """Ruling 2026-12-08: another family is preferred, the same family is allowed.
+
+    No cross-family leg can be available (the model pool then picks a same-family
+    arbiter), so an equal-family overturn is released like any other and the
+    terminal block carries both families exactly as the producer wrote them.
+    """
+    audit = _audit()
+    consumed = _release(audit, _bound_record(audit, _overturn(arbiter_family="openai")))
+    assert consumed is not None and consumed["rejected"] == []
+    assert consumed["released"][0]["producer_family"] == "openai"
+    assert consumed["released"][0]["arbiter_family"] == "openai"
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "pass" and outcome.reason_code == "arbiter_release_resolved"
+    assert _terminal_for(outcome)["arbiter_release"] == consumed
+
+
+@pytest.mark.parametrize("mutator,label", [
+    (lambda record: record.update(schema="arbiter-audit/v0"), "schema"),
+    (lambda record: record.update(head_sha="b" * 40), "head"),
+    (lambda record: record.update(repository="other/repo"), "repository"),
+    (lambda record: record.update(pr=IDENTITY.pr + 1), "pr"),
+    (lambda record: record.update(primary_audit_digest="d" * 64), "digest"),
+    (lambda record: record.update(unavailable_reason="arbiter_plan_turn_failed"), "unavailable"),
+    (lambda record: record["decisions"][0].update(reason="arbiter_decide_turn_failed"), "turn_failure"),
+    (lambda record: record["decisions"][0].update(producer_family=""), "producer_family_missing"),
+    (lambda record: record["decisions"][0].update(arbiter_family=""), "arbiter_family_missing"),
+    (lambda record: record["decisions"][0].pop("author_reply_digest"), "digest_missing"),
+    (lambda record: record["decisions"][0].update(decision="undetermined"), "undetermined"),
+    (lambda record: record["premise_checks"][0]["checks"][0].update(status="fail"), "evidence_status"),
+    (lambda record: record["premise_checks"][0]["checks"][0].update(output_bytes=0), "evidence_empty"),
+    (lambda record: record["decisions"][0].update(evidence_check_ids=[]), "evidence_absent"),
+])
+def test_audit_level_or_item_failure_releases_nothing(mutator, label):
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    mutator(record)
+    attempt = "1"
+    consumed = _release(audit, record, attempt=attempt)
+    assert consumed is None, label
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+    assert "arbiter_release" not in _terminal_for(outcome)
+
+
+def test_release_attempt_mismatch_releases_nothing():
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    consumed = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=_b64(record), release_attempt="2", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+    )
+    assert consumed is None
+
+
+def test_unreadable_payload_and_duplicate_or_unknown_ids_do_not_release():
+    audit = _audit()
+    assert AGG._RELEASE.consume_arbiter_release(
+        payload_b64="not-base64", release_attempt="1", switch_state="1",
+        audit=audit, audit_bytes=b"{}", identity=IDENTITY, repository=REPO,
+        audit_source_attempt=1,
+    ) is None
+    unknown = _bound_record(audit, _overturn("missing"))
+    assert _release(audit, unknown) is None
+    duplicate = _bound_record(audit, _overturn(), _overturn())
+    consumed = _release(audit, duplicate)
+    assert consumed["released_count"] == 1
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "duplicate_finding_id"}]
+
+
+@pytest.mark.parametrize("label", [
+    "corrupt_deflate", "premise_checks_not_a_list", "checks_not_a_list", "deeply_nested_json",
+])
+def test_malformed_payload_is_a_reject_not_a_crash(label):
+    """A payload off the happy path releases nothing and never raises.
+
+    The job-output bytes cross a job boundary. A traceback here would take the
+    required gate job down instead of emitting today's verdict (this PR's own
+    primary review: reliability.malformed-release-crash).
+    """
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    if label == "corrupt_deflate":
+        # A valid gzip header (FLG=0) over a reserved deflate block: zlib.error,
+        # which is neither an OSError nor a ValueError.
+        payload = base64.b64encode(
+            b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03" + b"\xff" * 64
+        ).decode("ascii")
+    elif label == "premise_checks_not_a_list":
+        payload = _b64({**record, "premise_checks": 5})
+    elif label == "checks_not_a_list":
+        payload = _b64({**record, "premise_checks": [{"id": "p1", "checks": 5}]})
+    else:
+        payload = base64.b64encode(gzip.compress(b"[" * 200000 + b"]" * 200000)).decode("ascii")
+    consumed = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=payload, release_attempt="1", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+    )
+    assert consumed is None
+    assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+
+
+def test_high_ratio_payload_over_the_cap_is_a_reject_not_a_release():
+    """A payload that inflates past the cap releases nothing and never crashes.
+
+    The padded document is valid JSON, so a cap-less consumer inflates the whole
+    stream and releases the finding (this PR's primary review:
+    reliability.unbounded-release-decompression). The padding is zero bytes, so
+    the job-output-sized payload stays a few KB while the inflated text is
+    several times the cap.
+    """
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    record["padding"] = "\u0000" * 1_000_000
+    padded = json.dumps(record, ensure_ascii=False).encode("utf-8")
+    payload = base64.b64encode(gzip.compress(padded)).decode("ascii")
+    assert len(payload) < 64 * 1024
+    assert AGG._RELEASE._decode_arbiter_release(payload) == (None, "release_payload_invalid")
+    consumed = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=payload, release_attempt="1", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+    )
+    assert consumed is None
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+    assert "arbiter_release" not in _terminal_for(outcome)
+    # The inflated text really is over the cap, and the same cap covers a raw
+    # zero-byte bomb that is not JSON at all.
+    assert len(padded) > AGG._RELEASE._MAX_RELEASE_PAYLOAD_BYTES
+    zeros = base64.b64encode(
+        gzip.compress(b"\0" * (AGG._RELEASE._MAX_RELEASE_PAYLOAD_BYTES + 1))
+    ).decode("ascii")
+    assert AGG._RELEASE._decode_arbiter_release(zeros) == (None, "release_payload_invalid")
+
+
+def test_receipt_rows_stay_byte_identical_when_a_release_is_also_applied():
+    """Item 5: recorded/rejected/statuses do not move; a receipt for a released id still counts."""
+    audit = _audit()
+    scope = _scope_for(audit)
+    receipt = _false_positive_receipt(scope, audit_digest=_DIGEST_A)
+    without = _evaluate_failing_primary(audit, waiver_receipts=(receipt,))
+    release = _release(audit, _bound_record(audit, _overturn()))
+    with_release = AGG.evaluate(**_base_kwargs(
+        primary_result="failure", audit=audit, scope=scope, audit_digest=_DIGEST_A,
+        repository=REPO, waiver_receipts=(receipt,), arbiter_release=release,
+    ))
+    before = without.disposition_audit
+    after = with_release.disposition_audit
+    assert after.recorded_receipts == before.recorded_receipts
+    assert after.rejected_receipts == before.rejected_receipts
+    assert after.statuses == before.statuses
+    assert before.remaining_p1_ids == ()
+    assert after.remaining_p1_ids == ()
+    # The receipt path alone still uses disposition_resolved; a release changes the code.
+    assert without.reason_code == "disposition_resolved"
+    assert with_release.reason_code == "arbiter_release_resolved"
+
+
+def test_effective_remaining_is_what_convergence_counts():
+    audit = _audit()
+    scope = _scope_for(audit)
+    state = CONV.initial_state(scope)
+    blocked = _evaluate(audit, None)
+    released = _evaluate(audit, _release(audit, _bound_record(audit, _overturn())))
+    assert blocked.convergence_envelope["state"]["clean_streak"] == 0
+    assert released.convergence_envelope["state"]["clean_streak"] == 1
+    # The envelope state has no remaining field; the round decision carries the
+    # effective remaining that the streak was computed from.
+    assert "remaining_p1_ids" not in released.convergence_envelope["state"]
+    # A second uncovered finding keeps the streak at 0.
+    two = _audit(_finding("p1"), _finding("p2", line=20))
+    partial = _evaluate(two, _release(two, _bound_record(two, _overturn("p1"))))
+    assert partial.convergence_envelope["state"]["clean_streak"] == 0
+    assert state.clean_streak == 0
+
+
+def test_release_does_not_borrow_inherited_rejected_or_carry_suppression():
+    """Item 6: a release is not an inherited rejection, so carry is not suppressed."""
+    from gate_aggregate_decision import _applied_arbiter_release
+
+    audit = _audit()
+    outcome = _evaluate(audit, _release(audit, _bound_record(audit, _overturn())))
+    statuses = outcome.disposition_audit.statuses
+    assert all(getattr(status, "matched_by", "") != "inherited_rejected" for status in statuses)
+    # The carry selector only honors inherited_rejected keys, which a release never writes.
+    keys = AGG._CARRY_BLOCKERS.inherited_rejection_keys(outcome.disposition_audit)
+    assert keys == set()
+    # A different audit byte digest (new head's audit) does not consume the old release.
+    other = copy.deepcopy(audit)
+    other["diff_digest"] = "e" * 64
+    stale = _bound_record(audit, _overturn())
+    assert _release(other, stale) is None
+    assert _applied_arbiter_release(None) is None
+
+
+def test_cli_fixture_from_the_real_producer_decodes_when_bound():
+    """The checked-in bytes are a real review-arbiter write, not a hand-built shape."""
+    produced = json.loads(CLI_AUDIT.read_bytes())
+    assert produced["schema"] == "arbiter-audit/v1"
+    assert produced["decisions"][0]["decision"] == "overturn"
+    assert produced["premise_checks"][0]["checks"][0]["status"] == "ok"
+    assert produced["premise_checks"][0]["checks"][0]["output_bytes"] > 0

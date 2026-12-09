@@ -26,7 +26,7 @@ CI_JOBS = ("quality",)
 # sol_async 与 primary 同槽（review 槽），因此同属 review 类：canary 窗口里
 # extra_runner_label_review 替换 codex 标签时它必须跟着走，否则永远排不上。
 # reply_arbiter_shadow 同一 review 槽（照 sol_async 的 runs-on 逐字拷贝），同理。
-REVIEW_JOBS = ("primary", "ledger", "advisor_classify", "advisor", "sol_async", "sol_async_publish", "reply_arbiter_shadow")
+REVIEW_JOBS = ("primary", "ledger", "advisor_classify", "advisor", "sol_async", "sol_async_publish", "reply_arbiter_shadow", "reply_arbiter_enforce")
 TARGET_JOBS = CI_JOBS + REVIEW_JOBS
 
 # The pre-#1724 runs-on parts, verbatim (base commit ea62830).
@@ -35,7 +35,7 @@ _GUARD_AUTHOR = """(inputs.runner == 'self' && github.event.pull_request.head.re
 _GUARD_CI = """(inputs.runner == 'self' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"')))"""
 PRE_CHANGE = {
     **{job: (_GUARD_CONTROL, ["self-hosted", "linux", "codex"]) for job in ("classify_pr_paths", "gate", "ledger")},
-    **{job: (_GUARD_AUTHOR, ["self-hosted", "linux", "codex"]) for job in ("primary", "advisor_classify", "advisor", "sol_async", "sol_async_publish", "reply_arbiter_shadow")},
+    **{job: (_GUARD_AUTHOR, ["self-hosted", "linux", "codex"]) for job in ("primary", "advisor_classify", "advisor", "sol_async", "sol_async_publish", "reply_arbiter_shadow", "reply_arbiter_enforce")},
     "quality": (_GUARD_CI, ["self-hosted", "linux", "ci"]),
 }
 

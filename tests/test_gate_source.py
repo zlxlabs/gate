@@ -251,7 +251,7 @@ def source_host(tmp_path):
         REPO_ROOT / ".github/actions/gate-disposition/issue_receipt.py",
         gate_work / ".github/actions/gate-disposition/issue_receipt.py",
     )
-    for name in ("aggregate.py", "aggregate_models.py", "disposition_projection.py", "finding_relations.py", "decision.py", "gate_io.py", "terminal_history.py", "previous_context.py", "convergence.py", "convergence_contract.py", "disposition_receipts.py", "dispositions.py", "gate_action.py", "neighbor_evidence.py", "counterevidence_argv.py", "behavior_counterevidence.py", "carry_findings.py", "inherited_rejection.py", "carry_blockers.py", "rendering.py", "panel_publish.py"):
+    for name in ("aggregate.py", "aggregate_models.py", "disposition_projection.py", "finding_relations.py", "decision.py", "gate_io.py", "terminal_history.py", "previous_context.py", "convergence.py", "convergence_contract.py", "disposition_receipts.py", "dispositions.py", "gate_action.py", "neighbor_evidence.py", "counterevidence_argv.py", "behavior_counterevidence.py", "carry_findings.py", "inherited_rejection.py", "carry_blockers.py", "rendering.py", "panel_publish.py", "arbiter_release.py"):
         shutil.copy(
             REPO_ROOT / ".github/actions/gate-aggregator" / name,
             gate_work / ".github/actions/gate-aggregator" / name,
@@ -1491,8 +1491,8 @@ def test_shadow_and_disposition_share_the_same_declaration_scripts(source_host):
 
 
 def test_every_workflow_bootstrap_shares_the_one_script():
-    # gate-v2: 8 个既有调用点 + 两个 sol_async job 的工具 checkout + reply_arbiter_shadow。
-    for path, expected in ((WORKFLOW, 11), (DISPOSITION_WORKFLOW, 1)):
+    # gate-v2: 8 个既有调用点 + 两个 sol_async job 的工具 checkout + 影子与实权放行。
+    for path, expected in ((WORKFLOW, 12), (DISPOSITION_WORKFLOW, 1)):
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         runs = [
             step["run"] for job in raw["jobs"].values()

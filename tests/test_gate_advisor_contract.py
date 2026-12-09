@@ -71,7 +71,7 @@ def test_advisor_shadow_is_replaced_by_the_isolated_job_pair():
             continue
         # exact matches: 'advisor' is a substring of resolve_advisory's name
         assert not (set(job.get("needs", [])) & {"advisor_classify", "advisor"}), name
-    assert jobs["gate"]["needs"] == ["quality", "primary", "classify_pr_paths"]
+    assert jobs["gate"]["needs"] == ["quality", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
     assert "advisor" not in str(jobs["gate"])
 
 

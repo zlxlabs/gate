@@ -74,6 +74,7 @@ def test_sparse_consumer_checkout_builds_ledger_without_repository_root(tmp_path
         ".github/workflows/gate-v2.yml",
         ".github/actions/review-ledger/action.yml",
         ".github/actions/review-ledger/build_ledger.py",
+        ".github/actions/review-ledger/arbiter_release_ledger.py",
         "scripts/scrub_outbound.py",
     ]
 

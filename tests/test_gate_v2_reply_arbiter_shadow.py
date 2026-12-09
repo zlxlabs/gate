@@ -252,7 +252,7 @@ def test_reply_arbiter_shadow_is_not_part_of_the_gate_aggregation_and_publishes_
         needs = job.get("needs") or []
         needs = [needs] if isinstance(needs, str) else list(needs)
         assert JOB not in needs, name
-    assert raw["jobs"]["gate"]["needs"] == ["quality", "primary", "classify_pr_paths"]
+    assert raw["jobs"]["gate"]["needs"] == ["quality", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
     assert raw["jobs"]["ledger"]["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
     assert raw["jobs"]["sol_async_publish"]["needs"] == ["sol_async"]
     for name in ("gate", "ledger", "quality", "primary", "sol_async", "sol_async_publish"):
