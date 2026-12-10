@@ -1,4 +1,4 @@
-"""Follow-up treatment gate for primary review rounds (round >= 4).
+"""Follow-up treatment gate for primary review rounds (round >= 2).
 
 Prints exactly ONE decision line on stdout for the gate-v2 inject step's
 shell block:
@@ -6,7 +6,7 @@ shell block:
     action=enable prev_head_sha=<40-hex>  export REVIEW_FOLLOWUP_MODE=treatment
                                           and REVIEW_PREV_HEAD_SHA
     action=skip reason=<token>            echo GATE-FOLLOWUP-SKIPPED reason=<token>
-    action=none                           rounds 1-3: silent, full review path
+    action=none                           round 1 only: silent, full review path
 
 Round counting reuses the existing PR round budget unit (canonical primary
 rounds deduped by run id) over terminal rows with ``_eligible_primary_round``;
@@ -26,8 +26,9 @@ from pathlib import Path
 from typing import Any
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-# User lock: rounds 1-3 stay full review; follow-up treatment starts at r >= 4.
-MIN_FOLLOWUP_ROUND = 4
+# User lock (gate-hub#2649): round 1 stays full review; follow-up treatment
+# starts at r >= 2 now that gate-hub PR #3013 removed the upstream blockers.
+MIN_FOLLOWUP_ROUND = 2
 # Sibling-aggregator module name for the spec load below. Plain `import
 # aggregate` would trip the entry-import allowlist scan (stdlib + scripts
 # package only); sibling modules are loaded through importlib specs all over

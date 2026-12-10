@@ -1,4 +1,4 @@
-"""Follow-up treatment wiring (round >= 4) and clean-streak coverage gating.
+"""Follow-up treatment wiring (round >= 2) and clean-streak coverage gating.
 
 Covers the followup_round.py decision protocol (canonical round counting,
 previous canonical head, carry-form validation), the gate-v2 inject-step
@@ -89,9 +89,25 @@ def test_round_four_with_distinct_head_enables_treatment(tmp_path, monkeypatch):
     assert _resolve(tmp_path, monkeypatch, rows=rows) == f"action=enable prev_head_sha={H3}"
 
 
-def test_rounds_below_four_stay_silent_full_review(tmp_path, monkeypatch):
-    rows = [_row(101, H1), _row(102, H2)]
-    assert _resolve(tmp_path, monkeypatch, rows=rows) == "action=none"
+def test_round_two_with_distinct_head_enables_treatment(tmp_path, monkeypatch):
+    # gate-hub#2649: the second canonical round is already incremental — one
+    # prior canonical row plus the current round is enough (eligible_rounds=2).
+    rows = [_row(101, H3)]
+    assert _resolve(tmp_path, monkeypatch, rows=rows) == f"action=enable prev_head_sha={H3}"
+
+
+def test_round_two_still_enforces_carry_guard(tmp_path, monkeypatch):
+    # Lowering the start round does not weaken the free-form guards: an
+    # unusable carry keeps the round on the full-review path.
+    rows = [_row(101, H3)]
+    unusable = {**CARRY_FORM, "available": False}
+    assert _resolve(tmp_path, monkeypatch, rows=rows, carry=unusable) == "action=skip reason=carry_missing"
+
+
+def test_min_followup_round_is_two_and_round_one_stays_silent(tmp_path, monkeypatch):
+    assert FUP.MIN_FOLLOWUP_ROUND == 2
+    # eligible_rounds=1 (current round only): silent full review.
+    assert _resolve(tmp_path, monkeypatch, rows=[]) == "action=none"
 
 
 def test_round_four_on_same_head_does_not_enable(tmp_path, monkeypatch):
@@ -183,7 +199,7 @@ def test_cli_stdout_is_exactly_one_action_line(tmp_path):
     proc = _run_cli(tmp_path, rows=rows)
     assert proc.stdout == f"action=enable prev_head_sha={H3}\n"
     assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE" in proc.stderr
-    proc = _run_cli(tmp_path, rows=[_row(101, H1)])
+    proc = _run_cli(tmp_path, rows=[])
     assert proc.stdout == "action=none\n"
     proc = _run_cli(tmp_path, rows=rows, status="history_unavailable")
     assert proc.stdout == "action=skip reason=history_unavailable\n"
