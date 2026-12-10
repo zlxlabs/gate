@@ -4218,7 +4218,10 @@ jobs:
       - name: Materialize review scope commits
         # 与 sol_async 同一口径：入口的 resolve_review_diff_scope 需要本地可解析
         # base/head/merge-base（service 模式走 gate_source.ensure_commits，origin
-        # 模式按 SHA 补拉），随后与 review-primary 一致地备齐三个提交对象。失败
+        # 模式按 SHA 补拉）。浅边界会藏住合并提交的父链接，对象备齐后用
+        # gate_source.clear_false_shallow_boundaries 去掉父对象已可读的假边界，并硬校验
+        # merge-base --is-ancestor <head> HEAD；失败输出
+        # REPLY-ARBITER-ENFORCE-SCOPE-MISSING lineage，不再拖成 entry_failed。范围准备失败
         # （gate#516 reliability.enforce_scope_failure_unrecorded）必须可归因：把
         # scope_prepare_failed 写进本步 output，record 步骤据此落失败态记录；本步
         # 自身仍 exit 1（失败可见），后续模型腿因隐式 success() 被跳过。
@@ -4264,6 +4267,12 @@ jobs:
           for sha in (head, base, merge_base):
               if not present(sha):
                   raise SystemExit("REPLY-ARBITER-ENFORCE-SCOPE-MISSING sha=" + sha)
+          gate_source.clear_false_shallow_boundaries(repo)
+          if subprocess.run(
+              ["git", "merge-base", "--is-ancestor", head, "HEAD"], cwd=repo,
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+          ).returncode != 0:
+              raise SystemExit("REPLY-ARBITER-ENFORCE-SCOPE-MISSING lineage")
           print("REPLY-ARBITER-ENFORCE-SCOPE-READY mode=" + mode + " head=" + head
                 + " base=" + base + " merge_base=" + merge_base)
           PY
@@ -4567,7 +4576,10 @@ jobs:
       - name: Materialize review scope commits
         # 与 sol_async 同一口径：入口的 resolve_review_diff_scope 需要本地可解析
         # base/head/merge-base（service 模式走 gate_source.ensure_commits，origin
-        # 模式按 SHA 补拉），随后与 review-primary 一致地备齐三个提交对象。失败
+        # 模式按 SHA 补拉）。浅边界会藏住合并提交的父链接，对象备齐后用
+        # gate_source.clear_false_shallow_boundaries 去掉父对象已可读的假边界，并硬校验
+        # merge-base --is-ancestor <head> HEAD；失败输出
+        # REPLY-ARBITER-SHADOW-SCOPE-MISSING lineage，不再拖成 entry_failed。范围准备失败
         # （gate#516 reliability.shadow_scope_failure_unrecorded）必须可归因：把
         # scope_prepare_failed 写进本步 output，record 步骤据此落失败态记录；本步
         # 自身仍 exit 1（失败可见），后续模型腿因隐式 success() 被跳过。
@@ -4613,6 +4625,12 @@ jobs:
           for sha in (head, base, merge_base):
               if not present(sha):
                   raise SystemExit("REPLY-ARBITER-SHADOW-SCOPE-MISSING sha=" + sha)
+          gate_source.clear_false_shallow_boundaries(repo)
+          if subprocess.run(
+              ["git", "merge-base", "--is-ancestor", head, "HEAD"], cwd=repo,
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+          ).returncode != 0:
+              raise SystemExit("REPLY-ARBITER-SHADOW-SCOPE-MISSING lineage")
           print("REPLY-ARBITER-SHADOW-SCOPE-READY mode=" + mode + " head=" + head
                 + " base=" + base + " merge_base=" + merge_base)
           PY

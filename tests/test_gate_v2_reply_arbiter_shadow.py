@@ -793,3 +793,95 @@ def test_materialize_failure_writes_scope_prepare_failed_and_fails_the_step(tmp_
     assert result.returncode == 0, result.stderr
     assert "REPLY-ARBITER-SHADOW-SCOPE-READY" in result.stdout
     assert github_output.read_text(encoding="utf-8") == ""
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_scope_step_makes_candidate_merge_commit_descend_from_head(tmp_path):
+    """A depth-1 merge checkout hides parents in .git/shallow.
+
+    Fetching head/base at --depth=1 still leaves ``merge-base --is-ancestor
+    <head> HEAD`` failing, which is the entry error ``candidate commit must
+    descend from the selected PR remote head``. The scope step must repair
+    that lineage, and must fail with SCOPE-MISSING lineage when HEAD does not
+    descend from the audited head.
+    """
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "user.email", "t@e")
+    _git(origin, "config", "user.name", "t")
+    _git(origin, "config", "uploadpack.allowReachableSHA1InWant", "true")
+    (origin / "f").write_text("base\n", encoding="utf-8")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "base")
+    base = _git(origin, "rev-parse", "HEAD")
+    _git(origin, "checkout", "-q", "-b", "pr")
+    (origin / "f").write_text("head\n", encoding="utf-8")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "head")
+    head = _git(origin, "rev-parse", "HEAD")
+    _git(origin, "checkout", "-q", "-b", "side")
+    (origin / "g").write_text("other\n", encoding="utf-8")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "other")
+    other = _git(origin, "rev-parse", "HEAD")
+    _git(origin, "checkout", "-q", "main")
+    _git(origin, "merge", "-q", "--no-ff", "pr", "-m", "merge")
+    merge = _git(origin, "rev-parse", "HEAD")
+    assert subprocess.run(
+        ["git", "merge-base", "--is-ancestor", head, merge], cwd=origin,
+    ).returncode == 0
+    sample = json.loads(AUDIT_SAMPLE.read_bytes())
+
+    def run_scope(job_name: str, name: str, audit: dict) -> tuple[subprocess.CompletedProcess, Path]:
+        workspace = tmp_path / name
+        subprocess.run(
+            ["git", "clone", "-q", "--depth", "1", "--no-local", str(origin), str(workspace)],
+            check=True, capture_output=True, text=True,
+        )
+        assert _git(workspace, "rev-parse", "HEAD") == merge
+        assert _git(workspace, "rev-parse", "--is-shallow-repository") == "true"
+        scripts = workspace / "_gate-silo-src" / "scripts"
+        scripts.parent.mkdir(parents=True)
+        scripts.symlink_to(REPO_ROOT / "scripts")
+        audit_path = workspace / "audit.json"
+        audit_path.write_text(json.dumps(audit), encoding="utf-8")
+        runner_temp = workspace / "runner-temp"
+        runner_temp.mkdir()
+        output = workspace / "github_output"
+        output.write_text("", encoding="utf-8")
+        scope = _step(_raw()["jobs"][job_name], "Materialize review scope commits")
+        result = _bash(_substitute(scope["run"]), {
+            "AUDIT_PATH": str(audit_path),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(output),
+            "GATE_HUB_GIT_MIRROR_DIR": "",
+        }, workspace)
+        return result, output
+
+    jobs = (
+        ("reply_arbiter_shadow", "REPLY-ARBITER-SHADOW-SCOPE-MISSING lineage"),
+        ("reply_arbiter_enforce", "REPLY-ARBITER-ENFORCE-SCOPE-MISSING lineage"),
+    )
+    good = {**sample, "head_sha": head, "base_sha": base, "merge_base_sha": base,
+            "candidate_commit_sha": merge}
+    bad = {**sample, "head_sha": other, "base_sha": base, "merge_base_sha": base,
+           "candidate_commit_sha": merge}
+    for job_name, marker in jobs:
+        result, output = run_scope(job_name, f"ok-{job_name}", good)
+        assert result.returncode == 0, result.stderr
+        assert "SCOPE-READY" in result.stdout
+        assert output.read_text(encoding="utf-8") == ""
+        lineage = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", head, "HEAD"], cwd=tmp_path / f"ok-{job_name}",
+        )
+        assert lineage.returncode == 0, result.stderr
+        result, output = run_scope(job_name, f"bad-{job_name}", bad)
+        assert result.returncode != 0
+        assert marker in result.stderr
+        assert "scope_status=scope_prepare_failed" in output.read_text(encoding="utf-8")
