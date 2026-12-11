@@ -469,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
         help="extract a trusted downstream-agent author-replies/v1 comment (miss is exit 0)")
     extract.add_argument("--repo", required=True)
     extract.add_argument("--pr", type=int, required=True)
-    extract.add_argument("--pr-author", default="")
+    extract.add_argument("--pr-author", default="", help="only pass for same-repository PRs (head.repo.full_name == repository); never pass for fork PRs")
     extract.add_argument("--head", required=True, help="current PR head the payload must name")
     extract.add_argument("--out", required=True,
                          help="author-replies/v1 file, written only on a hit")
