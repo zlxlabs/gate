@@ -9,6 +9,14 @@ prefix is ``reply-arbiter-enforce-v1-``. The job publishes the arbiter artifact
 itself (gzip+base64 job output) only when both legs exit 0; this script does
 not decide the gate. A non-zero entry is recorded and the process still exits 0
 so the job stays green and the gate sees an empty release output.
+
+``extract-agent-replies`` is the downstream-agent channel: the PR author (an agent) can
+answer ``must_respond`` findings with a fenced ``gate-author-replies-v1`` block in a PR
+comment. Only comments whose ``author_association`` is trusted (OWNER / MEMBER /
+COLLABORATOR) count, the payload must name the current head and carry
+``schema=author-replies/v1`` with a non-empty ``replies`` list, and the newest matching
+comment wins. A hit skips the simulated author leg entirely; a miss is fail-open
+(status=miss, exit 0) so the job falls back to the builtin ``review-reply-author`` leg.
 """
 
 from __future__ import annotations
@@ -17,6 +25,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -25,6 +35,21 @@ from scrub_outbound import runtime_values_from_environment, scrub_outbound_text 
 
 SCHEMA_NAME = "reply-arbiter-enforce/v1"
 PREFLIGHT_MARKER = "REPLY-ARBITER-ENFORCE-PREFLIGHT"
+AGENT_REPLIES_MARKER = "REPLY-ARBITER-ENFORCE-AGENT-REPLIES"
+
+# Downstream-agent author replies channel (gate-hub#3034).
+AGENT_REPLIES_SCHEMA = "author-replies/v1"
+AGENT_REPLIES_FENCE = re.compile(
+    r"^```gate-author-replies-v1[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.MULTILINE | re.DOTALL)
+AGENT_REPLIES_STATUS_HIT = "hit"
+AGENT_REPLIES_STATUS_MISS = "miss"
+AGENT_REPLIES_OK = "ok"
+AGENT_REPLIES_NO_MATCHING_COMMENT = "no_matching_comment"
+AGENT_REPLIES_FETCH_FAILED = "fetch_failed"
+TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+COMMENTS_FETCH_TIMEOUT_S = 120
+AUTHOR_SOURCE_AGENT = "agent_comment"
+AUTHOR_SOURCE_BUILTIN = "builtin_reply_author"
 
 STATUS_OK = "ok"
 STATUS_MISSING_AUDIT = "missing_audit"
@@ -76,8 +101,11 @@ def _reply_digest(reply: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _emit_preflight(out: Path, values: dict[str, str]) -> None:
-    print(f"{PREFLIGHT_MARKER} " + " ".join(f"{key}={value}" for key, value in values.items()))
+def _emit_kv(marker: str, out: Path | None, values: dict[str, str]) -> None:
+    """Print one ``MARKER k=v ...`` line and, when a path is given, atomically write it."""
+    print(f"{marker} " + " ".join(f"{key}={value}" for key, value in values.items()))
+    if out is None:
+        return
     lines = "".join(f"{key}={value}\n" for key, value in values.items())
     tmp = out.with_name(out.name + ".tmp")
     tmp.write_text(lines, encoding="utf-8")
@@ -108,7 +136,108 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             else STATUS_NO_MUST_RESPOND if not must_respond
             else STATUS_OK
         )
-    _emit_preflight(Path(args.out), values)
+    _emit_kv(PREFLIGHT_MARKER, Path(args.out), values)
+    return 0
+
+
+def _is_agent_replies(candidate: object, head: str) -> bool:
+    """Schema, head, and a non-empty reply list: the three fields the arbiter leg needs."""
+    if not isinstance(candidate, dict):
+        return False
+    if candidate.get("schema") != AGENT_REPLIES_SCHEMA or candidate.get("head") != head:
+        return False
+    replies = candidate.get("replies")
+    return isinstance(replies, list) and len(replies) > 0
+
+
+def _agent_replies_payload(body: str, head: str) -> dict | None:
+    """Newest valid ``gate-author-replies-v1`` payload inside one comment body, else None."""
+    payload = None
+    for match in AGENT_REPLIES_FENCE.finditer(body):
+        try:
+            candidate = json.loads(match.group(1))
+        except ValueError:
+            continue
+        if _is_agent_replies(candidate, head):
+            payload = candidate
+    return payload
+
+
+def _parse_comments(text: str) -> list[dict] | None:
+    """Comment list from gh output; ``--paginate`` emits one JSON array per page."""
+    decoder = json.JSONDecoder()
+    comments: list[dict] = []
+    index = 0
+    while index < len(text):
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        if index >= len(text):
+            break
+        try:
+            document, index = decoder.raw_decode(text, index)
+        except ValueError:
+            return None
+        for comment in document if isinstance(document, list) else [document]:
+            if not isinstance(comment, dict):
+                return None
+            comments.append(comment)
+    return comments
+
+
+def _fetch_comments(repository: str, pr: int) -> list[dict] | None:
+    """PR issue comments through gh; None on any failure so the caller stays fail-open."""
+    try:
+        completed = subprocess.run(
+            ["gh", "api", "--paginate", f"repos/{repository}/issues/{pr}/comments"],
+            capture_output=True, text=True, timeout=COMMENTS_FETCH_TIMEOUT_S, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return _parse_comments(completed.stdout)
+
+
+def _comment_source(args: argparse.Namespace) -> list[dict] | None:
+    if not args.comments_file:
+        return _fetch_comments(args.repo, args.pr)
+    try:
+        text = Path(args.comments_file).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return _parse_comments(text)
+
+
+def cmd_extract_agent_replies(args: argparse.Namespace) -> int:
+    """Fail-closed extraction: trusted authors only, newest match wins, a miss still exits 0."""
+    out = Path(args.out)
+    comments = _comment_source(args)
+    status = AGENT_REPLIES_STATUS_MISS
+    reason = AGENT_REPLIES_FETCH_FAILED
+    payload = None
+    if comments is not None:
+        reason = AGENT_REPLIES_NO_MATCHING_COMMENT
+        for comment in comments:
+            if comment.get("author_association") not in TRUSTED_AUTHOR_ASSOCIATIONS:
+                continue
+            body = comment.get("body")
+            if not isinstance(body, str):
+                continue
+            candidate = _agent_replies_payload(body, args.head)
+            if candidate is not None:
+                payload = candidate
+    if payload is None:
+        # Nothing trustworthy to publish: leftover bytes must never reach the arbiter leg.
+        out.unlink(missing_ok=True)
+    else:
+        status = AGENT_REPLIES_STATUS_HIT
+        reason = AGENT_REPLIES_OK
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, out)
+    _emit_kv(
+        AGENT_REPLIES_MARKER, Path(args.status_out) if args.status_out else None,
+        {"status": status, "reason": reason})
     return 0
 
 
@@ -210,13 +339,15 @@ def _entry_failures(args: argparse.Namespace, replies: dict | None, arbiter: dic
 
 
 def _write_summary(path: str, reason: str, counts: dict[str, int],
-                   failures: dict[str, dict], arbiter_unavailable: str | None) -> None:
+                   failures: dict[str, dict], arbiter_unavailable: str | None,
+                   author_source: str) -> None:
     codes = ",".join(f"{side}:{failure['code']}" for side, failure in sorted(failures.items()))
     line = (
         f"REPLY-ARBITER-ENFORCE-SUMMARY-V1 reason={reason} "
         + " ".join(f"{key}={counts[key]}" for key in COUNT_KEYS)
         + f" entry_failures={codes or 'none'}"
         + f" arbiter_unavailable_reason={arbiter_unavailable or 'none'}"
+        + f" author_source={author_source}"
     )
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(f"## reply-arbiter-enforce\n\n```\n{line}\n```\n")
@@ -277,6 +408,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         "counts": counts,
         "entry_failures": failures,
         "arbiter_unavailable_reason": arbiter_unavailable,
+        "author_source": args.author_source,
     }
     # out/ is created only by the model-leg step, which non-ok routes skip
     # (no_must_respond, head_mismatch, scope_prepare_failed, missing_audit).
@@ -286,7 +418,8 @@ def cmd_record(args: argparse.Namespace) -> int:
     tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, args.out)
     if args.summary_path:
-        _write_summary(args.summary_path, reason, counts, failures, arbiter_unavailable)
+        _write_summary(
+            args.summary_path, reason, counts, failures, arbiter_unavailable, args.author_source)
     print(f"REPLY-ARBITER-ENFORCE-RECORD path={args.out} reason={reason} "
           + " ".join(f"{key}={counts[key]}" for key in COUNT_KEYS))
     return 0
@@ -321,7 +454,22 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--author-stderr", default="")
     record.add_argument("--arbiter-stderr", default="")
     record.add_argument("--summary-path", default="")
+    record.add_argument("--author-source", default=AUTHOR_SOURCE_BUILTIN,
+                        choices=[AUTHOR_SOURCE_AGENT, AUTHOR_SOURCE_BUILTIN])
     record.set_defaults(func=cmd_record)
+
+    extract = sub.add_parser(
+        "extract-agent-replies",
+        help="extract a trusted downstream-agent author-replies/v1 comment (miss is exit 0)")
+    extract.add_argument("--repo", required=True)
+    extract.add_argument("--pr", type=int, required=True)
+    extract.add_argument("--head", required=True, help="current PR head the payload must name")
+    extract.add_argument("--out", required=True,
+                         help="author-replies/v1 file, written only on a hit")
+    extract.add_argument("--status-out", default="", help="key=value file for GITHUB_OUTPUT")
+    extract.add_argument("--comments-file", default="",
+                         help="offline comment JSON instead of gh api (tests)")
+    extract.set_defaults(func=cmd_extract_agent_replies)
 
     args = parser.parse_args(argv)
     return args.func(args)

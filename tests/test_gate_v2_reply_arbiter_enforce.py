@@ -11,6 +11,7 @@ import gzip
 import json
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from test_gate_v2_reply_arbiter_shadow import (
     GHA_VALUES,
     _bash,
     _comparison,
+    _sparse_scripts,
     _split_top_level,
     _substitute,
 )
@@ -232,3 +234,130 @@ def test_entry_failure_record_keeps_the_job_green(tmp_path):
     assert record["reason"] == "entry_failed"
     assert record["entry_failures"]["author"]["exit"] == 2
     assert "author:author_entry_failed" in summary.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Downstream-agent replies channel (gate-hub#3034)
+# ---------------------------------------------------------------------------
+
+LEGS = "Run reply author and arbiter legs"
+HEAD = "c" * 40
+AUTHOR_REPLY = {"finding_id": "f-1", "decision": "rebut", "reason": "已补断言"}
+BUILTIN_REPLIES = {"schema": "author-replies/v1", "head": HEAD,
+                   "replies": [{"finding_id": "f-1", "decision": "concede"}],
+                   "producer": "builtin"}
+
+
+def _fake_gate_hub(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Stand-in gate-hub: each leg logs its call, emits its artifact, arbiter records input."""
+    review = tmp_path / "gate-hub" / "scripts" / "review"
+    review.mkdir(parents=True)
+    calls = tmp_path / "legs.log"
+    received = tmp_path / "arbiter-input.json"
+    arbiter_artifact = json.dumps({"schema": "arbiter-audit/v1", "decisions": []})
+    # The job invokes both entries as `python3 <path>`, so the stubs are python too.
+    (review / "review-reply-author").write_text(
+        "import json, pathlib, sys\n"
+        "argv = sys.argv[1:]\n"
+        f"pathlib.Path({str(calls)!r}).open('a').write('review-reply-author\\n')\n"
+        f"pathlib.Path(argv[argv.index('--out') + 1]).write_text(json.dumps({BUILTIN_REPLIES!r}))\n",
+        encoding="utf-8")
+    (review / "review-arbiter").write_text(
+        "import pathlib, sys\n"
+        "argv = sys.argv[1:]\n"
+        f"pathlib.Path({str(calls)!r}).open('a').write('review-arbiter\\n')\n"
+        f"pathlib.Path({str(received)!r}).write_text("
+        "pathlib.Path(argv[argv.index('--author-replies') + 1]).read_text())\n"
+        f"pathlib.Path(argv[argv.index('--out') + 1]).write_text({arbiter_artifact!r})\n",
+        encoding="utf-8")
+    return tmp_path / "gate-hub", calls, received
+
+
+def _fake_gh(tmp_path: Path, comments: list[dict]) -> str:
+    """PATH entry whose ``gh`` answers ``gh api --paginate`` with the given comments."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        "#!/bin/sh\ncat <<'JSON'\n" + json.dumps(comments, ensure_ascii=False) + "\nJSON\n",
+        encoding="utf-8")
+    gh.chmod(0o755)
+    return f"{bin_dir}:{os.environ['PATH']}"
+
+
+def _comment(payload: dict | None, association: str = "OWNER") -> dict:
+    if payload is None:
+        return {"id": 1, "author_association": association, "body": "普通评论"}
+    body = "```gate-author-replies-v1\n" + json.dumps(payload, ensure_ascii=False) + "\n```\n"
+    return {"id": 1, "author_association": association, "body": body}
+
+
+def _run_legs(tmp_path: Path, comments: list[dict]) -> tuple[dict, list[str], dict, Path]:
+    """Run the real legs step block against stubbed gh + gate-hub entries."""
+    _sparse_scripts(tmp_path)
+    gate_hub, calls, received = _fake_gate_hub(tmp_path)
+    audit = tmp_path / "primary-review-audit.json"
+    audit.write_text("{}", encoding="utf-8")
+    output = tmp_path / "github_output"
+    output.write_text("", encoding="utf-8")
+    env = {
+        "AUDIT_PATH": str(audit),
+        "OUT_DIR": str(tmp_path / "out"),
+        "AUTHOR_STDERR": str(tmp_path / "author-stderr.log"),
+        "ARBITER_STDERR": str(tmp_path / "arbiter-stderr.log"),
+        "GATE_HUB_DIR": str(gate_hub),
+        "REPOSITORY": "zlxlabs/gate",
+        "PR_NUMBER": "3034",
+        "CHECKOUT_HEAD": HEAD,
+        "AGENT_REPLIES_STATUS": str(tmp_path / "agent-replies.env"),
+        "GITHUB_OUTPUT": str(output),
+        "PATH": _fake_gh(tmp_path, comments),
+    }
+    result = _bash(_step(_job(), LEGS)["run"], env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    outputs = dict(
+        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
+    )
+    calls_made = calls.read_text(encoding="utf-8").split() if calls.exists() else []
+    return outputs, calls_made, env, received
+
+
+def test_legs_step_uses_the_agent_comment_and_skips_the_builtin_author(tmp_path):
+    payload = {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]}
+    outputs, calls, env, received = _run_legs(tmp_path, [_comment(payload)])
+    # The paid simulated author never runs; the agent's own replies go to the arbiter.
+    assert calls == ["review-arbiter"]
+    assert outputs["author_exit"] == "0"
+    assert outputs["author_source"] == "agent_comment"
+    assert json.loads(received.read_text(encoding="utf-8")) == payload
+    assert Path(outputs["arbiter_path"]).is_file()
+
+
+def test_legs_step_falls_back_to_the_builtin_author_without_a_trusted_comment(tmp_path):
+    outputs, calls, env, received = _run_legs(tmp_path, [_comment(
+        {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]},
+        association="CONTRIBUTOR")])
+    assert calls == ["review-reply-author", "review-arbiter"]
+    assert outputs["author_exit"] == "0"
+    assert outputs["author_source"] == "builtin_reply_author"
+    assert json.loads(received.read_text(encoding="utf-8")) == BUILTIN_REPLIES
+
+
+def test_legs_step_asks_for_agent_replies_before_the_builtin_author():
+    run = _step(_job(), LEGS)["run"]
+    assert "extract-agent-replies" in run
+    assert run.index("extract-agent-replies") < run.index("review-reply-author")
+    assert run.index("review-reply-author") < run.index("review-arbiter")
+    env = _step(_job(), LEGS)["env"]
+    for key, value in (
+        ("REPOSITORY", "${{ github.repository }}"),
+        ("PR_NUMBER", "${{ github.event.pull_request.number }}"),
+        ("CHECKOUT_HEAD", "${{ github.event.pull_request.head.sha }}"),
+    ):
+        assert env[key] == value
+
+
+def test_record_step_consumes_the_author_source_output():
+    record = _step(_job(), "Build reply arbiter enforce record")
+    assert record["env"]["AUTHOR_SOURCE"] == "${{ steps.enforce_legs.outputs.author_source }}"
+    assert '--author-source "${AUTHOR_SOURCE:-builtin_reply_author}"' in record["run"]
