@@ -308,6 +308,7 @@ def _run_legs(tmp_path: Path, comments: list[dict]) -> tuple[dict, list[str], di
         "GATE_HUB_DIR": str(gate_hub),
         "REPOSITORY": "zlxlabs/gate",
         "PR_NUMBER": "3034",
+        "PR_AUTHOR": "alice",
         "CHECKOUT_HEAD": HEAD,
         "AGENT_REPLIES_STATUS": str(tmp_path / "agent-replies.env"),
         "GITHUB_OUTPUT": str(output),
@@ -346,12 +347,14 @@ def test_legs_step_falls_back_to_the_builtin_author_without_a_trusted_comment(tm
 def test_legs_step_asks_for_agent_replies_before_the_builtin_author():
     run = _step(_job(), LEGS)["run"]
     assert "extract-agent-replies" in run
+    assert '--pr-author "$PR_AUTHOR"' in run
     assert run.index("extract-agent-replies") < run.index("review-reply-author")
     assert run.index("review-reply-author") < run.index("review-arbiter")
     env = _step(_job(), LEGS)["env"]
     for key, value in (
         ("REPOSITORY", "${{ github.repository }}"),
         ("PR_NUMBER", "${{ github.event.pull_request.number }}"),
+        ("PR_AUTHOR", "${{ github.event.pull_request.user.login }}"),
         ("CHECKOUT_HEAD", "${{ github.event.pull_request.head.sha }}"),
     ):
         assert env[key] == value

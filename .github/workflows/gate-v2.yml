@@ -4287,7 +4287,7 @@ jobs:
         # 不失败本步骤：退出码与 stderr（含模型完整输出，重定向进文件，不进公开日志）
         # 交给 record 步骤脱敏落盘。作者腿没有产出时不跑裁决腿（省一次无意义付费）。
         # 下游 Agent 的真实申诉通道优先（gate-hub#3034）：PR 评论里由可信作者
-        # （OWNER/MEMBER/COLLABORATOR）提交、head 指向本次先检出提交的
+        # （OWNER/MEMBER/COLLABORATOR 或同仓 PR 作者）提交、head 指向本次先检出提交的
         # gate-author-replies-v1 围栏块命中即直接使用，跳过内置作者腿；未命中或
         # 拉取失败 fail-open 回落到 review-reply-author。
         id: enforce_legs
@@ -4305,6 +4305,7 @@ jobs:
           REVIEW_GATE_TIMEOUT_S: "900"
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           CHECKOUT_HEAD: ${{ github.event.pull_request.head.sha }}
           AGENT_REPLIES_STATUS: ${{ runner.temp }}/reply-arbiter-enforce/agent-replies.env
         run: |
@@ -4324,7 +4325,7 @@ jobs:
           # 先试真实申诉通道：命中（status=hit 且产物在盘上）就跳过内置作者腿，
           # 产出直接进裁决腿；否则按原路径跑内置作者。extract 任何情况都 exit 0。
           python3 _gate-silo-src/scripts/reply_arbiter_enforce.py extract-agent-replies \
-            --repo "$REPOSITORY" --pr "$PR_NUMBER" --head "$CHECKOUT_HEAD" \
+            --repo "$REPOSITORY" --pr "$PR_NUMBER" --head "$CHECKOUT_HEAD" --pr-author "$PR_AUTHOR" \
             --out "$REPLIES_OUT" --status-out "$AGENT_REPLIES_STATUS"
           agent_status=$(sed -n 's/^status=//p' "$AGENT_REPLIES_STATUS")
           if [ "$agent_status" = "hit" ] && [ -s "$REPLIES_OUT" ]; then

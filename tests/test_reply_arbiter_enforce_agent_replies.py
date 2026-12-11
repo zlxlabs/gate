@@ -61,7 +61,7 @@ def _write_comments(tmp_path: Path, comments: list[dict]) -> Path:
 
 def _run_extract(
     tmp_path: Path, comments: list[dict] | None, head: str = HEAD, *,
-    path_override: str | None = None,
+    path_override: str | None = None, pr_author: str = "",
 ) -> tuple[subprocess.CompletedProcess, Path, Path]:
     """Run the real subcommand; ``comments`` None means "no --comments-file" (live gh)."""
     out = tmp_path / "out" / "author-replies.json"
@@ -69,7 +69,7 @@ def _run_extract(
     argv = [
         sys.executable, str(SCRIPT), "extract-agent-replies",
         "--repo", "zlxlabs/gate", "--pr", "3034", "--head", head,
-        "--out", str(out), "--status-out", str(status),
+        "--out", str(out), "--status-out", str(status), "--pr-author", pr_author,
     ]
     if comments is not None:
         argv += ["--comments-file", str(_write_comments(tmp_path, comments))]
@@ -81,9 +81,19 @@ def _run_extract(
 
 
 def _status_values(status: Path) -> dict[str, str]:
-    return dict(
-        line.split("=", 1) for line in status.read_text(encoding="utf-8").splitlines()
-    )
+    return dict(line.split("=", 1) for line in status.read_text(encoding="utf-8").splitlines())
+
+
+@pytest.mark.parametrize("login,expected,untrusted", [("alice", "hit", "0"), ("bob", "miss", "1")])
+def test_pr_author_trust_and_untrusted_count(tmp_path, login, expected, untrusted):
+    comment = _comment(_fenced(_payload()), association="NONE")
+    comment["user"] = {"login": login}
+    result, out, status = _run_extract(tmp_path, [comment], pr_author="alice")
+    assert result.returncode == 0, result.stderr
+    assert out.exists() == (expected == "hit")
+    assert _status_values(status) == {"status": expected, "reason": "ok" if expected == "hit" else "no_matching_comment", "comments": "1", "untrusted": untrusted}
+    assert f"comments=1 untrusted={untrusted}" in result.stdout
+    assert f"comments=1\nuntrusted={untrusted}\n" in status.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR"])
@@ -94,7 +104,7 @@ def test_trusted_author_comment_publishes_the_payload(tmp_path, association):
         tmp_path, [_comment(_fenced(payload), association=association)])
     assert result.returncode == 0, result.stderr
     assert json.loads(out.read_text(encoding="utf-8")) == payload
-    assert _status_values(status) == {"status": "hit", "reason": "ok"}
+    assert _status_values(status) == {"status": "hit", "reason": "ok", "comments": "1", "untrusted": "0"}
     assert "REPLY-ARBITER-ENFORCE-AGENT-REPLIES status=hit reason=ok" in result.stdout
     # Atomic publication: the tmp sibling never survives, only the final path exists.
     assert sorted(path.name for path in out.parent.iterdir()) == [out.name]
@@ -107,7 +117,7 @@ def test_untrusted_authors_never_reach_the_arbiter(tmp_path, association):
         tmp_path, [_comment(_fenced(_payload()), association=association)])
     assert result.returncode == 0, result.stderr
     assert not out.exists()
-    assert _status_values(status) == {"status": "miss", "reason": "no_matching_comment"}
+    assert _status_values(status) == {"status": "miss", "reason": "no_matching_comment", "comments": "1", "untrusted": "1"}
 
 
 def _rejected_comments() -> dict[str, list[dict]]:
@@ -136,7 +146,7 @@ def test_invalid_payloads_are_misses_without_artifacts(tmp_path, label):
     result, out, status = _run_extract(tmp_path, _rejected_comments()[label])
     assert result.returncode == 0, result.stderr
     assert not out.exists(), label
-    assert _status_values(status) == {"status": "miss", "reason": "no_matching_comment"}
+    assert _status_values(status) == {"status": "miss", "reason": "no_matching_comment", "comments": str(len(_rejected_comments()[label])), "untrusted": "0"}
 
 
 def test_miss_removes_a_leftover_artifact(tmp_path):
@@ -147,7 +157,7 @@ def test_miss_removes_a_leftover_artifact(tmp_path):
     result, out, status = _run_extract(tmp_path, [_comment("plain comment")])
     assert result.returncode == 0, result.stderr
     assert not out.exists()
-    assert _status_values(status)["status"] == "miss"
+    assert _status_values(status) == {"status": "miss", "reason": "no_matching_comment", "comments": "1", "untrusted": "0"}
 
 
 def test_newest_matching_comment_wins(tmp_path):
@@ -161,7 +171,7 @@ def test_newest_matching_comment_wins(tmp_path):
     ])
     assert result.returncode == 0, result.stderr
     assert json.loads(out.read_text(encoding="utf-8"))["replies"][0]["reason"] == "新"
-    assert _status_values(status) == {"status": "hit", "reason": "ok"}
+    assert _status_values(status) == {"status": "hit", "reason": "ok", "comments": "3", "untrusted": "0"}
 
 
 def test_newest_comment_does_not_override_a_trusted_match_with_junk(tmp_path):
@@ -174,7 +184,7 @@ def test_newest_comment_does_not_override_a_trusted_match_with_junk(tmp_path):
     ])
     assert result.returncode == 0, result.stderr
     assert json.loads(out.read_text(encoding="utf-8")) == valid
-    assert _status_values(status) == {"status": "hit", "reason": "ok"}
+    assert _status_values(status) == {"status": "hit", "reason": "ok", "comments": "3", "untrusted": "0"}
 
 
 def test_matching_comment_on_a_later_gh_page_is_found(tmp_path):
@@ -195,7 +205,7 @@ def test_matching_comment_on_a_later_gh_page_is_found(tmp_path):
         tmp_path, None, path_override=f"{bin_dir}:{os.environ['PATH']}")
     assert result.returncode == 0, result.stderr
     assert json.loads(out.read_text(encoding="utf-8")) == _payload()
-    assert _status_values(status) == {"status": "hit", "reason": "ok"}
+    assert _status_values(status) == {"status": "hit", "reason": "ok", "comments": "2", "untrusted": "0"}
 
 
 def test_gh_failure_is_a_fail_open_miss(tmp_path):
@@ -205,7 +215,7 @@ def test_gh_failure_is_a_fail_open_miss(tmp_path):
     result, out, status = _run_extract(tmp_path, None, path_override=str(empty_bin))
     assert result.returncode == 0, result.stderr
     assert not out.exists()
-    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed"}
+    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
 
 
 def test_unreadable_comments_file_is_a_fetch_failure(tmp_path):
@@ -219,7 +229,7 @@ def test_unreadable_comments_file_is_a_fetch_failure(tmp_path):
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed"}
+    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
 
 
 def _run_record(tmp_path: Path, extra: list[str]) -> tuple[dict, str]:
