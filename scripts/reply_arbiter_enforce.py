@@ -214,10 +214,15 @@ def cmd_extract_agent_replies(args: argparse.Namespace) -> int:
     status = AGENT_REPLIES_STATUS_MISS
     reason = AGENT_REPLIES_FETCH_FAILED
     payload = None
+    untrusted = 0
     if comments is not None:
         reason = AGENT_REPLIES_NO_MATCHING_COMMENT
         for comment in comments:
-            if comment.get("author_association") not in TRUSTED_AUTHOR_ASSOCIATIONS:
+            user = comment.get("user")
+            if (comment.get("author_association") not in TRUSTED_AUTHOR_ASSOCIATIONS
+                    and not (args.pr_author and isinstance(user, dict)
+                             and user.get("login") == args.pr_author)):
+                untrusted += 1
                 continue
             body = comment.get("body")
             if not isinstance(body, str):
@@ -237,7 +242,8 @@ def cmd_extract_agent_replies(args: argparse.Namespace) -> int:
         os.replace(tmp, out)
     _emit_kv(
         AGENT_REPLIES_MARKER, Path(args.status_out) if args.status_out else None,
-        {"status": status, "reason": reason})
+        {"status": status, "reason": reason, "comments": len(comments) if comments is not None else 0,
+         "untrusted": untrusted})
     return 0
 
 
@@ -463,6 +469,7 @@ def main(argv: list[str] | None = None) -> int:
         help="extract a trusted downstream-agent author-replies/v1 comment (miss is exit 0)")
     extract.add_argument("--repo", required=True)
     extract.add_argument("--pr", type=int, required=True)
+    extract.add_argument("--pr-author", default="")
     extract.add_argument("--head", required=True, help="current PR head the payload must name")
     extract.add_argument("--out", required=True,
                          help="author-replies/v1 file, written only on a hit")

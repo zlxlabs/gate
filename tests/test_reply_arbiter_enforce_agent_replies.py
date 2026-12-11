@@ -61,7 +61,7 @@ def _write_comments(tmp_path: Path, comments: list[dict]) -> Path:
 
 def _run_extract(
     tmp_path: Path, comments: list[dict] | None, head: str = HEAD, *,
-    path_override: str | None = None,
+    path_override: str | None = None, pr_author: str = "",
 ) -> tuple[subprocess.CompletedProcess, Path, Path]:
     """Run the real subcommand; ``comments`` None means "no --comments-file" (live gh)."""
     out = tmp_path / "out" / "author-replies.json"
@@ -69,7 +69,7 @@ def _run_extract(
     argv = [
         sys.executable, str(SCRIPT), "extract-agent-replies",
         "--repo", "zlxlabs/gate", "--pr", "3034", "--head", head,
-        "--out", str(out), "--status-out", str(status),
+        "--out", str(out), "--status-out", str(status), "--pr-author", pr_author,
     ]
     if comments is not None:
         argv += ["--comments-file", str(_write_comments(tmp_path, comments))]
@@ -81,9 +81,20 @@ def _run_extract(
 
 
 def _status_values(status: Path) -> dict[str, str]:
-    return dict(
-        line.split("=", 1) for line in status.read_text(encoding="utf-8").splitlines()
-    )
+    values = dict(line.split("=", 1) for line in status.read_text(encoding="utf-8").splitlines())
+    return {key: values[key] for key in ("status", "reason")}
+
+
+@pytest.mark.parametrize("login,expected,untrusted", [("alice", "hit", "0"), ("bob", "miss", "1")])
+def test_pr_author_trust_and_untrusted_count(tmp_path, login, expected, untrusted):
+    comment = _comment(_fenced(_payload()), association="NONE")
+    comment["user"] = {"login": login}
+    result, out, status = _run_extract(tmp_path, [comment], pr_author="alice")
+    assert result.returncode == 0, result.stderr
+    assert out.exists() == (expected == "hit")
+    assert _status_values(status)["status"] == expected
+    assert f"comments=1 untrusted={untrusted}" in result.stdout
+    assert f"comments=1\nuntrusted={untrusted}\n" in status.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR"])
