@@ -8,7 +8,16 @@ late discovery: it is recorded, but it does not block the merge. Hard findings
 (blocker severity, or category security / test_integrity) and still-open
 repeats never leave the blocking set. At the cross-head round cap, a
 regression introduced by this round's own delta also stops blocking, unless it
-is hard or a repeat. Missing delta evidence returns nothing and stays closed.
+is hard or a repeat.
+
+A repeat is the same finding, not the same id string: the previous round's
+open findings are matched by id first, then by their anchor (file, category,
+and a line inside the ±window). A reviewer that re-labels an id therefore
+cannot release a finding it never fixed.
+
+Missing evidence never releases anything. No open-finding list, no readable
+delta, or a remaining id with no finding record all keep every finding
+blocking; the caller prints ``GATE-LATE-DISCOVERY-SKIPPED:`` for the reason.
 """
 from __future__ import annotations
 
@@ -58,7 +67,73 @@ def anchor_in_fix_delta(
     return _load_neighbor_evidence().anchor_window_touched(hunks, line, tolerance)
 
 
-def _finding_by_id(findings: Sequence[Any]) -> dict[str, dict[str, Any]]:
+def prior_open_findings(
+    relation: Any, current_findings: Sequence[Any],
+) -> Optional[tuple[dict[str, Any], ...]]:
+    """The previous round's still-open findings.
+
+    ``open_findings`` is the *next* carry set: the relation builder seeds it
+    with the previous round's open findings and then appends this round's own.
+    An entry this round reported as ``new`` is therefore current, not prior —
+    keeping it would make every finding its own repeat and release nothing,
+    ever. Repeat and conflict entries stay: their prior row is what is still
+    open.
+
+    ``None`` means the evidence is absent: no relation block, no
+    ``open_findings`` key, or a value that is not a list. An explicit empty
+    list is a real answer — nothing was left open. Absence is not a licence to
+    release, because it also hides every still-open repeat.
+    """
+    if not isinstance(relation, dict) or "open_findings" not in relation:
+        return None
+    open_findings = relation.get("open_findings")
+    if not isinstance(open_findings, list):
+        return None
+    items = relation.get("items")
+    new_ids = {
+        item.get("id") for item in items if isinstance(item, dict)
+        and item.get("relation_to_previous") == "new"
+    } if isinstance(items, list) else set()
+    current_ids = {
+        finding["id"] for finding in current_findings
+        if isinstance(finding, dict) and isinstance(finding.get("id"), str) and finding["id"]
+    }
+    return tuple(
+        item for item in open_findings
+        if isinstance(item, dict) and not (
+            isinstance(item.get("id"), str)
+            and item["id"] in current_ids and item["id"] in new_ids
+        )
+    )
+
+
+def _same_anchor(
+    current: Mapping[str, Any], prior: Mapping[str, Any], tolerance: int,
+) -> bool:
+    """Same file, same category, line inside the same ±tolerance window."""
+    path, category = current.get("file"), current.get("category")
+    if not isinstance(path, str) or not path or path != prior.get("file"):
+        return False
+    if not isinstance(category, str) or not category or category != prior.get("category"):
+        return False
+    line, prior_line = current.get("line"), prior.get("line")
+    if type(line) is not int or type(prior_line) is not int:
+        return type(line) is not int and type(prior_line) is not int
+    return abs(line - prior_line) <= tolerance
+
+
+def is_still_open(
+    finding_id: str, finding: Mapping[str, Any],
+    prior: Sequence[Mapping[str, Any]], tolerance: int,
+) -> bool:
+    """True when the previous round left this same finding open."""
+    for item in prior:
+        if item.get("id") == finding_id or _same_anchor(finding, item, tolerance):
+            return True
+    return False
+
+
+def _finding_index(findings: Sequence[Any]) -> dict[str, dict[str, Any]]:
     indexed: dict[str, dict[str, Any]] = {}
     for finding in findings:
         if isinstance(finding, dict) and isinstance(finding.get("id"), str) and finding["id"]:
@@ -66,27 +141,15 @@ def _finding_by_id(findings: Sequence[Any]) -> dict[str, dict[str, Any]]:
     return indexed
 
 
-def prior_open_finding_ids(relation: Any) -> tuple[str, ...]:
-    """Ids the previous round left open. A missing relation opens nothing."""
-    if not isinstance(relation, dict):
-        return ()
-    open_findings = relation.get("open_findings")
-    if not isinstance(open_findings, list):
-        return ()
-    return tuple(
-        item["id"] for item in open_findings
-        if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
-    )
-
-
 def discovery_context(
     *, audit: Any, head_sha: str, eligible_round: int, fix_delta_hunks: Any,
 ) -> Optional[dict[str, Any]]:
     """The context ``evaluate`` consumes, or ``None`` when nothing may move.
 
-    Round 1, a missing previous head, and a rerun of the same head are not
-    eligible. An unreadable delta (``fix_delta_hunks is None``) is reported by
-    the caller before it gets here and also returns ``None``.
+    Round 1, a missing previous head, a rerun of the same head, and a prior
+    round whose open findings were not recorded are all ineligible. An
+    unreadable delta (``fix_delta_hunks is None``) is reported by the caller
+    before it gets here and also returns ``None``.
     """
     if not isinstance(audit, dict):
         print("GATE-LATE-DISCOVERY-SKIPPED: audit_unavailable", file=sys.stderr)
@@ -103,8 +166,15 @@ def discovery_context(
         return None
     if fix_delta_hunks is None:
         return None
+    prior = prior_open_findings(
+        relation, ((audit.get("result") or {}).get("findings") or [])
+        if isinstance(audit.get("result"), dict) else [],
+    )
+    if prior is None:
+        print("GATE-LATE-DISCOVERY-SKIPPED: prior_open_findings_unavailable", file=sys.stderr)
+        return None
     return {
-        "prior_open_ids": prior_open_finding_ids(relation),
+        "prior_open_findings": prior,
         "fix_delta_hunks": fix_delta_hunks,
         "eligible_round": eligible_round,
     }
@@ -114,7 +184,7 @@ def classify_late_discovery(
     *,
     findings: Sequence[Any],
     remaining_p1_ids: Sequence[str],
-    prior_open_ids: Sequence[str],
+    prior_open_findings: Optional[Sequence[Any]],
     fix_delta_hunks: Optional[Mapping[str, Any]],
     eligible_round: int,
     round_limit: int,
@@ -131,15 +201,21 @@ def classify_late_discovery(
         return (), None
     if fix_delta_hunks is None:
         return (), "fix_delta_unavailable"
-    prior = {item for item in prior_open_ids if isinstance(item, str) and item}
-    indexed = _finding_by_id(findings)
+    if not isinstance(prior_open_findings, (list, tuple)):
+        return (), "prior_open_findings_unavailable"
+    prior = tuple(item for item in prior_open_findings if isinstance(item, dict))
+    indexed = _finding_index(findings)
     at_cap = type(round_limit) is int and round_limit > 0 and eligible_round >= round_limit
     released: list[dict[str, str]] = []
     for finding_id in remaining_p1_ids:
         if not isinstance(finding_id, str) or not finding_id:
             continue
-        finding = indexed.get(finding_id, {})
-        if finding_id in prior:
+        finding = indexed.get(finding_id)
+        if finding is None:
+            # An id with no finding record cannot be shown to be new or off the
+            # delta, so it keeps blocking instead of silently vanishing.
+            continue
+        if is_still_open(finding_id, finding, prior, line_tolerance):
             continue
         severity = finding.get("severity")
         category = finding.get("category")

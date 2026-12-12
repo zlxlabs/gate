@@ -99,7 +99,7 @@ def _apply_late_discovery(
     released, skip_reason = _LATE_DISCOVERY.classify_late_discovery(
         findings=findings,
         remaining_p1_ids=outcome.disposition_audit.remaining_p1_ids,
-        prior_open_ids=context.get("prior_open_ids") or (),
+        prior_open_findings=context.get("prior_open_findings"),
         fix_delta_hunks=context.get("fix_delta_hunks", None),
         eligible_round=context.get("eligible_round", 0),
         round_limit=_CONVERGENCE.pr_round_limit(scope.tier),

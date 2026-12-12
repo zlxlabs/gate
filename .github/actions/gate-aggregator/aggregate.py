@@ -543,6 +543,29 @@ def _terminal_row(record: Any, *, repository: str, repository_id: int, pr_number
     return row
 
 
+def _latest_eligible_prior_head(prior_rows: Sequence[Any]) -> Optional[str]:
+    """Head of the most recent eligible prior round, or ``None``.
+
+    ``fix_delta`` may only be taken from a head the history itself marks as an
+    eligible primary round. A head picked from any other record would diff
+    against the wrong baseline and mislabel this round's own regressions.
+    """
+    latest: Optional[tuple[int, int]] = None
+    head: Optional[str] = None
+    for row in prior_rows:
+        if not isinstance(row, dict) or row.get("_eligible_primary_round") is not True:
+            continue
+        row_head, run_id, attempt = row.get("head_sha"), row.get("run_id"), row.get("run_attempt")
+        if not isinstance(row_head, str) or not re.fullmatch(r"[0-9a-f]{40}", row_head):
+            continue
+        if type(run_id) is not int or type(attempt) is not int:
+            continue
+        key = (run_id, attempt)
+        if latest is None or key > latest:
+            latest, head = key, row_head
+    return head
+
+
 def _late_discovery_context(
     *, audit: Any, repository: str, head_sha: str, tier: str,
     prior_rows: Sequence[Any], history_status: str, token: str,
@@ -552,12 +575,20 @@ def _late_discovery_context(
         print(f"GATE-LATE-DISCOVERY-SKIPPED: history_{history_status}", file=sys.stderr)
         return None
     relation = audit.get("finding_relation") if isinstance(audit, dict) else None
-    prev_head = relation.get("previous_head_sha") if isinstance(relation, dict) else ""
-    hunks = None
-    if isinstance(prev_head, str) and prev_head and prev_head != head_sha:
-        hunks = _FIX_DELTA.collect_fix_delta_hunks(
-            repository=repository, prev_head=prev_head, head_sha=head_sha, token=token,
-        )
+    prev_head = relation.get("previous_head_sha") if isinstance(relation, dict) else None
+    eligible_prior_head = _latest_eligible_prior_head(prior_rows)
+    if eligible_prior_head is None:
+        print("GATE-LATE-DISCOVERY-SKIPPED: prior_eligible_round_head_unavailable", file=sys.stderr)
+        return None
+    if not isinstance(prev_head, str) or prev_head != eligible_prior_head:
+        print("GATE-LATE-DISCOVERY-SKIPPED: prev_head_not_prior_eligible_round", file=sys.stderr)
+        return None
+    if prev_head == head_sha:
+        print("GATE-LATE-DISCOVERY-SKIPPED: same_head", file=sys.stderr)
+        return None
+    hunks = _FIX_DELTA.collect_fix_delta_hunks(
+        repository=repository, prev_head=prev_head, head_sha=head_sha, token=token,
+    )
     prior_run_ids = [
         row["run_id"] for row in prior_rows
         if isinstance(row, dict) and type(row.get("run_id")) is int and row["run_id"] > 0

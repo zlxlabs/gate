@@ -6,6 +6,12 @@ The collector and the hunk parser already live in ``neighbor_evidence``; this
 only asks them for one whole-tree diff and turns a failure into a greppable
 ``GATE-LATE-DISCOVERY-SKIPPED:`` line plus ``None``, which means "do not
 downgrade".
+
+Paths are read with ``core.quotepath=false`` and NUL-separated name-status
+output, so a path with spaces or non-ASCII bytes is compared verbatim instead
+of git's quoted form. A changed file with no text hunk (binary, mode-only,
+pure rename, empty add/delete) maps to ``None``: the whole file counts as
+touched rather than the change going unseen.
 """
 from __future__ import annotations
 
@@ -37,6 +43,40 @@ def _neighbor() -> Any:
 
 def _skip(reason: str) -> None:
     print(f"GATE-LATE-DISCOVERY-SKIPPED: {reason}", file=sys.stderr)
+
+
+_WHOLE_FILE_STATUSES = frozenset({"A", "D", "R", "C"})
+
+
+def _git(caller_dir: str, *args: str) -> list[str]:
+    """A git command that never re-quotes a path we then have to match."""
+    return ["git", "-C", caller_dir, "-c", "core.quotepath=false", *args]
+
+
+def _name_status_entries(payload: bytes) -> Optional[list[tuple[str, list[str]]]]:
+    """Parse ``git diff --name-status -z`` into (status, paths) pairs.
+
+    Renames and copies carry two paths. A truncated payload returns ``None``
+    rather than an empty list: an unreadable change set must not look like an
+    unchanged tree.
+    """
+    tokens = payload.split(b"\0")
+    entries: list[tuple[str, list[str]]] = []
+    index = 0
+    while index < len(tokens):
+        status = tokens[index].decode("utf-8", errors="surrogateescape").strip()
+        index += 1
+        if not status:
+            continue
+        width = 2 if status[:1] in {"R", "C"} else 1
+        raw_paths = tokens[index:index + width]
+        if len(raw_paths) != width:
+            return None
+        index += width
+        entries.append(
+            (status, [path.decode("utf-8", errors="surrogateescape") for path in raw_paths]),
+        )
+    return entries
 
 
 def collect_fix_delta_hunks(
@@ -74,33 +114,39 @@ def collect_fix_delta_hunks(
                 _skip(reason)
                 return None
         diff = neighbor._run_git(
-            ["git", "-C", str(caller_dir), "diff", "--unified=0", "--name-status",
-             prev_head, head_sha],
+            _git(str(caller_dir), "diff", "--name-status", "-z", prev_head, head_sha),
             timeout_s=neighbor._GIT_DIFF_TIMEOUT_S,
         )
         if diff.returncode != 0:
             _skip("git_diff_failed")
             return None
+        entries = _name_status_entries(diff.stdout)
+        if entries is None:
+            _skip("git_name_status_unparsable")
+            return None
         hunks: dict[str, Any] = {}
-        for line in diff.stdout.decode("utf-8", errors="replace").splitlines():
-            status, _sep, paths = line.partition("\t")
-            path = paths.split("\t")[-1]
-            if not path or not neighbor.is_canonical_path(path):
+        for status, paths in entries:
+            canonical = [path for path in paths if neighbor.is_canonical_path(path)]
+            if not canonical:
                 continue
-            if status[:1] in {"A", "D"}:
-                hunks[path] = None
+            if status[:1] in _WHOLE_FILE_STATUSES:
+                for path in canonical:
+                    hunks[path] = None
                 continue
+            path = canonical[-1]
             file_diff = neighbor._run_git(
-                ["git", "-C", str(caller_dir), "diff", "--unified=0",
-                 prev_head, head_sha, "--", path],
+                _git(str(caller_dir), "diff", "--unified=0", prev_head, head_sha, "--", path),
                 timeout_s=neighbor._GIT_DIFF_TIMEOUT_S,
             )
             if file_diff.returncode != 0:
                 _skip("git_diff_failed")
                 return None
-            hunks[path] = neighbor.parse_unified_zero_hunks(
+            parsed = neighbor.parse_unified_zero_hunks(
                 file_diff.stdout.decode("utf-8", errors="replace"),
             )
+            # No text hunk (binary, mode-only, empty payload) means there is no
+            # line to match: hold the whole file as touched instead of missing it.
+            hunks[path] = parsed or None
         return hunks
     except subprocess.TimeoutExpired:
         _skip("git_diff_timeout")
