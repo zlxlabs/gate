@@ -604,7 +604,7 @@ def test_s3_client_endpoint_error_hides_userinfo(capsys):
 # 404-maps-to-miss / other-status-is-loud contract. No production Silo.
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
 
 
 class _FakeS3Handler(BaseHTTPRequestHandler):
@@ -632,24 +632,34 @@ class _FakeS3Handler(BaseHTTPRequestHandler):
             self.server.objects[unquote(key)] = body
             self._send(200, b"", content_type="text/plain")
         elif self.command == "GET" and not key:
+            override = getattr(self.server, "list_body_override", None)
+            if override is not None:
+                self._send(200, override)
+                return
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             assert query.get("list-type") == ["2"], self.path
             encoding_type = (query.get("encoding-type") or [""])[0]
             names = sorted(k for k in self.server.objects if k.startswith((query.get("prefix") or [""])[0]))
+            hidden = getattr(self.server, "hide_keys_containing", None)
+            if hidden:
+                names = [k for k in names if hidden not in k]
             page = names[1:] if "continuation-token" in query else names[:1]
             truncated = "continuation-token" not in query and len(names) > 1
             if encoding_type == "url":
-                page = [quote(k, safe="/-_.~") for k in page]
+                # S3 form-url encoding: space is '+', a literal '+' is '%2B'.
+                page = [quote_plus(k, safe="/-_.~") for k in page]
             items = "".join(f"<Contents><Key>{k}</Key><Size>1</Size></Contents>" for k in page)
             token = "<NextContinuationToken>tok1</NextContinuationToken>" if truncated else ""
             encoding = "<EncodingType>url</EncodingType>" if encoding_type == "url" else ""
-            self._send(200, (f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-                             f"{encoding}<IsTruncated>{str(truncated).lower()}</IsTruncated>{items}{token}"
-                             "</ListBucketResult>").encode())
+            body = (f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    f"{encoding}<IsTruncated>{str(truncated).lower()}</IsTruncated>{items}{token}"
+                    "</ListBucketResult>").encode()
+            self.server.list_bodies.append(body)
+            self._send(200, body)
         elif self.command == "GET" and key == "d1/7/n/boom.json":
             self._send(500, b"<Error><Code>InternalError</Code><Message>boom</Message></Error>")
-        elif self.command == "GET" and key in self.server.objects:
-            self._send(200, self.server.objects[key], content_type="application/octet-stream")
+        elif self.command == "GET" and unquote(key) in self.server.objects:
+            self._send(200, self.server.objects[unquote(key)], content_type="application/octet-stream")
         elif self.command == "GET":
             self._send(404, b"<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>")
         else:
@@ -667,6 +677,7 @@ def _live_client(monkeypatch, objects=None):
     server.bucket = "ci-artifacts"
     server.objects = dict(objects or {})
     server.requests = []
+    server.list_bodies = []
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
     thread.daemon = True
     thread.start()
@@ -731,6 +742,87 @@ def test_live_fake_s3_put_list_round_trips_literal_percent_escape(monkeypatch, t
         list_requests = [r["path"] for r in server.requests if r["method"] == "GET" and "list-type=2" in r["path"]]
         assert list_requests
         assert all("encoding-type=url" in request for request in list_requests)
+        encoded = quote_plus(expected_key, safe="/-_.~")
+        assert "%252F" in encoded
+        listing_body = next(
+            body
+            for body in getattr(server, "list_bodies", [])
+            if encoded.encode() in body
+        )
+        assert encoded.encode() in listing_body
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_encoding_type_url_round_trips_space_plus_and_percent(monkeypatch, tmp_path, capsys):
+    """S3 lists keys with form encoding: space is '+', '+' is '%2B', '%' is '%25'."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        _env(monkeypatch)
+        monkeypatch.setattr(store, "connect", lambda: client)
+        repo_id = "1326603956"
+        name = "advisory-event-space-plus-9-1"
+        source = tmp_path / "src"
+        nested = source / "notes"
+        nested.mkdir(parents=True)
+        names = {
+            "a b.json": b"space",
+            "a+b.json": b"plus",
+            "100%done.json": b"percent",
+        }
+        for filename, payload in names.items():
+            (nested / filename).write_bytes(payload)
+        assert store.main([
+            "put-dir", "--tier", "archive", "--repo-id", repo_id, "--name", name, "--dir", str(source),
+        ]) == store.EXIT_OK
+        puts_partial = [r for r in server.requests if r["method"] == "PUT"]
+        assert any("a%20b.json" in r["path"] for r in puts_partial)
+        assert any("%2B" in r["path"] for r in puts_partial)
+        assert any("%25done" in r["path"] for r in puts_partial)
+        listed = [r["path"] for r in server.requests if "list-type=2" in r["path"] and "encoding-type=url" in r["path"]]
+        assert listed
+        # Resume after the data objects landed and before the manifest was listed.
+        server.hide_keys_containing = "archive-manifest"
+        assert store.main([
+            "put-dir", "--tier", "archive", "--repo-id", repo_id, "--name", name, "--dir", str(source),
+        ]) == store.EXIT_OK
+        server.hide_keys_containing = None
+        prefix = f"archive/{repo_id}/{name}/"
+        capsys.readouterr()
+        assert store.main(["get", "--prefix", prefix.rstrip("/"), "--dest", str(tmp_path / "got")]) == store.EXIT_OK
+        got = tmp_path / "got" / "notes"
+        assert (got / "a b.json").read_bytes() == b"space"
+        assert (got / "a+b.json").read_bytes() == b"plus"
+        assert (got / "100%done.json").read_bytes() == b"percent"
+        listed_out = tmp_path / "listed"
+        assert store.main(["list", "--prefix", prefix, "--dest", str(listed_out)]) == store.EXIT_OK
+        assert (listed_out / name / "notes" / "a b.json").read_bytes() == b"space"
+        assert (listed_out / name / "notes" / "a+b.json").read_bytes() == b"plus"
+        assert store.main([
+            "resolve", "--tier", "archive", "--repo-id", repo_id,
+            "--name-prefix", "advisory-event-space-plus-9-", "--attempt", "1",
+        ]) == store.EXIT_OK
+        again = tmp_path / "again"
+        again.mkdir()
+        for filename, payload in names.items():
+            (again / "notes").mkdir(exist_ok=True)
+            (again / "notes" / filename).write_bytes(payload)
+        puts_resumed = [r for r in server.requests if r["method"] == "PUT"]
+        # Hidden manifest is rewritten; the three data objects are not.
+        assert len(puts_resumed) == len(puts_partial) + 1
+        manifest_key = f"{prefix}archive-manifest-v1.json"
+        del server.objects[manifest_key]
+        (again / "notes" / "a b.json").write_bytes(b"changed space")
+        with pytest.raises(SystemExit) as rejected:
+            store.main([
+                "put-dir", "--tier", "archive", "--repo-id", repo_id, "--name", name, "--dir", str(again),
+            ])
+        assert rejected.value.code == store.EXIT_ERROR
+        assert "differs" in capsys.readouterr().err
+        space_key = f"{prefix}notes/a b.json"
+        assert server.objects[space_key] == b"space"
     finally:
         server.shutdown()
         server.server_close()
@@ -1591,3 +1683,90 @@ def test_put_review_record_http_failure_keeps_source_bytes(tmp_path, failure):
     assert result.returncode == store.EXIT_ERROR
     assert source.read_bytes() == source_bytes
     assert not any(item["method"] == "DELETE" for item in server.received)
+
+
+def test_list_without_encoding_type_keeps_key_bytes_verbatim(monkeypatch):
+    """A server that did not URL-encode the response must not be decoded: a
+    literal '+' or '%2B' in <Key> stays part of the object key."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        listed = client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert [item["Key"] for item in listed["Contents"]] == ["notes/a+b%2B.json"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_list_with_unknown_encoding_type_fails_closed(monkeypatch):
+    """Only 'url' or an absent EncodingType are understood; anything else is a
+    loud error instead of silently returning keys with the wrong bytes."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<EncodingType>xml</EncodingType>"
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        with pytest.raises(store.S3Error) as caught:
+            client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert "unsupported ListObjectsV2 EncodingType" in str(caught.value)
+        assert "'xml'" in str(caught.value)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_list_empty_encoding_type_fails_closed_while_absent_and_url_stay_distinct(monkeypatch):
+    """An empty <EncodingType> element must raise S3Error; only an absent element
+    keeps keys verbatim, while <EncodingType>url</EncodingType> uses unquote_plus."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        for empty_tag in (
+            "<EncodingType></EncodingType>",
+            "<EncodingType/>",
+            "<EncodingType>   </EncodingType>",
+        ):
+            server.list_body_override = (
+                '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                f"{empty_tag}"
+                "<IsTruncated>false</IsTruncated>"
+                "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+                "</ListBucketResult>"
+            ).encode()
+            with pytest.raises(store.S3Error) as caught:
+                client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+            assert "unsupported ListObjectsV2 EncodingType" in str(caught.value)
+            assert "['']" in str(caught.value)
+
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        absent = client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert [item["Key"] for item in absent["Contents"]] == ["notes/a+b%2B.json"]
+
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<EncodingType>url</EncodingType>"
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        encoded = client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert [item["Key"] for item in encoded["Contents"]] == ["notes/a b+.json"]
+    finally:
+        server.shutdown()
+        server.server_close()

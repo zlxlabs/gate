@@ -24,7 +24,7 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote_plus, urlparse
 
 
 ARCHIVE_TIER = "archive"
@@ -436,8 +436,13 @@ class S3Client:
         truncated = _xml_local_texts(root, "IsTruncated")
         is_truncated = bool(truncated) and truncated[0].strip().lower() == "true"
         tokens = _xml_local_texts(root, "NextContinuationToken")
+        encoding_types = [t.strip() for t in _xml_local_texts(root, "EncodingType")]
+        if encoding_types not in ([], ["url"]):
+            raise S3Error(f"unsupported ListObjectsV2 EncodingType: {encoding_types!r}")
+        # Production Silo is MinIO: <EncodingType>url</EncodingType> = Go url.QueryEscape form encoding (space '+', '+' '%2B', '%' '%25'), decoded with unquote_plus.
+        decoded = [unquote_plus(key) if encoding_types else key for key in keys]
         result: dict = {
-            "Contents": [{"Key": unquote(key)} for key in keys],
+            "Contents": [{"Key": key} for key in decoded],
             "IsTruncated": is_truncated,
             "KeyCount": len(keys),
         }

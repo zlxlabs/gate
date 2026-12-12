@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-"""Decision gate for the guarded v2 tag promotion workflow."""
+"""Decision gate for the guarded v2 tag promotion workflow.
+
+Two breakers, each with exactly one truth source: the
+``V2_TAG_SYNC_ENABLED`` switch and the ``.github/v2-tag-sync.hold`` file in
+the current tree of ``origin/main``. Both are judged identically for every
+trigger event (``push``, ``repository_dispatch``, ``schedule``,
+``workflow_dispatch``): committing the file freezes the tag and deleting it
+from ``origin/main`` releases it. Commit messages carry no breaker meaning,
+because history is immutable: a marker could only ever be cleared by
+rewriting the DAG.
+"""
 
 from __future__ import annotations
 
@@ -7,17 +17,15 @@ import argparse
 from pathlib import Path
 
 
-HOLD_MARKER = "[v2-tag-sync:hold]"
 HOLD_FILE = ".github/v2-tag-sync.hold"
+# Token the workflow routes on: a status-1 guard whose output carries it is a
+# query failure, not a hold, because the breaker state could not be read.
+QUERY_FAILED = "query failed"
 
 
-def evaluate_advance(
-    enabled: str, commit_message: str, hold_file: str | Path = HOLD_FILE
-) -> tuple[bool, str]:
-    if enabled != "true":
-        return False, "v2 tag sync disabled; set V2_TAG_SYNC_ENABLED=true after migration"
-    if HOLD_MARKER in commit_message:
-        return False, f"v2 tag sync held by commit message marker: {HOLD_MARKER}"
+def _breaker_file_state(hold_file: str | Path) -> tuple[bool, str]:
+    """Whether the breaker file is absent, plus the reason for the verdict."""
+
     path = Path(hold_file)
     try:
         path.lstat()
@@ -26,23 +34,25 @@ def evaluate_advance(
     except OSError as err:
         return (
             False,
-            f"v2 tag sync held: breaker file query failed: {hold_file} ({type(err).__name__}: {err})",
+            f"v2 tag sync held: breaker file {QUERY_FAILED}: {hold_file} "
+            f"({type(err).__name__}: {err})",
         )
     return False, f"v2 tag sync held by breaker file: {hold_file}"
 
 
-def should_advance(
-    enabled: str, commit_message: str, hold_file: str | Path = HOLD_FILE
-) -> bool:
-    """Return whether this commit is allowed to advance the moving tag."""
+def evaluate_advance(
+    enabled: str, *, hold_file: str | Path = HOLD_FILE
+) -> tuple[bool, str]:
+    if enabled != "true":
+        return False, "v2 tag sync disabled; set V2_TAG_SYNC_ENABLED=true after migration"
+    return _breaker_file_state(hold_file)
 
-    allowed, _ = evaluate_advance(enabled, commit_message, hold_file)
+
+def should_advance(enabled: str, *, hold_file: str | Path = HOLD_FILE) -> bool:
+    """Return whether this run is allowed to advance the moving tag."""
+
+    allowed, _ = evaluate_advance(enabled, hold_file=hold_file)
     return allowed
-
-
-def _breaker_active(commit_message: str, hold_file: str | Path) -> bool:
-    allowed, _ = evaluate_advance("true", commit_message, hold_file)
-    return not allowed
 
 
 def _remote_tag_sha(remote_result: str) -> str | None:
@@ -57,8 +67,20 @@ def _remote_tag_sha(remote_result: str) -> str | None:
 def verify_remote_tag(
     intended_sha: str, push_exit_code: int, remote_result: str
 ) -> bool:
-    """Verify the remote ref, regardless of the local push exit status."""
+    """Verify the remote ref. A non-zero push is never success.
 
+    ``remote_sha == intended_sha`` must not hide a rejected
+    ``--force-with-lease`` or a concurrent push that happened to land on the
+    same commit. The remote value is still read from ``ls-remote`` and
+    compared, but only after the push itself exited 0.
+    """
+
+    if push_exit_code != 0:
+        print(
+            "remote v2 verification failed: push rejected "
+            f"(push exit code {push_exit_code})"
+        )
+        return False
     remote_sha = _remote_tag_sha(remote_result)
     if remote_sha is None:
         print(
@@ -83,10 +105,9 @@ def verify_remote_tag(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--enabled", required=True)
-    parser.add_argument("--commit-message", required=True)
     parser.add_argument("--hold-file", default=HOLD_FILE)
     args = parser.parse_args(argv)
-    allowed, message = evaluate_advance(args.enabled, args.commit_message, args.hold_file)
+    allowed, message = evaluate_advance(args.enabled, hold_file=args.hold_file)
     print(message)
     return 0 if allowed else 1
 
