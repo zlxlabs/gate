@@ -336,6 +336,51 @@ def _action_sentence(
         return sentence
     return None
 
+_LATE_DISCOVERY_SHADOW_LABELS = {
+    "repeat": "上一轮未解决的重复发现",
+    "fix_delta": "落在本轮改动范围内的新发现",
+    "redline": "blocker / security / test_integrity 红线发现",
+    "late_discovery": "未改动老代码上的非红线新发现",
+}
+
+
+def _late_discovery_shadow_lines(shadow: Any) -> list[str]:
+    """Render shadow-only per-finding classifications or the skip reason."""
+    if not isinstance(shadow, dict):
+        return []
+    status = shadow.get("status")
+    if status not in ("classified", "skipped"):
+        return []
+    eligible_round = shadow.get("eligible_round")
+    round_text = (
+        str(eligible_round)
+        if _is_strict_int(eligible_round) and eligible_round >= 1
+        else "unavailable"
+    )
+    lines = [
+        "",
+        "#### 后续轮次发现分类（影子，不影响本次结论）",
+        "",
+        f"跨 head 累计主审轮（按去重 head 计数，同 head 重跑不计数）：`{round_text}`",
+    ]
+    if status == "skipped":
+        reason = shadow.get("skip_reason") or "unknown"
+        lines.append(f"- 状态：已跳过（原因：`{reason}`）")
+        return lines
+    items = shadow.get("items")
+    if not isinstance(items, list) or not items:
+        lines.append("- 当前无剩余 P1 发现。")
+        return lines
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        finding_id = item.get("finding_id")
+        classification = item.get("classification")
+        label = _LATE_DISCOVERY_SHADOW_LABELS.get(classification, str(classification))
+        lines.append(f"- `{finding_id}`：`{classification}`（{label}）")
+    return lines
+
+
 def _carried_findings_lines(relation: Any) -> list[str]:
     carried = relation.get("carried_findings") if isinstance(relation, dict) else None
     if not carried:
@@ -397,6 +442,7 @@ def render_summary(
             "",
             "当前 must_respond 已由绑定本轮审计的裁决放行逐条解除；block 不受影响，回执记录保持原样。",
         ])
+    lines.extend(_late_discovery_shadow_lines(outcome.late_discovery_shadow))
     lines.append("")
     if outcome.notes:
         lines.append("Accepted:")
@@ -553,6 +599,7 @@ def render_status_panel(
                 f"{current_shadow['terminal_decision']}"
             )
         lines.extend(["", f"PR 累计主审轮（影子）：`{shadow_text}`"])
+    lines.extend(_late_discovery_shadow_lines(current.get("late_discovery_shadow")))
     warning_line = _bounded_history_warning(history_warning=history_warning, history_reasons=history_reasons)
     if warning_line:
         lines.extend(["", warning_line])
