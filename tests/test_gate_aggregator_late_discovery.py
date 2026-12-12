@@ -742,6 +742,134 @@ def test_fix_delta_reads_unicode_paths_and_holds_hunkless_files_whole(
     ), calls
 
 
+def test_fix_delta_quoted_header_skips_round_instead_of_whole_file(
+    monkeypatch, capsys, tmp_path,
+):
+    """A git C-quoted section header skips the round, never one whole file."""
+    repo = tmp_path / "quoted-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    base_lines = "".join(f"line {idx}\n" for idx in range(1, 41))
+    quoted_path = 'x"y.py'
+    (repo / "plain.py").write_text(base_lines, encoding="utf-8")
+    (repo / quoted_path).write_text(base_lines, encoding="utf-8")
+    (repo / "logo.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d" + b"\x00" * 32)
+    _git(repo, "add", "--", "plain.py", quoted_path, "logo.bin")
+    _git(repo, "commit", "-qm", "base")
+    prev_sha = _git(repo, "rev-parse", "HEAD")
+
+    plain_lines = base_lines.splitlines(keepends=True)
+    plain_lines[1] = "line 2 changed\n"
+    (repo / "plain.py").write_text("".join(plain_lines), encoding="utf-8")
+    (repo / "logo.bin").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d" + b"\x01" * 32)
+    _git(repo, "add", "--", "plain.py", "logo.bin")
+    _git(repo, "commit", "-qm", "text plus binary only")
+    mid_sha = _git(repo, "rev-parse", "HEAD")
+
+    quoted_lines = base_lines.splitlines(keepends=True)
+    quoted_lines[2] = "line 3 changed\n"
+    (repo / quoted_path).write_text("".join(quoted_lines), encoding="utf-8")
+    _git(repo, "add", "--", quoted_path)
+    _git(repo, "commit", "-qm", "quoted name only")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    neighbor = FIX_DELTA._neighbor()
+    real_run_git = neighbor._run_git
+    unified_stdouts: list[bytes] = []
+
+    class _LocalCollector:
+        def __init__(self, **_kwargs):
+            self._caller_dir = None
+
+        def _init_caller_repo(self):
+            work = tmp_path / "quoted-copy"
+            shutil.copytree(repo, work, dirs_exist_ok=True)
+            self._caller_dir = str(work)
+            return None
+
+        def _fetch_commit_into(self, _caller_dir, _sha):
+            return None
+
+    def spy_run_git(argv, **kwargs):
+        result = real_run_git(argv, **kwargs)
+        if "--unified=0" in argv:
+            unified_stdouts.append(result.stdout)
+        return result
+
+    monkeypatch.setattr(neighbor, "_Collector", _LocalCollector)
+    monkeypatch.setattr(neighbor, "_run_git", spy_run_git)
+
+    # Positive: a plain text file keeps its own hunk, a binary file stays whole.
+    hunks, skip = FIX_DELTA.collect_fix_delta_hunks(
+        repository="zlxlabs/gate", prev_head=prev_sha, head_sha=mid_sha, token="tok",
+    )
+    assert skip is None
+    assert hunks == {"plain.py": [(2, 1, 2, 1)], "logo.bin": None}
+
+    # Negative: git really does C-quote that header, so the round must be skipped
+    # (with a greppable reason) rather than holding the whole file as touched.
+    capsys.readouterr()
+    assert FIX_DELTA.collect_fix_delta_hunks(
+        repository="zlxlabs/gate", prev_head=mid_sha, head_sha=head_sha, token="tok",
+    ) == (None, "fix_delta_header_unparsable")
+    assert b'diff --git "a/x\\"y.py" "b/x\\"y.py"' in unified_stdouts[-1]
+    assert capsys.readouterr().err.count(
+        "GATE-LATE-DISCOVERY-SKIPPED: fix_delta_header_unparsable",
+    ) == 1
+
+
+def test_fix_delta_control_char_content_never_fabricates_sections(
+    monkeypatch, tmp_path,
+):
+    """Content holding \\x0c / \\u2028 must not split payload lines into fake headers."""
+    repo = tmp_path / "control-char-repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "other.py").write_text("other\n", encoding="utf-8")
+    (repo / "decoy.py").write_text("a\nb\nc\n", encoding="utf-8")
+    _git(repo, "add", "--", "other.py", "decoy.py")
+    _git(repo, "commit", "-qm", "base")
+    prev_sha = _git(repo, "rev-parse", "HEAD")
+
+    payload = (
+        "a\n"
+        "\x0cdiff --git a/decoy.py b/decoy.py\n"
+        "\x0c@@ -99,0 +99,5 @@\n"
+        "\u2028diff --git a/other.py b/other.py\n"
+        "c\n"
+    )
+    (repo / "decoy.py").write_text(payload, encoding="utf-8")
+    _git(repo, "add", "--", "decoy.py")
+    _git(repo, "commit", "-qm", "control characters in content")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    neighbor = FIX_DELTA._neighbor()
+    real_run_git = neighbor._run_git
+
+    class _LocalCollector:
+        def __init__(self, **_kwargs):
+            self._caller_dir = None
+
+        def _init_caller_repo(self):
+            work = tmp_path / "control-char-copy"
+            shutil.copytree(repo, work, dirs_exist_ok=True)
+            self._caller_dir = str(work)
+            return None
+
+        def _fetch_commit_into(self, _caller_dir, _sha):
+            return None
+
+    monkeypatch.setattr(neighbor, "_Collector", _LocalCollector)
+    monkeypatch.setattr(neighbor, "_run_git", real_run_git)
+
+    hunks, skip = FIX_DELTA.collect_fix_delta_hunks(
+        repository="zlxlabs/gate", prev_head=prev_sha, head_sha=head_sha, token="tok",
+    )
+    assert skip is None
+    assert hunks == {"decoy.py": [(2, 1, 2, 3)]}
+    assert "other.py" not in hunks
+
+
 def test_unhashable_shadow_fields_never_crash_history_or_classification():
     """Unhashable classification/status/category/relation values never raise TypeError."""
     base = {

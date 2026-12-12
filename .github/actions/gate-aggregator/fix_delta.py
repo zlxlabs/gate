@@ -13,6 +13,10 @@ with top-level ``--literal-pathspecs`` together with ``--`` so filenames
 containing glob characters (``*``, ``?``, ``[``) never match other files. A
 changed file with no text hunk (binary, mode-only, pure rename, typechange,
 empty add/delete) maps to ``None`` so the whole file counts as touched.
+
+A batched section header that is not the verbatim ``diff --git a/<path>
+b/<path>`` form (git C-quotes names holding ``"`` or control characters) skips
+the whole round as ``fix_delta_header_unparsable`` instead of guessing.
 """
 from __future__ import annotations
 
@@ -97,25 +101,32 @@ def _parse_batched_hunks(
     diff_text: str,
     modified_paths: Sequence[str],
     parse_hunks: Any,
-) -> dict[str, list[tuple[int, int, int, int]]]:
+) -> Optional[dict[str, list[tuple[int, int, int, int]]]]:
     """Split one multi-file ``git diff --unified=0`` payload into per-path hunks.
 
     Because ``--no-renames --no-ext-diff --src-prefix=a/ --dst-prefix=b/`` is
     passed and only ``M`` paths are requested, every canonical unquoted section
-    starts with ``diff --git a/<path> b/<path>``. Unrecognized headers reset
-    ``current_path`` to ``None`` so hunks never bleed into another file.
+    starts with ``diff --git a/<path> b/<path>``. Lines are split on ``\n``
+    only, never with ``str.splitlines``: that also breaks on ``\x0b``, ``\x0c``,
+    ``\x1c``-``\x1e``, ``\x85`` and ``\u2028``-``\u2029``, which file *content*
+    can hold, so payload lines could fabricate ``diff --git ``/``@@ `` sections.
+    A header that is not that verbatim form, or a requested path left without a
+    section, returns ``None`` so the caller skips the round instead of guessing.
     """
     header_to_path = {f"diff --git a/{path} b/{path}": path for path in modified_paths}
     hunk_lines_by_path: dict[str, list[str]] = {}
     current_path: Optional[str] = None
-    for line in diff_text.splitlines():
+    for line in diff_text.split("\n"):
         if line.startswith("diff --git "):
             current_path = header_to_path.get(line)
-            if current_path is not None:
-                hunk_lines_by_path.setdefault(current_path, [])
+            if current_path is None:
+                return None
+            hunk_lines_by_path.setdefault(current_path, [])
             continue
         if current_path is not None and line.startswith("@@ "):
             hunk_lines_by_path[current_path].append(line)
+    if set(modified_paths) - set(hunk_lines_by_path):
+        return None
     return {
         path: parse_hunks("\n".join(lines))
         for path, lines in hunk_lines_by_path.items()
@@ -187,14 +198,17 @@ def collect_fix_delta_hunks(
             if file_diff.returncode != 0:
                 return _skip("git_diff_failed")
             parsed_by_path = _parse_batched_hunks(
-                file_diff.stdout.decode("utf-8", errors="replace"),
+                file_diff.stdout.decode("utf-8", errors="surrogateescape"),
                 modified_paths,
                 neighbor.parse_unified_zero_hunks,
             )
+            if parsed_by_path is None:
+                return _skip("fix_delta_header_unparsable")
             for path in modified_paths:
-                # No text hunk (binary, mode-only, empty payload, or quoted
-                # header) means there is no line to match: hold the whole file
-                # as touched instead of missing it.
+                # No text hunk (binary, mode-only, empty payload) means there is
+                # no line to match: hold the whole file as touched instead of
+                # missing it. An unparsable header never reaches this line — it
+                # skips the whole round above rather than guessing.
                 hunks[path] = parsed_by_path.get(path) or None
         return hunks, None
     except subprocess.TimeoutExpired:
