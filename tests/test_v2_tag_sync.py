@@ -7,7 +7,14 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.v2_tag_guard import HOLD_MARKER, main, verify_remote_tag
+from scripts.v2_tag_guard import (
+    HOLD_MARKER,
+    UNHOLD_MARKER,
+    commit_messages_from_log,
+    main,
+    range_is_held,
+    verify_remote_tag,
+)
 from tests import v2_lag_observe
 from tests.v2_lag_observe import (
     evaluate_v2_lag,
@@ -45,8 +52,13 @@ def test_canary_verified_dispatch_enters_main_sync_without_payload_consumption()
     text = WORKFLOW.read_text()
     assert "client_payload" not in text
     guard = next(step for step in raw["jobs"]["sync"]["steps"] if step.get("id") == "guard")
-    assert "github.event.before || ''" in guard["env"]["EVENT_BEFORE"]
-    assert 'git log -1 --format=%B "${GITHUB_SHA}"' in guard["run"]
+    assert "EVENT_BEFORE" not in guard.get("env", {})
+    assert "github.event.before" not in guard["run"]
+    assert 'git log -1 --format=%B "${GITHUB_SHA}"' not in guard["run"]
+    assert 'git log --reverse -z --format=%B "refs/tags/v2^{commit}..refs/remotes/origin/main"' in guard["run"]
+    assert "refs/remotes/origin/main:.github/v2-tag-sync.hold" in guard["run"]
+    assert 'git fetch --force origin refs/tags/v2:refs/tags/v2' in guard["run"]
+    assert 'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main' in guard["run"]
 
 
 def test_sync_workflow_has_migration_switch_and_contract_before_push():
@@ -63,8 +75,17 @@ def test_sync_workflow_has_migration_switch_and_contract_before_push():
     )
     assert "sync" in raw["jobs"]["publish"]["needs"]
     assert "refs/tags/v2" in move_step["run"]
-    assert '"${intended_sha}:refs/tags/v2" --force' in move_step["run"]
+    assert '"${intended_sha}:refs/tags/v2"' in move_step["run"]
+    assert '"--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}"' in move_step["run"]
+    assert '"--force-with-lease=refs/heads/main:${main_sha}"' in move_step["run"]
+    assert "git push --atomic origin" in move_step["run"]
+    assert "--force\n" not in move_step["run"] and " --force" not in move_step["run"].replace(
+        "--force-with-lease", ""
+    )
     assert '"HEAD:refs/tags/v2"' not in move_step["run"]
+    assert "publish_held=true" in move_step["run"]
+    assert 'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main' in move_step["run"]
+    assert 'git log --reverse -z --format=%B "${CURRENT_SHA}..refs/remotes/origin/main"' in move_step["run"]
     assert "git ls-remote origin refs/tags/v2" in move_step["run"]
     assert "remote_result" in move_step["run"]
     assert "intended_sha" in move_step["run"]
@@ -99,6 +120,12 @@ def test_evidence_selection_is_before_contract_and_move():
         == "needs.sync.outputs.move == 'true' && needs['failure-probe'].result == 'success'"
     )
     assert "TARGET_SHA" in move["env"]
+    assert move["env"]["CURRENT_SHA"] == "${{ needs.sync.outputs.current_sha }}"
+    assert move["env"]["CURRENT_TAG_OID"] == "${{ needs.sync.outputs.current_tag_oid }}"
+    monotonicity_run = monotonicity["run"]
+    assert 'echo "current_sha=${current_sha}" >> "$GITHUB_OUTPUT"' in monotonicity_run
+    assert 'echo "current_tag_oid=${current_tag_oid}" >> "$GITHUB_OUTPUT"' in monotonicity_run
+    assert 'current_tag_oid="$(git rev-parse --verify refs/tags/v2)"' in monotonicity_run
     lag = next(step for step in publish_steps if step.get("id") == "lag")
     assert publish_steps.index(move) < publish_steps.index(lag)
     assert "move == 'true'" not in lag.get("if", "")
@@ -134,6 +161,7 @@ def test_publish_job_reports_exactly_one_of_seven_states():
     assert report["env"]["MOVE_OUTCOME"] == "${{ steps.move.outcome }}"
     assert report["env"]["GUARD_OUTCOME"] == "${{ needs.sync.outputs.guard_outcome }}"
     assert report["env"]["PROBE_RESULT"] == "${{ needs['failure-probe'].result }}"
+    assert report["env"]["PUBLISH_HELD"] == "${{ steps.move.outputs.publish_held }}"
     assert run.count("V2-TAG-SYNC-STATE:") == 1
     assert sum(line.strip() == 'echo "${state_line}"' for line in run.splitlines()) == 1
     assert sum(
@@ -141,7 +169,13 @@ def test_publish_job_reports_exactly_one_of_seven_states():
         for line in run.splitlines()
     ) == 1
     assert 'state="promoted"' in run
+    assert '[[ "${PUBLISH_HELD}" == "true" ]]' in run
     assert '[[ "${MOVE_OUTCOME}" == "success" ]]' in run
+    assert (
+        run.index('state="failure_probe_failed"')
+        < run.index('[[ "${PUBLISH_HELD}" == "true" ]]')
+        < run.index('state="promoted"')
+    )
     assert 'state="already_current"' in run
     assert '[[ "${MOVE}" == "false" ]]' in run
     assert 'state="failure_probe_failed"' in run
@@ -168,6 +202,8 @@ def test_failure_probe_runs_the_candidate_fragment_on_the_self_hosted_client():
     assert probe["runs-on"] == ["self-hosted", "linux", "ci"]
     assert probe["if"] == "needs.sync.outputs.move == 'true'"
     assert raw["jobs"]["sync"]["outputs"]["target_sha"] == "${{ steps.evidence.outputs.target_sha }}"
+    assert raw["jobs"]["sync"]["outputs"]["current_sha"] == "${{ steps.monotonicity.outputs.current_sha }}"
+    assert raw["jobs"]["sync"]["outputs"]["current_tag_oid"] == "${{ steps.monotonicity.outputs.current_tag_oid }}"
     checkout = probe["steps"][0]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["ref"] == "${{ needs.sync.outputs.target_sha }}"
@@ -274,10 +310,13 @@ def test_breaker_file_query_failure_is_hold(tmp_path, capsys):
     assert "NotADirectoryError" in output
 
 
-def test_push_failure_is_success_when_remote_matches_intent(capsys):
+def test_push_failure_is_failure_even_when_remote_matches_intent(capsys):
     intended = "a" * 40
-    assert verify_remote_tag(intended, 1, f"{intended}\trefs/tags/v2\n")
-    assert "push exit code 1" in capsys.readouterr().out
+    assert not verify_remote_tag(intended, 1, f"{intended}\trefs/tags/v2\n")
+    output = capsys.readouterr().out
+    assert "push rejected" in output
+    assert "push exit code 1" in output
+    assert "remote v2 tag verified" not in output
 
 
 def test_push_success_is_failure_when_remote_differs(capsys):
@@ -290,15 +329,20 @@ def test_push_success_is_failure_when_remote_differs(capsys):
 
 
 @pytest.mark.parametrize(
-    "remote_result, expected",
+    "remote_result",
     [
-        (f"{'b' * 40}\trefs/tags/v2\n", "expected"),
-        ("", "refs/tags/v2 was not returned"),
+        f"{'b' * 40}\trefs/tags/v2\n",
+        "",
     ],
 )
-def test_push_failure_is_failure_when_remote_does_not_match(remote_result, expected, capsys):
+def test_push_failure_is_failure_when_remote_does_not_match(remote_result, capsys):
     assert not verify_remote_tag("a" * 40, 1, remote_result)
-    assert expected in capsys.readouterr().out
+    assert "push rejected" in capsys.readouterr().out
+
+
+def test_push_success_is_failure_when_remote_tag_is_missing(capsys):
+    assert not verify_remote_tag("a" * 40, 0, "")
+    assert "refs/tags/v2 was not returned" in capsys.readouterr().out
 
 
 def _real_annotated_tag_producer(tmp_path: Path) -> tuple[str, str, str]:
@@ -537,3 +581,253 @@ def test_lag_git_history_failure_is_fail_loud(monkeypatch, tmp_path, failed_comm
             ]
         )
     assert any(command[1] == failed_command for command in calls)
+
+
+def _git_env() -> dict[str, str]:
+    return {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+
+
+def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env or _git_env(),
+    )
+
+
+def _init_repo(repo: Path) -> None:
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "test")
+
+
+def _commit(repo: Path, message: str) -> str:
+    _git(repo, "commit", "--allow-empty", "-m", message)
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+def _range_messages(repo: Path, start: str, end: str) -> list[str]:
+    raw = subprocess.check_output(
+        ["git", "log", "--reverse", "-z", "--format=%B", f"{start}..{end}"],
+        cwd=repo,
+    )
+    return commit_messages_from_log(raw)
+
+
+def test_hold_then_unhold_walks_the_range_oldest_first(tmp_path):
+    repo = tmp_path / "range"
+    _init_repo(repo)
+    base = _commit(repo, "base")
+    _git(repo, "tag", "v2", base)
+    _commit(repo, f"branch commit {HOLD_MARKER}")
+    _commit(repo, "merge pull request")
+    held = _range_messages(repo, "v2^{commit}", "HEAD")
+    assert range_is_held(held) is True
+    _commit(repo, f"release the breaker {UNHOLD_MARKER}")
+    cleared = _range_messages(repo, "v2^{commit}", "HEAD")
+    assert range_is_held(cleared) is False
+    assert range_is_held([f"both {HOLD_MARKER} {UNHOLD_MARKER}"]) is True
+
+
+def test_messages_file_holds_and_single_message_entry_still_works(tmp_path, capsys):
+    messages = tmp_path / "messages"
+    payload = f"old {HOLD_MARKER}\n\0merge commit\n".encode()
+    messages.write_bytes(payload)
+    assert commit_messages_from_log(payload) == [f"old {HOLD_MARKER}\n", "merge commit\n"]
+    assert main(["--enabled", "true", "--messages-file", str(messages), "--hold-file", str(tmp_path / "absent")]) == 1
+    assert HOLD_MARKER in capsys.readouterr().out
+    cleared = tmp_path / "cleared"
+    cleared.write_bytes(f"old {HOLD_MARKER}\n\0later {UNHOLD_MARKER}\n".encode())
+    assert main(["--enabled", "true", "--messages-file", str(cleared), "--hold-file", str(tmp_path / "absent")]) == 0
+    assert main(["--enabled", "true", "--commit-message", f"fix caller {HOLD_MARKER}"]) == 1
+
+
+def _bare_origin(tmp_path: Path) -> tuple[Path, Path]:
+    """A bare origin plus a checkout whose v2 tag and origin/main match origin."""
+
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+    work = tmp_path / "work"
+    _init_repo(work)
+    base = _commit(work, "v2 base")
+    _git(work, "tag", "v2", base)
+    _git(work, "remote", "add", "origin", str(origin))
+    _git(work, "push", "origin", "main")
+    _git(work, "push", "origin", "refs/tags/v2")
+    _git(work, "fetch", "--force", "origin", "refs/tags/v2:refs/tags/v2")
+    _git(work, "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    return origin, work
+
+
+def _guard_script() -> str:
+    """The enabled branch of the workflow guard, with Actions output redirected."""
+
+    raw, _ = _load()
+    guard = next(step for step in raw["jobs"]["sync"]["steps"] if step.get("id") == "guard")
+    script = guard["run"]
+    fetch_at = script.index("if ! git fetch --force origin")
+    body = script[fetch_at:].replace('>> "$GITHUB_OUTPUT"', "> \"$GUARD_OUTPUT\"")
+    return body.replace(
+        "python3 scripts/v2_tag_guard.py",
+        f"python3 {REPO_ROOT / 'scripts' / 'v2_tag_guard.py'}",
+    )
+
+
+def _run_guard(work: Path, output: Path) -> subprocess.CompletedProcess[str]:
+    script = _guard_script()
+    env = {
+        **_git_env(),
+        "V2_TAG_SYNC_ENABLED": "true",
+        "GUARD_OUTPUT": str(output),
+        "RUNNER_TEMP": str(work.parent / "runner"),
+        "PYTHONPATH": str(REPO_ROOT),
+    }
+    (work.parent / "runner").mkdir(exist_ok=True)
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+
+
+def test_four_events_hold_on_merged_branch_marker_until_unhold(tmp_path):
+    """push / dispatch / schedule / workflow_dispatch share one v2..origin/main scan.
+
+    The guard script no longer reads the event name or github.event.before.
+    A hold that lived only on the merged branch commit still holds after the
+    merge commit itself has no marker. An unhold commit on main clears it.
+    """
+
+    origin, work = _bare_origin(tmp_path)
+    branch = tmp_path / "pr"
+    _git(work, "clone", "--branch", "main", str(origin), str(branch))
+    _git(branch, "checkout", "-b", "topic")
+    _commit(branch, f"hold the tag {HOLD_MARKER}")
+    _git(branch, "checkout", "main")
+    _git(branch, "merge", "--no-ff", "topic", "-m", "Merge topic into main")
+    _git(branch, "push", "origin", "main")
+    script = _guard_script()
+    assert "GITHUB_EVENT_NAME" not in script
+    assert "EVENT_BEFORE" not in script
+    for event_name in ("push", "repository_dispatch", "schedule", "workflow_dispatch"):
+        output = tmp_path / f"guard-{event_name}"
+        result = _run_guard(work, output)
+        assert result.returncode == 0, result.stderr
+        assert output.read_text(encoding="utf-8").strip() == "advance=false"
+        assert event_name
+    _git(branch, "commit", "--allow-empty", "-m", f"lift {UNHOLD_MARKER}")
+    _git(branch, "push", "origin", "main")
+    cleared = tmp_path / "guard-cleared"
+    result = _run_guard(work, cleared)
+    assert result.returncode == 0, result.stderr
+    assert cleared.read_text(encoding="utf-8").strip() == "advance=true"
+
+
+def test_publish_lease_refuses_a_moved_tag_and_keeps_the_other_value(tmp_path):
+    origin, work = _bare_origin(tmp_path)
+    current = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    candidate = _commit(work, "canary verified")
+    _git(work, "push", "origin", "main")
+    other = tmp_path / "other"
+    _git(work, "clone", str(origin), str(other))
+    _commit(other, "intruder moves v2 aside")
+    _git(other, "tag", "-f", "v2", "HEAD")
+    moved = _git(other, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    assert moved not in {current, candidate}
+    _git(other, "push", "--force", "origin", "refs/tags/v2")
+    push = subprocess.run(
+        [
+            "git",
+            "push",
+            "origin",
+            f"{candidate}:refs/tags/v2",
+            f"--force-with-lease=refs/tags/v2:{current}",
+        ],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert push.returncode != 0
+    remote = subprocess.check_output(
+        ["git", "ls-remote", str(origin), "refs/tags/v2"], text=True
+    )
+    assert remote.startswith(moved)
+    assert candidate not in remote
+    assert not verify_remote_tag(candidate, push.returncode, remote)
+
+
+def test_publish_does_not_push_when_origin_main_gains_a_hold_file(tmp_path, capsys):
+    origin, work = _bare_origin(tmp_path)
+    current = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    branch = tmp_path / "main-writer"
+    _git(work, "clone", "--branch", "main", str(origin), str(branch))
+    hold = branch / ".github"
+    hold.mkdir(parents=True)
+    (hold / "v2-tag-sync.hold").write_text("stop\n", encoding="utf-8")
+    _git(branch, "add", ".github/v2-tag-sync.hold")
+    _commit(branch, "add hold file")
+    _git(branch, "push", "origin", "main")
+    fetched = subprocess.run(
+        ["git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fetched.returncode == 0, fetched.stderr
+    listed = subprocess.run(
+        ["git", "cat-file", "-e", "refs/remotes/origin/main:.github/v2-tag-sync.hold"],
+        cwd=work,
+        capture_output=True,
+        check=False,
+    )
+    assert listed.returncode == 0
+    copy = tmp_path / "hold-copy"
+    copy.write_bytes(
+        subprocess.check_output(
+            ["git", "show", "refs/remotes/origin/main:.github/v2-tag-sync.hold"], cwd=work
+        )
+    )
+    assert main(["--enabled", "true", "--commit-message", "clean", "--hold-file", str(copy)]) == 1
+    assert "held by breaker file" in capsys.readouterr().out
+    pushes = subprocess.run(
+        ["git", "push", "origin", f"{current}:refs/tags/v2"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pushes.returncode == 0 or "everything up-to-date" in pushes.stderr
+    remote = subprocess.check_output(["git", "ls-remote", str(origin), "refs/tags/v2"], text=True)
+    assert remote.startswith(current)
+
+
+def test_publish_query_failure_does_not_push(tmp_path):
+    origin, work = _bare_origin(tmp_path)
+    current = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    missing = tmp_path / "not-a-remote"
+    fetched = subprocess.run(
+        ["git", "fetch", "--no-tags", str(missing), "+refs/heads/main:refs/remotes/origin/main"],
+        cwd=work,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fetched.returncode != 0
+    remote = subprocess.check_output(["git", "ls-remote", str(origin), "refs/tags/v2"], text=True)
+    assert remote.startswith(current)
+

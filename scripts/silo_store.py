@@ -24,7 +24,7 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote_plus, urlparse
 
 
 ARCHIVE_TIER = "archive"
@@ -437,7 +437,7 @@ class S3Client:
         is_truncated = bool(truncated) and truncated[0].strip().lower() == "true"
         tokens = _xml_local_texts(root, "NextContinuationToken")
         result: dict = {
-            "Contents": [{"Key": unquote(key)} for key in keys],
+            "Contents": [{"Key": unquote_plus(key)} for key in keys],
             "IsTruncated": is_truncated,
             "KeyCount": len(keys),
         }
