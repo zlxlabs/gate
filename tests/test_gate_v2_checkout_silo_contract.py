@@ -1,13 +1,9 @@
 """Domain-specific Required Gate v2 contract tests."""
 from test_gate_v2_contract import (
     CHECKOUT_HELPER_RUN,
-    CLASSIFY_GUARD,
     CLASSIFY_JOB_ID,
     CLASSIFY_SCRIPT,
-    DRAFT_GUARD,
     FORK_GUARD,
-    PR_AUTHOR_HUMAN_GUARD,
-    RUNNER_GUARD,
     DISPOSITION_CHECKOUT_SUBDIR,
     GATE_CHECKOUT_MIRROR_CALL,
     PRIMARY_RESULT_DOMAIN,
@@ -82,10 +78,34 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
     assert checkout["env"]["GATE_CHECKOUT_PATH"] == "_gate-classify-src"
     assert 'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout' in checkout["run"]
-    primary_if = str(raw["jobs"]["primary"].get("if", ""))
-    assert "== 'true'" not in primary_if
-    for guard in (DRAFT_GUARD, FORK_GUARD, RUNNER_GUARD, CLASSIFY_GUARD, PR_AUTHOR_HUMAN_GUARD):
-        assert guard in primary_if, guard
+    # Canonical locks also live in test_gate_v2_primary_contract.py:50 and test_gate_v2_extra_runner_label.py:113.
+    primary_job = raw["jobs"]["primary"]
+    assert primary_job["needs"] == ["classify_pr_paths"]
+    assert "== 'true'" not in primary_job["if"]
+    assert primary_job["if"] == (
+        "${{ github.event.pull_request.draft != true && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "inputs.runner == 'self' && "
+        "needs.classify_pr_paths.outputs.review_expected != 'false' && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"' }}"
+    )
+    assert primary_job["runs-on"] == (
+        "${{ (inputs.runner == 'self' && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"') && "
+        "(inputs.extra_runner_label_review != '' && "
+        "fromJSON(format('[\"self-hosted\",\"linux\",{0}]', toJSON(inputs.extra_runner_label_review))) || "
+        "fromJSON('[\"self-hosted\",\"linux\",\"codex\"]')) || "
+        "fromJSON('[\"ubuntu-latest\"]') }}"
+    )
+
+
 def test_workflow_call_inputs_include_review_exempt_paths():
     _, trigger = _load_workflow()
     assert set(trigger["workflow_call"]["inputs"]) == {

@@ -12,10 +12,13 @@ workflow until they follow @v2 or delete gate-shadow.yml.
 This file also keeps the Required Gate locks that used to be asserted by
 cross-file comparison with the shadow workflow: gate-v2.yml has no
 workflow-level concurrency, does not speak the retired resolved-policy
-snapshot protocol, and its classify_pr_paths job keeps the routing and the
-six outputs. The same facts are locked again in
-tests/test_gate_v2_checkout_silo_contract.py and
-tests/test_gate_v2_quality_reuse.py so one shard cannot drop them unseen.
+snapshot protocol, its classify_pr_paths job keeps the routing and the six
+outputs, and the primary job keeps its needs / if / runs-on. Those facts
+also have authoritative locks in
+tests/test_gate_v2_checkout_silo_contract.py,
+tests/test_gate_v2_primary_contract.py and
+tests/test_gate_v2_extra_runner_label.py, so one shard cannot drop them
+unseen.
 """
 from pathlib import Path
 
@@ -163,6 +166,32 @@ def test_shadow_retirement_preserves_required_gate_classifier_routing_and_output
         "reuse_preflight_result": "${{ steps.quality-reuse-lookup.outputs.reuse_preflight_result || steps.quality-reuse-defaults.outputs.reuse_preflight_result }}",
         "reuse_reason": "${{ steps.quality-reuse-lookup.outputs.reuse_reason || steps.quality-reuse-defaults.outputs.reuse_reason }}",
     }
+
+    # Canonical locks also live in test_gate_v2_primary_contract.py:50 and test_gate_v2_extra_runner_label.py:113.
+    primary_job = required_raw["jobs"]["primary"]
+    assert primary_job["needs"] == ["classify_pr_paths"]
+    assert primary_job["if"] == (
+        "${{ github.event.pull_request.draft != true && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "inputs.runner == 'self' && "
+        "needs.classify_pr_paths.outputs.review_expected != 'false' && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"' }}"
+    )
+    assert primary_job["runs-on"] == (
+        "${{ (inputs.runner == 'self' && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"') && "
+        "(inputs.extra_runner_label_review != '' && "
+        "fromJSON(format('[\"self-hosted\",\"linux\",{0}]', toJSON(inputs.extra_runner_label_review))) || "
+        "fromJSON('[\"self-hosted\",\"linux\",\"codex\"]')) || "
+        "fromJSON('[\"ubuntu-latest\"]') }}"
+    )
 
     steps = required_job["steps"]
     checkout_idx = next(
