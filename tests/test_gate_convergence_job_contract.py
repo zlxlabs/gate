@@ -7,17 +7,27 @@ publishes the advisor's three-value verdict as its own check
 (`gate / convergence`, written by the GitHub Actions platform from the job
 name) for agent-config's resume-stop gate (agent-config#9572).
 
-Two invariants make it safe to add to a workflow every caller pins:
-advisory isolation — the job never enters the `gate` aggregator's `needs`, so
-a red advisor cannot block a merge, and the guard shape — no run for draft /
-fork / hosted / dependabot / invalid author, and none when primary did not
-fail. success ⇔ (entry exit 0 AND first summary line
-`CONVERGENCE-VERDICT converging`); patch_chasing / uncertain / any exception
-is a failure with a grep-able `CONVERGENCE-JOB-ERROR:` reason.
+Three invariants make it safe to add to a workflow every caller pins:
+
+- advisory isolation — the job never enters the `gate` aggregator's `needs`, so
+  a red advisor cannot block a merge (and no job-level `continue-on-error` may
+  mask its own check-run either);
+- the guard shape — no run for draft / fork / hosted / dependabot / invalid
+  author, and none when primary did not fail;
+- immutable input — the verdict is computed from THIS run's head only, handed
+  to the entry as `HEAD_SHA`. The job never reads the PR's live head
+  (`pulls/<pr>`), because that value moves: sampling it before/after the entry
+  leaves windows (a push that reverts, an empty read) in which another head's
+  convergence state would be published under this run's check.
+
+success ⇔ (entry exit 0 AND first summary line `CONVERGENCE-VERDICT
+converging`); patch_chasing / uncertain / any exception is a failure with a
+grep-able `CONVERGENCE-JOB-ERROR:` reason.
 """
 from pathlib import Path
 
 import os
+import re
 import subprocess
 
 import pytest
@@ -34,44 +44,42 @@ PARSED_VERDICTS = {
     "CONVERGENCE-VERDICT patch_chasing": "patch_chasing",
     "CONVERGENCE-VERDICT uncertain": "uncertain",
 }
+# Wall-clock the step keeps after the entry subprocess expires, for reading the
+# summary, printing CONVERGENCE-JOB-ERROR and writing the final
+# CONVERGENCE-RESULT line.
+PARSE_MARGIN_SECONDS = 120
 
 STUB_SOURCE = '''import os
 import sys
+import time
 
 record_path = os.environ.get("FAKE_ENTRY_ARGV_RECORD")
 if record_path:
     with open(record_path, "w", encoding="utf-8") as record:
         record.write(" ".join(sys.argv[1:]))
+env_path = os.environ.get("FAKE_ENTRY_ENV_RECORD")
+if env_path:
+    with open(env_path, "w", encoding="utf-8") as record:
+        for key in ("HEAD_SHA", "PR_NUMBER", "REPOSITORY"):
+            record.write(f"{key}={os.environ.get(key, '')}\\n")
+time.sleep(float(os.environ.get("FAKE_ENTRY_SLEEP", "0")))
 with open(os.environ["GITHUB_STEP_SUMMARY"], "w", encoding="utf-8") as summary:
     summary.write(os.environ.get("FAKE_SUMMARY_TEXT", ""))
 sys.stderr.write(os.environ.get("FAKE_ERROR_TEXT", ""))
 sys.exit(int(os.environ.get("FAKE_ENTRY_EXIT", "0")))
 '''
 
-# The step binds its verdict to the head this run reviewed by reading the PR
-# head through `gh api --jq .head.sha` before AND after the entry. The stub
-# serves the first read from FAKE_GH_HEAD_FIRST and every later read from
-# FAKE_GH_HEAD_LATER so a mid-flight push is reproducible.
+# The job must not bind its verdict to the live PR head. Any
+# `gh api repos/<repo>/pulls/<pr>` read means that regression is back, so the
+# stub records the call and fails loudly instead of serving a head.
 GH_STUB_SOURCE = '''#!/usr/bin/env python3
 import os
 import sys
 
-counter_path = os.environ["FAKE_GH_COUNTER"]
-try:
-    with open(counter_path, encoding="utf-8") as counter:
-        calls = int(counter.read() or "0")
-except FileNotFoundError:
-    calls = 0
-calls += 1
-with open(counter_path, "w", encoding="utf-8") as counter:
-    counter.write(str(calls))
 with open(os.environ["FAKE_GH_ENDPOINTS"], "a", encoding="utf-8") as endpoints:
     endpoints.write(" ".join(sys.argv[1:]) + "\\n")
-if os.environ.get("FAKE_GH_FAIL") == "1":
-    sys.stderr.write("gh: api boom\\n")
-    sys.exit(1)
-key = "FAKE_GH_HEAD_FIRST" if calls == 1 else "FAKE_GH_HEAD_LATER"
-print(os.environ.get(key, os.environ.get("FAKE_GH_HEAD_LATER", "")))
+sys.stderr.write("gh: the convergence job must not read the live PR head\\n")
+sys.exit(1)
 '''
 
 
@@ -137,19 +145,20 @@ def test_convergence_is_advisory_and_never_reddens_the_required_gate():
         assert "convergence" not in set(job.get("needs", [])), name
 
 
-def test_convergence_binds_the_verdict_to_the_reviewed_head():
+def test_convergence_never_reads_the_live_pr_head():
     run = _step()["run"]
-    # both reads come from the PR object's live head, never from the event
-    assert '["gh", "api", f"repos/{repository}/pulls/{pr_number}", "--jq", ".head.sha"]' in run
-    assert run.count("= pr_head_sha(repository, pr_number)") == 2
-    before = run.index("head_before = pr_head_sha")
-    entry = run.index('"scripts/review/review-convergence-advisor"')
-    after = run.index("head_after = pr_head_sha")
-    assert before < entry < after
-    assert "head_before != expected_head" in run
-    assert "head_after and head_after != expected_head" in run
-    assert 'error_reasons.append(f"head_moved stage=before' in run
-    assert 'error_reasons.append(f"head_moved stage=after' in run
+    # feedback correctness-convergence-unbound-pr-head: the fix is to remove the
+    # mutable input, not to sample it more carefully. No PR read, no sampling
+    # bookkeeping, no head consistency verdict of any kind.
+    assert "pulls/" not in run
+    assert '"gh", "api"' not in run
+    for gone in ("head_before", "head_after", "head_moved", "expected_head", "pr_head_sha"):
+        assert gone not in run, gone
+    # the immutable input is this run's head, taken from the event and handed to
+    # the entry explicitly rather than inherited by accident
+    assert 'head_sha = os.environ["HEAD_SHA"]' in run
+    assert 'advisor_env["HEAD_SHA"] = head_sha' in run
+    assert "head={head_sha}" in run
 
 
 def test_convergence_runs_on_the_same_review_lane_as_advisor():
@@ -171,6 +180,7 @@ def test_convergence_step_invokes_the_published_hub_entry():
     assert "CONVERGENCE-JOB-ERROR: reason=" in run
     assert "except Exception" in run
     assert step["env"]["GATE_HUB_DIR"] == "/opt/gate-hub"
+    assert step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert step["env"]["GH_REPO"] == "${{ github.repository }}"
     assert step["env"]["REPOSITORY"] == "${{ github.repository }}"
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
@@ -198,7 +208,7 @@ def _make_gh(tmp_path):
 
 
 def _run_step(tmp_path, *, extra_env, summary, cwd=REPO_ROOT, hub=None,
-              github_expressions=None):
+              github_expressions=None, run_text=None):
     env = dict(os.environ)
     env.pop("GH_REPO", None)
     for key, value in (_step().get("env") or {}).items():
@@ -208,22 +218,19 @@ def _run_step(tmp_path, *, extra_env, summary, cwd=REPO_ROOT, hub=None,
         env[key] = rendered
     env["GATE_HUB_DIR"] = str(hub if hub is not None else _make_hub(tmp_path / "hub"))
     env["GITHUB_STEP_SUMMARY"] = str(summary)
-    env["FAKE_GH_COUNTER"] = str(tmp_path / "gh-calls.txt")
     env["FAKE_GH_ENDPOINTS"] = str(tmp_path / "gh-endpoints.txt")
+    # a `gh` that fails if it is ever invoked: the job must never read the PR
     env["PATH"] = f"{_make_gh(tmp_path)}:{os.environ['PATH']}"
-    # stable-head default: a test must opt in to a moved head
-    env.setdefault("FAKE_GH_HEAD_FIRST", HEAD_SHA)
-    env.setdefault("FAKE_GH_HEAD_LATER", HEAD_SHA)
     env.update(extra_env)
+    script = _step()["run"] if run_text is None else run_text
     return subprocess.run(
-        ["bash", "-c", _step()["run"]], cwd=cwd, env=env,
+        ["bash", "-c", script], cwd=cwd, env=env,
         capture_output=True, text=True, check=False,
     )
 
 
 def _run_convergence(tmp_path, *, summary_text=None, exit_code=0, error_text="",
-                     cwd=REPO_ROOT, hub=None, head_first=HEAD_SHA,
-                     head_later=HEAD_SHA, gh_fail=False):
+                     cwd=REPO_ROOT, hub=None):
     summary = tmp_path / "summary.md"
     proc = _run_step(
         tmp_path,
@@ -231,9 +238,6 @@ def _run_convergence(tmp_path, *, summary_text=None, exit_code=0, error_text="",
             "FAKE_SUMMARY_TEXT": summary_text or "",
             "FAKE_ENTRY_EXIT": str(exit_code),
             "FAKE_ERROR_TEXT": error_text,
-            "FAKE_GH_HEAD_FIRST": head_first,
-            "FAKE_GH_HEAD_LATER": head_later,
-            "FAKE_GH_FAIL": "1" if gh_fail else "0",
             "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
             "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
         },
@@ -377,78 +381,91 @@ def test_convergence_job_never_lets_error_lines_inject_workflow_commands(tmp_pat
     assert "REVIEW-CONVERGENCE-ERROR: pwned%0A::error::annotation" in summary
 
 
-def _run_with_argv_record(tmp_path, **kwargs):
+def test_convergence_job_hands_the_run_head_to_the_entry_and_reads_no_pr_head(
+    tmp_path,
+):
+    """The verdict input is HEAD_SHA; the live PR head is never consulted.
+
+    A stuck `gh` on PATH stands in for both failure modes of the removed
+    sampling: if the job still read `pulls/<pr>`, this run would end in
+    verdict=error (and the entry would never be reached).
+    """
     argv_record = tmp_path / "argv.txt"
+    env_record = tmp_path / "entry-env.txt"
     summary = tmp_path / "summary.md"
     proc = _run_step(
         tmp_path,
         extra_env={
-            "FAKE_SUMMARY_TEXT": kwargs.get("summary_text") or "",
+            "FAKE_SUMMARY_TEXT": "CONVERGENCE-VERDICT converging\n",
             "FAKE_ENTRY_EXIT": "0",
             "FAKE_ERROR_TEXT": "",
             "FAKE_ENTRY_ARGV_RECORD": str(argv_record),
-            "FAKE_GH_HEAD_FIRST": kwargs.get("head_first", HEAD_SHA),
-            "FAKE_GH_HEAD_LATER": kwargs.get("head_later", HEAD_SHA),
-            "FAKE_GH_FAIL": "1" if kwargs.get("gh_fail") else "0",
+            "FAKE_ENTRY_ENV_RECORD": str(env_record),
             "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
             "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
         },
         summary=summary,
     )
-    return (
-        proc,
-        summary.read_text(encoding="utf-8"),
-        argv_record,
-        tmp_path / "gh-endpoints.txt",
-    )
-
-
-def test_convergence_job_refuses_to_run_when_the_head_already_moved(tmp_path):
-    proc, summary, argv_record, endpoints = _run_with_argv_record(
-        tmp_path,
-        summary_text="CONVERGENCE-VERDICT converging\n",
-        head_first="f" * 40,
-    )
-    assert proc.returncode != 0
-    # the entry is never invoked for a head this run did not review
-    assert not argv_record.exists()
-    assert (
-        f"CONVERGENCE-JOB-ERROR: reason=head_moved stage=before actual={'f' * 40} "
-        f"expected={HEAD_SHA}" in summary
-    )
-    last_line = summary.strip().splitlines()[-1]
-    assert last_line == f"CONVERGENCE-RESULT verdict=error exit=1 head={HEAD_SHA}"
-    assert "CONVERGENCE-RESULT verdict=converging" not in summary
-    # exactly one PR read: the pre-flight bind, then abort
-    assert endpoints.read_text(encoding="utf-8").strip().splitlines() == [
-        f"api repos/zlxlabs/caller/pulls/42 --jq .head.sha"
-    ]
-
-
-def test_convergence_job_fails_when_the_head_moves_while_the_entry_runs(tmp_path):
-    proc, summary, argv_record, endpoints = _run_with_argv_record(
-        tmp_path,
-        summary_text="CONVERGENCE-VERDICT converging\n",
-        head_later="f" * 40,
-    )
-    assert proc.returncode != 0
+    assert proc.returncode == 0, proc.stdout + proc.stderr
     assert argv_record.read_text(encoding="utf-8") == "42"
-    # converging was observed, but it belongs to a head this run did not get
-    # the check for: the published result must not be converging
-    assert "CONVERGENCE-VERDICT converging" in summary
-    assert (
-        f"CONVERGENCE-JOB-ERROR: reason=head_moved stage=after actual={'f' * 40} "
-        f"expected={HEAD_SHA}" in summary
+    # the entry sees this run's head, verbatim, plus the repo/PR it must analyse
+    assert env_record.read_text(encoding="utf-8").splitlines() == [
+        f"HEAD_SHA={HEAD_SHA}",
+        "PR_NUMBER=42",
+        "REPOSITORY=zlxlabs/caller",
+    ]
+    # ... and the PR object was never fetched: the mutable value is gone
+    assert not (tmp_path / "gh-endpoints.txt").exists()
+    last_line = summary.read_text(encoding="utf-8").strip().splitlines()[-1]
+    assert last_line == (
+        f"CONVERGENCE-RESULT verdict=converging exit=0 head={HEAD_SHA}"
     )
-    last_line = summary.strip().splitlines()[-1]
-    assert last_line == f"CONVERGENCE-RESULT verdict=error exit=0 head={HEAD_SHA}"
-    assert len(endpoints.read_text(encoding="utf-8").strip().splitlines()) == 2
 
 
-def test_convergence_job_fails_when_the_head_read_fails(tmp_path):
-    proc, summary, argv_record, _ = _run_with_argv_record(tmp_path, gh_fail=True)
+def test_convergence_job_reports_a_hung_entry_within_the_timeout_budget(tmp_path):
+    job = _job()
+    run = _step()["run"]
+    # feedback reliability-convergence-timeout-budget: the entry timeout plus the
+    # parse/error margin has to fit inside the job's own timeout, or a hung entry
+    # ends as a bare platform job timeout with no CONVERGENCE-JOB-ERROR and no
+    # final CONVERGENCE-RESULT line.
+    match = re.search(r"ENTRY_TIMEOUT_SECONDS = (\d+)", run)
+    assert match, "the entry timeout must stay a named, greppable budget"
+    timeout_seconds = int(match.group(1))
+    assert timeout_seconds + PARSE_MARGIN_SECONDS < job["timeout-minutes"] * 60
+    assert "timeout=ENTRY_TIMEOUT_SECONDS" in run
+    # shrink the budget so the timeout path is observable in a test run: the
+    # substitution only rewrites the number, the code path stays the shipped one
+    shrunk = run.replace(
+        f"ENTRY_TIMEOUT_SECONDS = {timeout_seconds}", "ENTRY_TIMEOUT_SECONDS = 1",
+    )
+    assert shrunk != run
+    argv_record = tmp_path / "argv.txt"
+    summary = tmp_path / "summary.md"
+    proc = _run_step(
+        tmp_path,
+        extra_env={
+            "FAKE_ENTRY_ARGV_RECORD": str(argv_record),
+            "FAKE_ENTRY_SLEEP": "10",
+            "FAKE_ENTRY_EXIT": "0",
+            "FAKE_ERROR_TEXT": "",
+            "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
+            "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
+        },
+        summary=summary,
+        run_text=shrunk,
+    )
     assert proc.returncode != 0
-    assert not argv_record.exists()
+    # the entry did run — a hang is not resolved by skipping it
+    assert argv_record.read_text(encoding="utf-8") == "42"
+    text = summary.read_text(encoding="utf-8")
     assert (
-        "CONVERGENCE-JOB-ERROR: reason=advisor_failed type=CalledProcessError"
-    ) in summary
+        "CONVERGENCE-JOB-ERROR: reason=advisor_failed type=TimeoutExpired"
+    ) in text
+    assert (
+        "CONVERGENCE-JOB-ERROR: reason=advisor_failed type=TimeoutExpired"
+    ) in proc.stdout
+    # the last line still lands, so the check-run carries a reason
+    assert text.strip().splitlines()[-1] == (
+        f"CONVERGENCE-RESULT verdict=error exit=1 head={HEAD_SHA}"
+    )

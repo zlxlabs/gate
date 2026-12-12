@@ -2599,6 +2599,10 @@ jobs:
     # 错误行输出），只换入口与首行判据：仅当入口退出 0 且其 summary 首行为
     # CONVERGENCE-VERDICT converging 时 success；patch_chasing / uncertain /
     # 异常 / 首行无法解析一律 failure。
+    # 输入不可变：结论只由本次 run 的 head 决定。该 sha 经环境变量 HEAD_SHA 交给
+    # 入口，入口只分析这个 sha 的 diff 与它之前的主审历史；本 job **不读** PR 当前
+    # head（`pulls/<pr>`）、也不做任何 head 一致性判断——PR 当前 head 随时可变，前后
+    # 采样都有窗口（变化后恢复、读取为空），采样本身正是「补丁追逐」的来源。
     # 只依赖 primary：if 里引用的 needs.* 都是直接依赖（needs 上下文不暴露
     # 间接依赖）；review_expected 等 classify 守卫由 primary 自身承担——
     # primary 能跑并失败，说明那些守卫当时已通过。
@@ -2629,70 +2633,56 @@ jobs:
           import tempfile
           from pathlib import Path
 
+          # 入口子进程超时 + 解析/错误行输出的余量必须小于 job 的 timeout-minutes
+          # （20min=1200s）：入口挂死时本 step 仍能打印 CONVERGENCE-JOB-ERROR 与
+          # 末行 CONVERGENCE-RESULT，check-run 不会只剩 GitHub 的「job 超时」。
+          ENTRY_TIMEOUT_SECONDS = 1020
+
           verdict = "error"
           exit_code = "1"
           entry_ran = False
-          head_before = ""
-          head_after = ""
-          expected_head = os.environ["HEAD_SHA"]
+          head_sha = os.environ["HEAD_SHA"]
           advisor_summary_text = ""
           advisor_error_lines = []
           error_reasons = []
 
-          def pr_head_sha(repository, pr_number):
-              completed = subprocess.run(
-                  ["gh", "api", f"repos/{repository}/pulls/{pr_number}", "--jq", ".head.sha"],
-                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90,
-                  check=True,
-              )
-              return completed.stdout.strip()
-
           try:
               hub_dir = Path(sys.argv[1])
               pr_number = os.environ["PR_NUMBER"]
-              repository = os.environ["REPOSITORY"]
-              # Bind the verdict to the head THIS run reviewed: the entry reads
-              # the live PR, so a push mid-flight would otherwise publish another
-              # head's convergence state under this run's check.
-              head_before = pr_head_sha(repository, pr_number)
-              if head_before == expected_head:
-                  with tempfile.TemporaryDirectory(prefix="convergence-") as temp_dir:
-                      advisor_summary = Path(temp_dir) / "summary.md"
-                      advisor_env = os.environ.copy()
-                      advisor_env["GITHUB_STEP_SUMMARY"] = str(advisor_summary)
-                      completed = subprocess.run(
-                          ["python3", str(hub_dir / "scripts/review/review-convergence-advisor"), pr_number],
-                          env=advisor_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                          text=True, timeout=1020,
-                      )
-                      entry_ran = True
-                      exit_code = str(completed.returncode)
-                      advisor_error_lines = [
-                          line[:500]
-                          for line in completed.stderr.splitlines()
-                          if line.startswith(("CONVERGENCE-", "REVIEW-CONVERGENCE-"))
-                      ][:6]
-                      advisor_summary_text = advisor_summary.read_text(encoding="utf-8")
-                  first_line = (
-                      advisor_summary_text.splitlines()[0]
-                      if advisor_summary_text.splitlines() else ""
+              with tempfile.TemporaryDirectory(prefix="convergence-") as temp_dir:
+                  advisor_summary = Path(temp_dir) / "summary.md"
+                  advisor_env = os.environ.copy()
+                  advisor_env["GITHUB_STEP_SUMMARY"] = str(advisor_summary)
+                  # 唯一输入是本次 run 的不可变 head。绝不采样 PR 当前 head：
+                  # 那个值随时可变，按它判定会把别的 head 的收敛状态冒充成本 run
+                  # 的结论（变化后恢复、读取为空等窗口无法用采样消除）。
+                  advisor_env["HEAD_SHA"] = head_sha
+                  completed = subprocess.run(
+                      ["python3", str(hub_dir / "scripts/review/review-convergence-advisor"), pr_number],
+                      env=advisor_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                      text=True, timeout=ENTRY_TIMEOUT_SECONDS,
                   )
-                  match = re.fullmatch(
-                      r"CONVERGENCE-VERDICT (converging|patch_chasing|uncertain)", first_line
-                  )
-                  if match is None:
-                      raise ValueError("review_convergence_advisor_summary_invalid")
-                  verdict = match.group(1)
-                  head_after = pr_head_sha(repository, pr_number)
+                  entry_ran = True
+                  exit_code = str(completed.returncode)
+                  advisor_error_lines = [
+                      line[:500]
+                      for line in completed.stderr.splitlines()
+                      if line.startswith(("CONVERGENCE-", "REVIEW-CONVERGENCE-"))
+                  ][:6]
+                  advisor_summary_text = advisor_summary.read_text(encoding="utf-8")
+              first_line = (
+                  advisor_summary_text.splitlines()[0]
+                  if advisor_summary_text.splitlines() else ""
+              )
+              match = re.fullmatch(
+                  r"CONVERGENCE-VERDICT (converging|patch_chasing|uncertain)", first_line
+              )
+              if match is None:
+                  raise ValueError("review_convergence_advisor_summary_invalid")
+              verdict = match.group(1)
           except Exception as exc:
               verdict = "error"
               error_reasons.append(f"advisor_failed type={type(exc).__name__}")
-          if head_before != expected_head:
-              verdict = "error"
-              error_reasons.append(f"head_moved stage=before actual={head_before} expected={expected_head}")
-          elif head_after and head_after != expected_head:
-              verdict = "error"
-              error_reasons.append(f"head_moved stage=after actual={head_after} expected={expected_head}")
           if verdict not in ("error", "converging"):
               error_reasons.append(f"verdict_not_converging verdict={verdict}")
           if entry_ran and exit_code != "0":
@@ -2702,7 +2692,7 @@ jobs:
           # Untrusted summary lines get a fixed prefix and have %, CR and LF
           # stripped so the runner cannot parse them as a workflow command.
           result_line = (
-              f"CONVERGENCE-RESULT verdict={verdict} exit={exit_code} head={os.environ['HEAD_SHA']}"
+              f"CONVERGENCE-RESULT verdict={verdict} exit={exit_code} head={head_sha}"
           )
           for line in advisor_error_lines:
               sanitized = line.replace("%", "").replace("\r", "").replace("\n", "")
