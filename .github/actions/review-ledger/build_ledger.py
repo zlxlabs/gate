@@ -27,7 +27,6 @@ _ARB = _importlib_util.module_from_spec(_ARB_SPEC)
 _ARB_SPEC.loader.exec_module(_ARB)
 validate_arbiter_release = _ARB.validate_arbiter_release
 
-
 DISPOSITION_STATUSES = frozenset({"success", "failure"})
 PRIMARY_STATUS_BY_VERDICT = {
     "pass": "pass", "fail": "fail", "unavailable": "unavailable",
@@ -84,7 +83,6 @@ _RELATION_VALUES = frozenset({"new", "repeat", "conflict"})
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 LEDGER_ENTRY_FIELDS = LEDGER_ENTRY_REQUIRED_FIELDS + LEDGER_ENTRY_OPTIONAL_FIELDS
 
-
 def _compact_attempts(audit: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Keep a stable, ledger-friendly hop summary (no tokens blobs)."""
     if not audit:
@@ -110,7 +108,6 @@ def _compact_attempts(audit: dict[str, Any] | None) -> list[dict[str, Any]]:
         compact.append(compact_attempt)
     return compact
 
-
 def _require_finite_nonnegative(value: Any, field: str) -> None:
     if value is None:
         return
@@ -121,7 +118,6 @@ def _require_finite_nonnegative(value: Any, field: str) -> None:
         valid = False
     if not valid:
         raise ValueError(f"canonical primary {field} must be finite and non-negative or null")
-
 
 def _review_summary(
     audit: dict[str, Any] | None, fallback_status: str, preflight: dict[str, Any] | None = None,
@@ -222,7 +218,6 @@ def _review_summary(
         "attempts": attempts,
         "failover": failover,
     }
-
 
 def _primary_identity(
     audit: dict[str, Any] | None, *, repository: str, pr_number: int,
@@ -435,7 +430,6 @@ def _primary_identity(
                 raise ValueError("canonical primary waiver has invalid shape")
     return {field: audit[field] for field in PRIMARY_IDENTITY_FIELDS if field in audit}
 
-
 def empty_disposition_receipt_audit() -> dict[str, Any]:
     """Empty schema-2 receipt block for a run without recorded claims."""
     return {
@@ -447,10 +441,8 @@ def empty_disposition_receipt_audit() -> dict[str, Any]:
         "fail_closed": False,
     }
 
-
 def _strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
 
 def load_gate_terminal_envelope(path: Path) -> dict[str, Any]:
     """Read the same-run gate-terminal artifact; missing or corrupt is fail-loud."""
@@ -465,7 +457,6 @@ def load_gate_terminal_envelope(path: Path) -> dict[str, Any]:
     if payload.get("schema_version") != 1 or payload.get("kind") != "gate_terminal":
         raise ValueError("gate terminal artifact has an unsupported schema")
     return payload
-
 
 def validate_disposition_receipt_audit(block: Any) -> dict[str, Any]:
     """Validate submitter claims and retain legacy schema-2 fields."""
@@ -595,7 +586,6 @@ def validate_disposition_receipt_audit(block: Any) -> dict[str, Any]:
             raise ValueError("disposition_receipt_consumption.remaining_p1_ids must be non-empty text values")
         result["remaining_p1_ids"] = list(remaining)
     return result
-
 
 def _validate_finding_relation(block: Any) -> dict[str, Any]:
     if not isinstance(block, dict) or block.get("schema_version") != 1:
@@ -891,9 +881,19 @@ def build_live_review_record(
     return record
 
 
+def _json_text(value: Any, **kwargs: Any) -> str:
+    """UTF-8 JSON. Raw non-ASCII stays; lone surrogates fall back to \\u escapes."""
+    try:
+        text = json.dumps(value, ensure_ascii=False, **kwargs)
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(value, ensure_ascii=True, **kwargs)
+    return text
+
+
 def write_ledger(path: Path, entry: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(_json_text(entry, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def primary_record_consistency_warning(
@@ -1054,7 +1054,7 @@ def main() -> int:
         write_ledger(args.record_output, build_live_review_record(
             entry, repository_id=args.expected_repository_id, terminal_envelope=terminal,
         ))
-    print(json.dumps(entry, ensure_ascii=False))
+    print(_json_text(entry))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         _append_summary(entry, os.environ["GITHUB_STEP_SUMMARY"])
     return 0

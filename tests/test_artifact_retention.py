@@ -20,9 +20,10 @@ RETENTION_COMMENT_RE = re.compile(r"# retention:\s+(\d+)\s+—")
 EXPECTED_DAYS = {
     "gate-v2.yml": 14,
     "gate-v2-disposition.yml": 1,
-    "gate-shadow-v2.yml": 1,
     "red-on-base.yml": 3,
 }
+# gate-shadow-v2.yml is a retired zero-slot shell and uploads nothing.
+RETIRED_NO_UPLOAD = ("gate-shadow-v2.yml",)
 
 
 def _upload_steps(raw: dict):
@@ -30,6 +31,15 @@ def _upload_steps(raw: dict):
         for step in job.get("steps") or []:
             if str(step.get("uses") or "").startswith(UPLOAD_PREFIX):
                 yield step
+
+
+def test_retired_shadow_shell_uploads_nothing():
+    for name in RETIRED_NO_UPLOAD:
+        path = WORKFLOWS / name
+        text = path.read_text(encoding="utf-8")
+        raw = yaml.safe_load(text)
+        assert list(_upload_steps(raw)) == []
+        assert "actions/upload-artifact@" not in text
 
 
 def test_listed_workflow_upload_retention_matches_consumer():

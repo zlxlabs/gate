@@ -137,12 +137,34 @@ def deferred_release_allowed(
 ) -> bool:
     """v1 blocking matrix: deferred releases only a must_respond finding.
 
-    Stable-key receipts bind finding_id to the canonical stable key, so the
-    id is first resolved back to the audit finding id via the stable-key
-    matches. Legacy audits (gate_actions=None) stay rejected.
+    A v3 receipt carries ``finding_key`` as the binding target and a human
+    ``finding_id`` that may drift across same-head reruns. Resolve the
+    current finding from the stable key (narrowed by id only when the key
+    matches more than one), then read that finding's gate_action. Zero
+    matches and more than one match are not a gate_action decision: return
+    True so validate_disposition_receipt can emit finding_not_current_p1 or
+    finding_key_ambiguous. The receipt finding_id is never used as a
+    gate_action lookup once a finding_key is present.
+
+    A receipt with no finding_key is the legacy shape: look the id up
+    directly, then fall back to treating that id as a canonical key. Legacy
+    audits pass gate_actions=None and stay rejected. An empty mapping is a
+    real v1 matrix with nothing coverable, not a legacy audit.
     """
-    if not gate_actions:
+    if gate_actions is None:
         return False
+    finding_key = getattr(receipt, "finding_key", "") or ""
+    if finding_key:
+        # Same narrowing rule as convergence_contract.narrow_stable_key_matches_by_id.
+        # Inlined: that module loads this file, so importing it would cycle.
+        matches = stable_primary_matches(finding_key, primary, gate_actions)
+        if len(matches) > 1:
+            id_matches = [match for match in matches if match[0] == receipt.finding_id]
+            if len(id_matches) == 1:
+                matches = id_matches
+        if len(matches) != 1:
+            return True
+        return gate_actions.get(matches[0][0]) == "must_respond"
     action = gate_actions.get(receipt.finding_id)
     if action is None and receipt.finding_id:
         for match_id, _record in stable_primary_matches(receipt.finding_id, primary, gate_actions):

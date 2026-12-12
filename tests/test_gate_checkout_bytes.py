@@ -12,7 +12,6 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = {
     "gate-v2": REPO_ROOT / ".github/workflows/gate-v2.yml",
-    "gate-shadow-v2": REPO_ROOT / ".github/workflows/gate-shadow-v2.yml",
 }
 BEFORE_STEP = "Record network bytes before checkout"
 AFTER_STEP = "Record network bytes after checkout"
@@ -33,8 +32,8 @@ def _checkouts():
 def test_every_checkout_is_bracketed_by_fail_open_measurements():
     checkouts = _checkouts()
     # gate-v2: quality / primary / sol_async (review 槽) / reply_arbiter_shadow /
-    # reply_arbiter_enforce, gate-shadow-v2: classify_pr_paths / shadow。
-    assert len(checkouts) == 7
+    # reply_arbiter_enforce. gate-shadow-v2 is a retired zero-slot shell.
+    assert len(checkouts) == 5
     sequences = {}
     for workflow_name, job_id, steps, index, checkout in checkouts:
         key = (workflow_name, job_id)

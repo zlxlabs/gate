@@ -1,9 +1,9 @@
 """Domain-specific Required Gate v2 contract tests."""
 from test_gate_v2_contract import (
     CHECKOUT_HELPER_RUN,
-    CLASSIFY_GUARD,
     CLASSIFY_JOB_ID,
     CLASSIFY_SCRIPT,
+    FORK_GUARD,
     DISPOSITION_CHECKOUT_SUBDIR,
     GATE_CHECKOUT_MIRROR_CALL,
     PRIMARY_RESULT_DOMAIN,
@@ -44,7 +44,14 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert job.get("if") == "always()"
     assert "needs" not in job
     assert job["runs-on"] == raw["jobs"]["gate"]["runs-on"]
-    assert job["outputs"]["review_expected"] == "${{ steps.classify.outputs.review_expected }}"
+    assert job["outputs"] == {
+        "review_expected": "${{ steps.classify.outputs.review_expected }}",
+        "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
+        "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",
+        "reuse_caller_checks": "${{ steps.quality-reuse-lookup.outputs.reuse_caller_checks || steps.quality-reuse-defaults.outputs.reuse_caller_checks }}",
+        "reuse_preflight_result": "${{ steps.quality-reuse-lookup.outputs.reuse_preflight_result || steps.quality-reuse-defaults.outputs.reuse_preflight_result }}",
+        "reuse_reason": "${{ steps.quality-reuse-lookup.outputs.reuse_reason || steps.quality-reuse-defaults.outputs.reuse_reason }}",
+    }
     step = next(s for s in job["steps"] if s.get("id") == "classify")
     run = step["run"]
     assert CLASSIFY_SCRIPT in run
@@ -53,12 +60,52 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert "exit 0" in run
     assert "compare/" in run
     assert "pulls/" not in run
-    assert step["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
-    assert step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
-    assert step["env"]["REVIEW_EXEMPT_PATHS"] == "${{ inputs.review_exempt_paths }}"
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "REVIEW_EXEMPT_PATHS": "${{ inputs.review_exempt_paths }}",
+    }
     assert "${{ inputs.review_exempt_paths }}" not in run
-    assert "== 'true'" not in str(raw["jobs"]["primary"].get("if", ""))
-    assert CLASSIFY_GUARD in str(raw["jobs"]["primary"].get("if", ""))
+    assert FORK_GUARD in job["runs-on"]
+    assert "ubuntu-latest" in job["runs-on"]
+    checkout = next(
+        s for s in job["steps"]
+        if s.get("name") == "Checkout classify script at this workflow's own commit"
+    )
+    assert checkout["env"]["GATE_CHECKOUT_REPOSITORY"] == "${{ job.workflow_repository }}"
+    assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
+    assert checkout["env"]["GATE_CHECKOUT_PATH"] == "_gate-classify-src"
+    assert 'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout' in checkout["run"]
+    # Canonical locks also live in test_gate_v2_primary_contract.py:50 and test_gate_v2_extra_runner_label.py:113.
+    primary_job = raw["jobs"]["primary"]
+    assert primary_job["needs"] == ["classify_pr_paths"]
+    assert "== 'true'" not in primary_job["if"]
+    assert primary_job["if"] == (
+        "${{ github.event.pull_request.draft != true && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "inputs.runner == 'self' && "
+        "needs.classify_pr_paths.outputs.review_expected != 'false' && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"' }}"
+    )
+    assert primary_job["runs-on"] == (
+        "${{ (inputs.runner == 'self' && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"') && "
+        "(inputs.extra_runner_label_review != '' && "
+        "fromJSON(format('[\"self-hosted\",\"linux\",{0}]', toJSON(inputs.extra_runner_label_review))) || "
+        "fromJSON('[\"self-hosted\",\"linux\",\"codex\"]')) || "
+        "fromJSON('[\"ubuntu-latest\"]') }}"
+    )
+
+
 def test_workflow_call_inputs_include_review_exempt_paths():
     _, trigger = _load_workflow()
     assert set(trigger["workflow_call"]["inputs"]) == {
@@ -182,6 +229,9 @@ def test_classify_listing_failure_does_not_output_false(tmp_path):
 def test_required_v2_has_no_workflow_level_concurrency():
     raw, _ = _load_workflow()
     assert "concurrency" not in raw
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "--require-resolved-policy" not in text
+    assert "REVIEW_RESOLVED_POLICY_JSON" not in text
 def test_gate_panel_writer_lock_remains_cancel_false():
     raw, _ = _load_workflow()
     # Byte-exact contract with base: the full mapping (complete group literal

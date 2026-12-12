@@ -31,7 +31,6 @@ from scripts import gate_source
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github/workflows/gate-v2.yml"
-SHADOW_WORKFLOW = REPO_ROOT / ".github/workflows/gate-shadow-v2.yml"
 DISPOSITION_WORKFLOW = REPO_ROOT / ".github/workflows/gate-v2-disposition.yml"
 BOUNDED_RETRY = REPO_ROOT / "scripts/gate_bounded_retry.py"
 PREFLIGHT = REPO_ROOT / ".github/actions/pr-size-preflight/preflight.py"
@@ -336,9 +335,7 @@ def _run_bash(script: str, env: dict[str, str], *extra_env_script: str) -> subpr
 
 
 def _script(name: str, workflow: str = "gate-v2") -> str:
-    raw = yaml.safe_load(
-        (WORKFLOW if workflow == "gate-v2" else SHADOW_WORKFLOW).read_text(encoding="utf-8")
-    )
+    raw = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     return raw["env"][name]
 
 
@@ -1455,16 +1452,12 @@ def _client_call_block(script: str) -> list[str]:
     return [line.strip() for line in lines[start:end + 1]]
 
 
-def test_shadow_and_disposition_share_the_same_declaration_scripts(source_host):
+def test_disposition_shares_the_gate_v2_declaration_scripts(source_host):
     gate = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["env"]
-    shadow = yaml.safe_load(SHADOW_WORKFLOW.read_text(encoding="utf-8"))["env"]
     disposition = yaml.safe_load(DISPOSITION_WORKFLOW.read_text(encoding="utf-8"))["env"]
-    for name in ("GATE_SOURCE_DECIDE_SCRIPT", "GATE_SOURCE_PREPARE_SCRIPT"):
-        assert shadow[name] == gate[name]
-    for name in ("GATE_SOURCE_DECIDE_SCRIPT", "GATE_SOURCE_BOOTSTRAP_SCRIPT"):
-        assert shadow[name] == gate[name]
-    # gate-v2-disposition.yml is outside W3c's scope, so its bootstrap still
-    # inlines the client call while gate-v2 / gate-shadow-v2 call the shared
+    # gate-shadow-v2.yml is a retired zero-slot shell and no longer carries
+    # these scripts. gate-v2-disposition.yml is outside W3c's scope, so its
+    # bootstrap still inlines the client call while gate-v2 calls the shared
     # fragment.  The lock therefore moved from the whole bootstrap to the call
     # itself: same bytes, same reply verdict, no second implementation.
     assert disposition["GATE_SOURCE_DECIDE_SCRIPT"] == gate["GATE_SOURCE_DECIDE_SCRIPT"]
