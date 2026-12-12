@@ -436,7 +436,7 @@ class S3Client:
         truncated = _xml_local_texts(root, "IsTruncated")
         is_truncated = bool(truncated) and truncated[0].strip().lower() == "true"
         tokens = _xml_local_texts(root, "NextContinuationToken")
-        encoding_types = [t.strip() for t in _xml_local_texts(root, "EncodingType") if t.strip()]
+        encoding_types = [t.strip() for t in _xml_local_texts(root, "EncodingType")]
         if encoding_types not in ([], ["url"]):
             raise S3Error(f"unsupported ListObjectsV2 EncodingType: {encoding_types!r}")
         # Production Silo is MinIO: <EncodingType>url</EncodingType> = Go url.QueryEscape form encoding (space '+', '+' '%2B', '%' '%25'), decoded with unquote_plus.

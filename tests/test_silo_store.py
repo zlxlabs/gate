@@ -1724,3 +1724,49 @@ def test_list_with_unknown_encoding_type_fails_closed(monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_list_empty_encoding_type_fails_closed_while_absent_and_url_stay_distinct(monkeypatch):
+    """An empty <EncodingType> element must raise S3Error; only an absent element
+    keeps keys verbatim, while <EncodingType>url</EncodingType> uses unquote_plus."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        for empty_tag in (
+            "<EncodingType></EncodingType>",
+            "<EncodingType/>",
+            "<EncodingType>   </EncodingType>",
+        ):
+            server.list_body_override = (
+                '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                f"{empty_tag}"
+                "<IsTruncated>false</IsTruncated>"
+                "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+                "</ListBucketResult>"
+            ).encode()
+            with pytest.raises(store.S3Error) as caught:
+                client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+            assert "unsupported ListObjectsV2 EncodingType" in str(caught.value)
+            assert "['']" in str(caught.value)
+
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        absent = client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert [item["Key"] for item in absent["Contents"]] == ["notes/a+b%2B.json"]
+
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<EncodingType>url</EncodingType>"
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        encoded = client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert [item["Key"] for item in encoded["Contents"]] == ["notes/a b+.json"]
+    finally:
+        server.shutdown()
+        server.server_close()

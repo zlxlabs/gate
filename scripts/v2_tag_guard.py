@@ -41,17 +41,17 @@ def _breaker_file_state(hold_file: str | Path) -> tuple[bool, str]:
 
 
 def evaluate_advance(
-    enabled: str, hold_file: str | Path = HOLD_FILE
+    enabled: str, *, hold_file: str | Path = HOLD_FILE
 ) -> tuple[bool, str]:
     if enabled != "true":
         return False, "v2 tag sync disabled; set V2_TAG_SYNC_ENABLED=true after migration"
     return _breaker_file_state(hold_file)
 
 
-def should_advance(enabled: str, hold_file: str | Path = HOLD_FILE) -> bool:
+def should_advance(enabled: str, *, hold_file: str | Path = HOLD_FILE) -> bool:
     """Return whether this run is allowed to advance the moving tag."""
 
-    allowed, _ = evaluate_advance(enabled, hold_file)
+    allowed, _ = evaluate_advance(enabled, hold_file=hold_file)
     return allowed
 
 
@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enabled", required=True)
     parser.add_argument("--hold-file", default=HOLD_FILE)
     args = parser.parse_args(argv)
-    allowed, message = evaluate_advance(args.enabled, args.hold_file)
+    allowed, message = evaluate_advance(args.enabled, hold_file=args.hold_file)
     print(message)
     return 0 if allowed else 1
 
