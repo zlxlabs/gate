@@ -143,6 +143,18 @@ def _release_item(
     }
 
 
+# Callers that omit ``tier`` stay on the strictest policy: only must_respond
+# overturns release. personal/internal may also release a block; saas stays
+# must_respond-only (locked 2026-12-12, gate-hub#3057).
+_BLOCK_RELEASE_TIERS = frozenset({"personal", "internal"})
+
+
+def _releasable_gate_actions(tier: str | None) -> frozenset[str]:
+    if tier in _BLOCK_RELEASE_TIERS:
+        return frozenset({"must_respond", "block"})
+    return frozenset({"must_respond"})
+
+
 def consume_arbiter_release(
     *,
     payload_b64: str,
@@ -153,6 +165,7 @@ def consume_arbiter_release(
     identity: Any,
     repository: str,
     audit_source_attempt: int | None,
+    tier: str | None = None,
 ) -> dict[str, Any] | None:
     """Fail-closed consumer of one ``arbiter-audit/v1`` job output.
 
@@ -205,7 +218,7 @@ def consume_arbiter_release(
             reason = "finding_not_in_audit"
         elif len(matches) != 1:
             reason = "finding_id_not_unique"
-        elif matches[0].get("gate_action") != "must_respond":
+        elif matches[0].get("gate_action") not in _releasable_gate_actions(tier):
             reason = "not_must_respond"
         elif not _release_text(decision.get("author_reply_digest")) or _SHA256_RE.fullmatch(decision["author_reply_digest"]) is None:
             reason = "author_reply_digest_missing"
