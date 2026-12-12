@@ -453,7 +453,7 @@ def _append_summary(result: dict[str, Any], path: str) -> None:
     if excluded_files:
         summary_text += "- Excluded files:\n"
         for item in excluded_files:
-            path_value = json.dumps(item["path"], ensure_ascii=False)
+            path_value = json.dumps(item["path"], ensure_ascii=True)
             summary_text += f"  - {path_value} — rule `{item['rule']}`, raw patch {item['raw_lines']} lines\n"
     else:
         summary_text += "- Excluded files: none\n"
@@ -467,7 +467,7 @@ def _append_action_outputs(result: dict[str, Any], path: str) -> None:
         output.write(f"preflight-result={result['preflight_result']}\n")
         output.write(
             "excluded-files="
-            + json.dumps(result["excluded_files"], ensure_ascii=False, separators=(",", ":"))
+            + json.dumps(result["excluded_files"], ensure_ascii=True, separators=(",", ":"))
             + "\n"
         )
 
@@ -530,8 +530,10 @@ def main() -> int:
         "measured_at": datetime.now(timezone.utc).isoformat(),
     })
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-    print(json.dumps(result, ensure_ascii=False))
+    # ensure_ascii keeps surrogate-escaped non-UTF-8 paths (measure decodes
+    # git path bytes with surrogateescape) inside legal UTF-8 JSON.
+    args.output.write_text(json.dumps(result, ensure_ascii=True, indent=2) + "\n")
+    print(json.dumps(result, ensure_ascii=True))
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         _append_summary(result, os.environ["GITHUB_STEP_SUMMARY"])
     if os.environ.get("GITHUB_OUTPUT"):

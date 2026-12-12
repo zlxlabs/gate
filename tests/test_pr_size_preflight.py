@@ -295,6 +295,82 @@ def test_large_pdf_uses_r2_before_generated_rule():
     assert module._exclusion_rule("export.pdf", False, 6001) == "R2"
 
 
+def _commit_raw_path(repo: Path, raw_path: bytes, payload: bytes) -> None:
+    """Stage ``raw_path`` bytes without a Unicode round-trip through argv."""
+    info = subprocess.check_output(
+        ["git", "hash-object", "-w", "--stdin"], cwd=repo, input=payload,
+    ).decode().strip()
+    entry = b"100644 " + info.encode() + b" 0\t" + raw_path + b"\0"
+    subprocess.run(
+        ["git", "update-index", "-z", "--index-info"],
+        cwd=repo, input=entry, check=True,
+    )
+
+
+def test_non_utf8_excluded_path_publishes_legal_utf8_json(tmp_path, monkeypatch, capsys):
+    """b'\\xff.png' stays an excluded file and every JSON sink is legal UTF-8."""
+    module = _module()
+    repo = tmp_path / "non-utf8-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "README.md").write_text("fixture base\n", encoding="utf-8")
+    subprocess.run(["git", "add", "README.md"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    _commit_raw_path(repo, "目录".encode("utf-8") + b"/\xff.png", b"\x89PNG\r\n")
+    subprocess.run(["git", "commit", "-qm", "head"], cwd=repo, check=True)
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    result_path = tmp_path / "result.json"
+    output_path = tmp_path / "github-output"
+    summary_path = tmp_path / "github-summary.md"
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output_path))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    monkeypatch.setenv("GITHUB_REPOSITORY", "fixture/repo")
+    monkeypatch.setenv("PR_NUMBER", "0")
+    _stub_compare(module, monkeypatch, base)
+    monkeypatch.setattr(sys, "argv", [
+        "preflight.py", "--base-sha", base, "--head-sha", head,
+        "--max-diff-lines", "20", "--warn-lines", "40", "--max-review-shards", "3",
+        "--output", str(result_path),
+    ])
+
+    assert module.main() == 0
+    captured = capsys.readouterr()
+
+    result_bytes = result_path.read_bytes()
+    output_bytes = output_path.read_bytes()
+    summary_bytes = summary_path.read_bytes()
+    stdout_bytes = captured.out.encode("utf-8")
+    for label, payload in (
+        ("result", result_bytes),
+        ("output", output_bytes),
+        ("summary", summary_bytes),
+        ("stdout", stdout_bytes),
+    ):
+        payload.decode("utf-8")
+        assert b"\xff" not in payload, label
+
+    result = json.loads(result_bytes.decode("utf-8"))
+    excluded = result["excluded_files"]
+    assert len(excluded) == 1
+    path = excluded[0]["path"]
+    assert path.encode("utf-8", "surrogateescape") == "目录".encode("utf-8") + b"/\xff.png"
+    assert excluded[0]["rule"] == "R2"
+    assert result["classification"] == "single"
+    assert b"\\udcff" in result_bytes
+    assert b"\\u76ee\\u5f55" in result_bytes
+
+    outputs = dict(line.split("=", 1) for line in output_bytes.decode("utf-8").splitlines())
+    assert json.loads(outputs["excluded-files"]) == excluded
+    assert b"excluded-files=" + json.dumps(excluded, ensure_ascii=True, separators=(",", ":")).encode() + b"\n" in output_bytes
+    assert json.dumps(path, ensure_ascii=True).encode() in summary_bytes
+    assert json.loads(stdout_bytes.decode("utf-8"))["excluded_files"] == excluded
+
+
 def test_size_filter_decodes_quoted_unicode_path_from_numstat_z(tmp_path):
     module = _module()
     repo = tmp_path / "quoted-path-repo"
@@ -648,7 +724,7 @@ def test_main_writes_action_outputs_and_summary_from_real_producer(tmp_path, mon
             {"path": "docs.pdf", "rule": "R2", "raw_lines": 9},
             {"path": "exports/survey.doc.html", "rule": "R3", "raw_lines": 5012},
         ],
-        ensure_ascii=False,
+        ensure_ascii=True,
         separators=(",", ":"),
     ).encode()
     producer_payload = json.loads(result_path.read_text())

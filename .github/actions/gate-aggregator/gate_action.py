@@ -137,19 +137,32 @@ def deferred_release_allowed(
 ) -> bool:
     """v1 blocking matrix: deferred releases only a must_respond finding.
 
-    Stable-key receipts bind finding_id to the canonical stable key, so the
-    id is first resolved back to the audit finding id via the stable-key
-    matches. Legacy audits (gate_actions=None) stay rejected.
+    A v3 receipt carries ``finding_key`` as the binding target and a human
+    ``finding_id`` that may drift across same-head reruns. Resolve the
+    current finding from the stable key (narrowed by id only when the key
+    matches more than one), then read that finding's gate_action. Zero
+    matches and more than one match are not a gate_action decision: return
+    True so validate_disposition_receipt can emit finding_not_current_p1 or
+    finding_key_ambiguous. A v2 receipt has no finding_key and is looked up
+    by finding_id directly. Legacy audits (gate_actions=None) stay rejected.
+    The unresolved receipt finding_id is never used as a gate_action lookup
+    once a finding_key is present: another finding may have reused that id.
     """
     if not gate_actions:
         return False
-    action = gate_actions.get(receipt.finding_id)
-    if action is None and receipt.finding_id:
-        for match_id, _record in stable_primary_matches(receipt.finding_id, primary, gate_actions):
-            action = gate_actions.get(match_id)
-            if action is not None:
-                break
-    return action == "must_respond"
+    finding_key = getattr(receipt, "finding_key", "") or ""
+    if finding_key:
+        # Same narrowing rule as convergence_contract.narrow_stable_key_matches_by_id.
+        # Inlined: that module loads this file, so importing it would cycle.
+        matches = stable_primary_matches(finding_key, primary, gate_actions)
+        if len(matches) > 1:
+            id_matches = [match for match in matches if match[0] == receipt.finding_id]
+            if len(id_matches) == 1:
+                matches = id_matches
+        if len(matches) != 1:
+            return True
+        return gate_actions.get(matches[0][0]) == "must_respond"
+    return gate_actions.get(receipt.finding_id) == "must_respond"
 
 
 def gate_coverable(audit: dict[str, Any], finding: Any) -> bool:

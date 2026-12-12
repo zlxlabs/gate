@@ -29,9 +29,10 @@ import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# gate-shadow-v2.yml is a retired zero-slot shell; the hard boundary stays on
+# Required Gate's own classify_pr_paths job.
 WORKFLOWS = (
     REPO_ROOT / ".github" / "workflows" / "gate-v2.yml",
-    REPO_ROOT / ".github" / "workflows" / "gate-shadow-v2.yml",
 )
 CLASSIFIER_REL = "_gate-classify-src/scripts/classify_pr_reviewable_paths.py"
 REAL_CLASSIFIER = REPO_ROOT / "scripts" / "classify_pr_reviewable_paths.py"

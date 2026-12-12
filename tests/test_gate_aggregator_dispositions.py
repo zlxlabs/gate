@@ -135,6 +135,135 @@ def test_deferred_receipt_is_rejected_for_saas_at_consumption():
     assert block["remaining_p1_ids"] == ["p1"]
     assert block["rejected_reasons"] == {"deferred_not_allowed_for_tier": 1}
 
+def _finding(finding_id, *, line, gate_action, severity="major"):
+    return {
+        "id": finding_id,
+        "severity": severity,
+        "trigger_kind": "inferred",
+        "file": "src/lock.py",
+        "line": line,
+        "category": "correctness",
+        "gate_action": gate_action,
+    }
+
+
+def _matrix_audit(findings):
+    return _valid_scoped_primary_record(
+        verdict="fail",
+        tier="internal",
+        blocking_matrix={"version": 1, "tier": "internal"},
+        result={"findings": findings},
+    )
+
+
+def _deferred_status(audit, receipt):
+    scope = _scope_for(audit)
+    digest = CONV.canonical_audit_digest(audit)
+    projection = AGG._GATE_ACTION.disposition_projection(
+        audit,
+        CONV.CanonicalPrimary(
+            schema_version=1,
+            repository_id=IDENTITY.repository_id,
+            pr_number=IDENTITY.pr,
+            head_sha=IDENTITY.head_sha,
+            run_id=IDENTITY.run_id,
+            run_attempt=IDENTITY.run_attempt,
+            verdict=audit["verdict"],
+            p1_ids=(),
+            p1_findings=(),
+        ),
+    )
+    disposition_ids, primary, gate_actions, _invalid = projection
+    return CONV.validate_disposition_receipt(
+        receipt,
+        scope=scope,
+        primary=primary,
+        audit_digest=digest,
+        repository="zlxlabs/gate",
+        gate_actions=gate_actions,
+    ), disposition_ids
+
+
+def _deferred_for(audit, finding, *, finding_id):
+    scope = _scope_for(audit)
+    digest = CONV.canonical_audit_digest(audit)
+    return _deferred_receipt(
+        scope,
+        audit_digest=digest,
+        finding_id=finding_id,
+        finding_key=CONV.canonical_finding_key(finding),
+        tracking_issue="https://github.com/zlxlabs/gate/issues/12",
+    )
+
+
+def test_deferred_v3_stable_key_preflight_survives_id_drift_and_stays_fail_closed():
+    """v3 deferred preflight binds the canonical key, not the human finding id.
+
+    The old preflight looked ``gate_actions`` up by ``receipt.finding_id`` and
+    treated that string as a canonical key, so every cell below was wrong:
+    an f3->f5 drift was rejected, a reused f3's must_respond stood in for the
+    key's block, and an ambiguous key died as deferred_not_allowed_for_tier
+    before finding_key_ambiguous could fire. A v2 receipt (no finding_key)
+    still resolves by finding_id.
+    """
+    drifted = _finding("f5", line=12, gate_action="must_respond")
+    drift_audit = _matrix_audit([drifted])
+    drift_status, drift_ids = _deferred_status(
+        drift_audit, _deferred_for(drift_audit, drifted, finding_id="f3"),
+    )
+    assert drift_ids == ("f5",)
+    assert (drift_status.valid, drift_status.active, drift_status.reason_code) == (
+        True, True, "active_deferred",
+    )
+
+    blocked = _finding("f5", line=12, gate_action="block")
+    reused = _finding("f3", line=40, gate_action="must_respond")
+    reuse_audit = _matrix_audit([blocked, reused])
+    reuse_status, _reuse_ids = _deferred_status(
+        reuse_audit, _deferred_for(reuse_audit, blocked, finding_id="f3"),
+    )
+    assert (reuse_status.valid, reuse_status.active, reuse_status.reason_code) == (
+        False, False, "deferred_not_allowed_for_tier",
+    )
+
+    shared = {"file": "src/lock.py", "line": None, "category": "correctness", "severity": "major"}
+    kept = {**shared, "id": "f3", "trigger_kind": "inferred", "gate_action": "must_respond"}
+    blocker = {**shared, "id": "f9", "trigger_kind": "inferred", "gate_action": "block"}
+    narrow_audit = _matrix_audit([kept, blocker])
+    narrow_status, _narrow_ids = _deferred_status(
+        narrow_audit, _deferred_for(narrow_audit, shared, finding_id="f3"),
+    )
+    assert (narrow_status.valid, narrow_status.active, narrow_status.reason_code) == (
+        True, True, "active_deferred",
+    )
+
+    other = {**shared, "id": "f9", "trigger_kind": "inferred", "gate_action": "must_respond"}
+    ambiguous_audit = _matrix_audit([
+        {**shared, "id": "f3", "trigger_kind": "inferred", "gate_action": "must_respond"},
+        other,
+    ])
+    ambiguous_status, _ambiguous_ids = _deferred_status(
+        ambiguous_audit, _deferred_for(ambiguous_audit, shared, finding_id="f7"),
+    )
+    assert ambiguous_status.reason_code == "finding_key_ambiguous"
+    assert ambiguous_status.active is False
+
+    legacy = _finding("f3", line=12, gate_action="must_respond")
+    legacy_audit = _matrix_audit([legacy])
+    scope = _scope_for(legacy_audit)
+    legacy_receipt = _deferred_receipt(
+        scope,
+        audit_digest=CONV.canonical_audit_digest(legacy_audit),
+        finding_id="f3",
+        tracking_issue="https://github.com/zlxlabs/gate/issues/12",
+    )
+    assert legacy_receipt.finding_key == ""
+    legacy_status, _legacy_ids = _deferred_status(legacy_audit, legacy_receipt)
+    assert (legacy_status.valid, legacy_status.active, legacy_status.reason_code) == (
+        True, True, "active_deferred",
+    )
+
+
 def test_consumer_rejects_handcrafted_deferred_pull_or_cross_repository_url():
     audit = _failing_scoped_audit()
     scope = _scope_for(audit)

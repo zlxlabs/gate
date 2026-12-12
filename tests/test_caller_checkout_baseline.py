@@ -16,16 +16,14 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github/workflows/gate-v2.yml"
-SHADOW_WORKFLOW = REPO_ROOT / ".github/workflows/gate-shadow-v2.yml"
 BASELINE_DIR = REPO_ROOT / "tests" / "fixtures" / "caller-checkout-baseline"
 
 CHECKOUT_ACTION = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
 
+# gate-shadow-v2.yml is a retired zero-slot shell and no longer checks out.
 SITES = (
     (WORKFLOW, "quality"),
     (WORKFLOW, "primary"),
-    (SHADOW_WORKFLOW, "classify_pr_paths"),
-    (SHADOW_WORKFLOW, "shadow"),
 )
 
 
