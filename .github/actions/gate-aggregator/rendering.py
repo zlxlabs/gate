@@ -45,6 +45,15 @@ REASON_CODE_EXPLANATIONS = {
         "released by an arbiter overturn bound to this exact head, audit, and "
         "attempt. Hard blocks are never released this way."
     ),
+    "late_discovery_nonblocking": (
+        "The primary audit reported findings, but every remaining one was found on code this "
+        "round did not change and is not a blocker, a security issue, or a test-integrity issue. "
+        "Those findings stay on record and do not block the merge."
+    ),
+    "round_budget_nonblocking": (
+        "This PR has used its cross-head review budget. Findings that are not still-open repeats "
+        "and are not blockers, security issues, or test-integrity issues no longer block the merge."
+    ),
     "primary_findings": (
         "The primary reviewer REJECTED this change — the specific findings are in the primary "
         "review result for this run (linked above); the Problems list below only mirrors the verdict."
@@ -289,6 +298,16 @@ def _action_sentence(
                 "Qualified arbiter releases cleared the remaining must_respond findings; the gate is green. "
                 "Hard blocks are unchanged."
             )
+        if outcome.reason_code == "late_discovery_nonblocking":
+            return (
+                "Findings on code this round did not change no longer block the merge; "
+                "the gate is green. Blockers, security, and test-integrity findings still block."
+            )
+        if outcome.reason_code == "round_budget_nonblocking":
+            return (
+                "The cross-head review budget is spent, so only still-open repeats and hard "
+                "findings still block; the gate is green."
+            )
         if outcome.recorded_disposition_claims:
             return (
                 "A disposition receipt claim was recorded; the gate conclusion is unchanged and green."
@@ -335,6 +354,26 @@ def _action_sentence(
             sentence += f" Run: {run_url}"
         return sentence
     return None
+
+_LATE_DISCOVERY_LABELS = {
+    "late_discovery": "未改动老代码上新发现，不阻断合并",
+    "round_budget": "已达跨 head 轮次上限，降为不阻断",
+}
+
+
+def _late_discovery_lines(release: Any) -> list[str]:
+    """List every downgraded finding by id. An empty release adds nothing."""
+    released = release.get("released") if isinstance(release, dict) else None
+    if not isinstance(released, list) or not released:
+        return []
+    lines = ["", "#### 降为不阻断的发现（仍记在档，不阻止合并）", ""]
+    for item in released:
+        if not isinstance(item, dict):
+            continue
+        label = _LATE_DISCOVERY_LABELS.get(item.get("classification"), item.get("classification"))
+        lines.append(f"- `{item.get('finding_id')}`：{label}")
+    return lines
+
 
 def _carried_findings_lines(relation: Any) -> list[str]:
     carried = relation.get("carried_findings") if isinstance(relation, dict) else None
@@ -397,6 +436,7 @@ def render_summary(
             "",
             "当前 must_respond 已由绑定本轮审计的裁决放行逐条解除；block 不受影响，回执记录保持原样。",
         ])
+    lines.extend(_late_discovery_lines(outcome.late_discovery))
     lines.append("")
     if outcome.notes:
         lines.append("Accepted:")
@@ -552,7 +592,8 @@ def render_status_panel(
                 f"{current_shadow['eligible_rounds']}/{current_shadow['limit']} · "
                 f"{current_shadow['terminal_decision']}"
             )
-        lines.extend(["", f"PR 累计主审轮（影子）：`{shadow_text}`"])
+        lines.extend(["", f"PR 累计主审轮：`{shadow_text}`"])
+    lines.extend(_late_discovery_lines(current.get("late_discovery")))
     warning_line = _bounded_history_warning(history_warning=history_warning, history_reasons=history_reasons)
     if warning_line:
         lines.extend(["", warning_line])

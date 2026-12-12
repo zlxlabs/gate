@@ -1356,7 +1356,7 @@ def test_all_state_event_cells_are_callable():
 
 
 def test_pr_round_budget_uses_tier_specific_cross_head_limits():
-    expected_limits = {"personal": 5, "internal": 8, "saas": 12}
+    expected_limits = {"personal": 2, "internal": 3, "saas": 6}
     for tier, limit in expected_limits.items():
         result = CONV.pr_round_budget(
             prior_run_ids=range(1, limit),
@@ -1377,7 +1377,7 @@ def test_pr_round_budget_deduplicates_run_attempts_and_counts_across_heads():
         prior_run_ids=(10, 10, 11, 12),
         current_run_id=12,
         current_eligible=True,
-        tier="personal",
+        tier="saas",
     )
     assert result["eligible_rounds"] == 3
     assert result["terminal_decision"] == "collecting"
@@ -1401,7 +1401,7 @@ def test_pr_round_budget_unavailable_primary_does_not_increment():
         prior_run_ids=(10, 11),
         current_run_id=12,
         current_eligible=False,
-        tier="personal",
+        tier="internal",
     )
     assert result["eligible_rounds"] == 2
     assert result["terminal_decision"] == "collecting"

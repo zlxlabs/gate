@@ -132,7 +132,17 @@ _POLICY_BY_TIER = {
     "internal": (2, 5),
     "saas": (2, 8),
 }
-_PR_ROUND_LIMIT_BY_TIER = {"personal": 5, "internal": 8, "saas": 12}
+# Cross-head primary rounds before the real brake. personal stops at 2,
+# internal at 3 (the #9555 loop), saas at 6. The per-epoch clean-streak
+# policy above is a different budget and stays as it is.
+_PR_ROUND_LIMIT_BY_TIER = {"personal": 2, "internal": 3, "saas": 6}
+
+
+def pr_round_limit(tier: str) -> int:
+    """Cross-head eligible-round cap for one tier."""
+    if tier not in _PR_ROUND_LIMIT_BY_TIER:
+        raise ConvergenceError(f"unsupported tier for PR round budget {tier!r}")
+    return _PR_ROUND_LIMIT_BY_TIER[tier]
 
 
 def validate_scope(scope: Scope) -> None:
@@ -181,15 +191,13 @@ def pr_round_budget(
     are the counting unit. History unavailability is a third state, never a
     zero-count alias. This projection does not alter the per-epoch reducer.
     """
-    if tier not in _PR_ROUND_LIMIT_BY_TIER:
-        raise ConvergenceError(f"unsupported tier for PR round budget {tier!r}")
     if history_status not in {"available", "history_unavailable"}:
         raise ConvergenceError(f"invalid PR round history status {history_status!r}")
     if type(current_run_id) is not int or current_run_id <= 0:
         raise ConvergenceError("current_run_id must be a positive integer")
     if type(current_eligible) is not bool:
         raise ConvergenceError("current_eligible must be a boolean")
-    limit = _PR_ROUND_LIMIT_BY_TIER[tier]
+    limit = pr_round_limit(tier)
     if history_status == "history_unavailable":
         return {
             "history_status": "history_unavailable",

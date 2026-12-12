@@ -35,7 +35,7 @@ from test_gate_aggregator import (
 
 def test_terminal_reason_domain_lock():
     assert AGG.TERMINAL_REASON_DOMAIN == (
-        "primary_pass", "primary_findings", "disposition_resolved", "arbiter_release_resolved", "disposition_scan_incomplete", "review_not_expected", "primary_unavailable", "primary_cancelled",
+        "primary_pass", "primary_findings", "disposition_resolved", "arbiter_release_resolved", "late_discovery_nonblocking", "round_budget_nonblocking", "disposition_scan_incomplete", "review_not_expected", "primary_unavailable", "primary_cancelled",
         "quality_failure", "quality_infra", "quality_cancelled", "quality_skipped", "audit_missing", "audit_invalid",
         "audit_source_mismatch", "job_audit_mismatch", "unexpected_primary_skip",
     )
@@ -98,7 +98,7 @@ def test_terminal_envelope_publishes_shadow_budget_bytes_without_changing_gate_r
         **_base_kwargs(
             primary_result="success", audit=audit, scope=_scope_for(audit), audit_digest=_DIGEST_A,
         ),
-        prior_eligible_run_ids=(101, 102, 103, 104),
+        prior_eligible_run_ids=(101,),
         convergence_history_status="available",
     )
     assert AGG._finish(
@@ -111,19 +111,19 @@ def test_terminal_envelope_publishes_shadow_budget_bytes_without_changing_gate_r
     assert published["gate_result"] == "pass"
     assert published["convergence_shadow"] == {
         "history_status": "available",
-        "eligible_rounds": 5,
-        "limit": 5,
+        "eligible_rounds": 2,
+        "limit": 2,
         "terminal_decision": "arbitration_required",
         "eligible_this_round": True,
     }
     summary = summary_path.read_text()
-    assert "5/5" in summary and "arbitration_required" in summary
+    assert "2/2" in summary and "arbitration_required" in summary
     row = AGG._terminal_row(
         published, repository="zlxlabs/gate", repository_id=IDENTITY.repository_id,
         pr_number=IDENTITY.pr,
     )
     panel = AGG.render_status_panel([row])
-    assert "5/5 · arbitration_required" in panel
+    assert "2/2 · arbitration_required" in panel
 def test_history_loader_skips_other_pr_and_bad_records_individually(monkeypatch):
     valid = {
         "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
@@ -173,7 +173,7 @@ def test_cross_head_shadow_cap_records_arbitration_without_changing_gate_result(
     before = AGG.evaluate(**kwargs)
     after = AGG.evaluate(
         **kwargs,
-        prior_eligible_run_ids=(101, 102, 103),
+        prior_eligible_run_ids=(101,),
         convergence_history_status="available",
     )
     assert (after.ok, after.classification, after.reason_code, after.gate_result) == (
@@ -181,9 +181,9 @@ def test_cross_head_shadow_cap_records_arbitration_without_changing_gate_result(
     ) == (False, "code_fail", "primary_findings", "fail")
     assert after.convergence_shadow == {
         "history_status": "available",
-        "eligible_rounds": 4,
-        "limit": 5,
-        "terminal_decision": "collecting",
+        "eligible_rounds": 2,
+        "limit": 2,
+        "terminal_decision": "arbitration_required",
         "eligible_this_round": True,
     }
 def test_cross_head_shadow_cap_marks_arbitration_for_current_p1_round():
@@ -197,11 +197,11 @@ def test_cross_head_shadow_cap_marks_arbitration_for_current_p1_round():
     )
     outcome = AGG.evaluate(
         **_base_kwargs(primary_result="failure", audit=audit, scope=_scope_for(audit), audit_digest=_DIGEST_A),
-        prior_eligible_run_ids=(101, 102, 103, 104),
+        prior_eligible_run_ids=(101,),
         convergence_history_status="available",
     )
     assert outcome.gate_result == "fail"
-    assert outcome.convergence_shadow["eligible_rounds"] == 5
+    assert outcome.convergence_shadow["eligible_rounds"] == 2
     assert outcome.convergence_shadow["terminal_decision"] == "arbitration_required"
 def test_cross_head_shadow_rerun_same_run_attempt_is_idempotent():
     audit = _valid_scoped_primary_record(
@@ -688,7 +688,7 @@ def test_shadow_budget_preserves_existing_verdict_contract(case):
     baseline = AGG.evaluate(**kwargs)
     shadow = AGG.evaluate(
         **kwargs,
-        prior_eligible_run_ids=(101, 102, 103, 104),
+        prior_eligible_run_ids=(101,),
         convergence_history_status="available",
     )
     for outcome in (baseline, shadow):

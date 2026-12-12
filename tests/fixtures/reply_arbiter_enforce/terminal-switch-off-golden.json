@@ -35,7 +35,7 @@
   "primary_verdict": "fail",
   "convergence_shadow": {
     "history_status": "history_unavailable",
-    "limit": 5,
+    "limit": 2,
     "terminal_decision": "history_unavailable",
     "eligible_this_round": true
   }

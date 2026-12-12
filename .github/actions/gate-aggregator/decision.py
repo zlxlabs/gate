@@ -47,6 +47,16 @@ if _GATE_ACTION is None:
     _GATE_ACTION = importlib.util.module_from_spec(_GATE_ACTION_SPEC)
     sys.modules[_GATE_ACTION_NAME] = _GATE_ACTION
     _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
+_LATE_DISCOVERY_NAME = "gate_late_discovery"
+_LATE_DISCOVERY = sys.modules.get(_LATE_DISCOVERY_NAME)
+if _LATE_DISCOVERY is None:
+    _LATE_DISCOVERY_SPEC = importlib.util.spec_from_file_location(
+        _LATE_DISCOVERY_NAME, Path(__file__).with_name("late_discovery.py")
+    )
+    assert _LATE_DISCOVERY_SPEC and _LATE_DISCOVERY_SPEC.loader
+    _LATE_DISCOVERY = importlib.util.module_from_spec(_LATE_DISCOVERY_SPEC)
+    sys.modules[_LATE_DISCOVERY_NAME] = _LATE_DISCOVERY
+    _LATE_DISCOVERY_SPEC.loader.exec_module(_LATE_DISCOVERY)
 
 from gate_aggregate_models import (  # noqa: E402
     CALLER_CHECKS_DOMAIN, CONVERGENCE_ENVELOPE_KIND,
@@ -61,6 +71,60 @@ from gate_aggregate_models import (  # noqa: E402
 from gate_disposition_projection import (  # noqa: E402
     empty_disposition_receipt_audit, project_disposition_receipt_audit,
 )
+
+def _late_discovery_note(release: dict[str, Any]) -> str:
+    """One note naming every finding this round stopped blocking, by id."""
+    rendered = ", ".join(
+        f"{item['finding_id']} ({item['classification']})" for item in release["released"]
+    )
+    return (
+        f"late discovery released {release['released_count']} finding(s) as non-blocking "
+        f"[{release['reason_code']}]: {rendered}"
+    )
+
+
+def _apply_late_discovery(
+    outcome: Outcome, audit: Any, scope: Any, context: Any,
+) -> None:
+    """Move eligible remaining ids out of the blocking tuple.
+
+    Mirrors the arbiter release: the canonical audit text is untouched, and a
+    missing context (no delta, round 1, same head) releases nothing. The
+    structured record stays on the outcome even when some findings still block,
+    so the panel can list exactly what was downgraded.
+    """
+    if not isinstance(context, dict) or outcome.disposition_audit is None:
+        return
+    findings = ((audit.get("result") or {}).get("findings") or []) if isinstance(audit, dict) else []
+    released, skip_reason = _LATE_DISCOVERY.classify_late_discovery(
+        findings=findings,
+        remaining_p1_ids=outcome.disposition_audit.remaining_p1_ids,
+        prior_open_ids=context.get("prior_open_ids") or (),
+        fix_delta_hunks=context.get("fix_delta_hunks", None),
+        eligible_round=context.get("eligible_round", 0),
+        round_limit=_CONVERGENCE.pr_round_limit(scope.tier),
+        line_tolerance=_CONVERGENCE.NEIGHBOR_LINE_TOLERANCE,
+    )
+    if skip_reason:
+        print(f"GATE-LATE-DISCOVERY-SKIPPED: {skip_reason}", file=sys.stderr)
+        return
+    if not released:
+        return
+    released_ids = {item["finding_id"] for item in released}
+    outcome.disposition_audit = replace(
+        outcome.disposition_audit,
+        remaining_p1_ids=tuple(
+            finding_id for finding_id in outcome.disposition_audit.remaining_p1_ids
+            if finding_id not in released_ids
+        ),
+    )
+    classes = {item["classification"] for item in released}
+    outcome.late_discovery = {
+        "released": [dict(item) for item in released],
+        "released_count": len(released),
+        "reason_code": "round_budget" if classes == {"round_budget"} else "late_discovery",
+    }
+
 
 def build_terminal_envelope(
     *, repository: str, identity: Identity, quality_result: str, primary_result: str, review_expected: bool,
@@ -97,6 +161,8 @@ def build_terminal_envelope(
         )
     if outcome.arbiter_release is not None:
         envelope["arbiter_release"] = outcome.arbiter_release
+    if outcome.late_discovery is not None:
+        envelope["late_discovery"] = outcome.late_discovery
     if outcome.primary_verdict is not None:
         envelope["primary_verdict"] = outcome.primary_verdict
     if outcome.convergence is not None:
@@ -309,6 +375,7 @@ def evaluate(
     neighbor_evidence: Optional[dict[str, Any]] = None,
     inherited_rejection_matches: Optional[dict[tuple[str, str, str], str]] = None,
     arbiter_release: Any = None,
+    late_discovery_context: Any = None,
 ) -> Outcome:
     """The pure decision core — no I/O, no GitHub API, fully unit-testable.
 
@@ -619,6 +686,8 @@ def evaluate(
         outcome.disposition_audit = disposition_audit
         if release_block is not None:
             outcome.arbiter_release = release_block
+        _apply_late_discovery(outcome, audit, scope, late_discovery_context)
+        disposition_audit = outcome.disposition_audit
         state = convergence_state or _CONVERGENCE.initial_state(scope)
         coverage_status = ((audit.get("result") or {}).get("coverage") or {}).get("status")
         round_decision = _CONVERGENCE.evaluate_round(
@@ -652,11 +721,12 @@ def evaluate(
         if recorded_claim_lines:
             outcome.recorded_disposition_claims = recorded_claim_lines
         qualified_release = release_block is not None
+        late_release = outcome.late_discovery if isinstance(outcome.late_discovery, dict) else None
         if (
             outcome.classification == "code_fail"
             and outcome.reason_code == "primary_findings"
             and audit["verdict"] == "fail"
-            and (disposition_audit.recorded_receipts or qualified_release)
+            and (disposition_audit.recorded_receipts or qualified_release or late_release)
             and not disposition_audit.remaining_p1_ids
         ):
             outcome.classification = "code_pass"
@@ -665,10 +735,15 @@ def evaluate(
                 outcome.notes.append(
                     "qualified arbiter releases cleared the remaining must_respond findings for this head and audit"
                 )
+            elif late_release:
+                outcome.reason_code = f"{late_release['reason_code']}_nonblocking"
+                outcome.notes.append(_late_discovery_note(late_release))
             else:
                 outcome.reason_code = "disposition_resolved"
                 outcome.notes.append("all current P1 findings are covered by active evidence-bound gate-disposition receipts")
             outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
+        elif late_release and disposition_audit.remaining_p1_ids:
+            outcome.notes.append(_late_discovery_note(late_release))
     if scope is not None:
         eligible_this_round = (
             audit_available

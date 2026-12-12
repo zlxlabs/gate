@@ -113,7 +113,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 GATE_ROOT = Path(__file__).resolve().parents[3]
 if str(GATE_ROOT) not in sys.path:
@@ -292,6 +292,26 @@ if _RELEASE is None:
     _RELEASE = importlib.util.module_from_spec(_RELEASE_SPEC)
     sys.modules[_RELEASE_NAME] = _RELEASE
     _RELEASE_SPEC.loader.exec_module(_RELEASE)
+_LATE_DISCOVERY_NAME = "gate_late_discovery"
+_LATE_DISCOVERY = sys.modules.get(_LATE_DISCOVERY_NAME)
+if _LATE_DISCOVERY is None:
+    _LATE_DISCOVERY_SPEC = importlib.util.spec_from_file_location(
+        _LATE_DISCOVERY_NAME, Path(__file__).with_name("late_discovery.py")
+    )
+    assert _LATE_DISCOVERY_SPEC and _LATE_DISCOVERY_SPEC.loader
+    _LATE_DISCOVERY = importlib.util.module_from_spec(_LATE_DISCOVERY_SPEC)
+    sys.modules[_LATE_DISCOVERY_NAME] = _LATE_DISCOVERY
+    _LATE_DISCOVERY_SPEC.loader.exec_module(_LATE_DISCOVERY)
+_FIX_DELTA_NAME = "gate_fix_delta"
+_FIX_DELTA = sys.modules.get(_FIX_DELTA_NAME)
+if _FIX_DELTA is None:
+    _FIX_DELTA_SPEC = importlib.util.spec_from_file_location(
+        _FIX_DELTA_NAME, Path(__file__).with_name("fix_delta.py")
+    )
+    assert _FIX_DELTA_SPEC and _FIX_DELTA_SPEC.loader
+    _FIX_DELTA = importlib.util.module_from_spec(_FIX_DELTA_SPEC)
+    sys.modules[_FIX_DELTA_NAME] = _FIX_DELTA
+    _FIX_DELTA_SPEC.loader.exec_module(_FIX_DELTA)
 
 from gate_aggregate_decision import (  # noqa: E402
     _CONVERGENCE_SCOPE_FIELDS, _canonical_p1_findings,
@@ -516,7 +536,40 @@ def _delete_issue_comment(*, repository: str, comment_id: int, token: str) -> No
 
 
 def _terminal_row(record: Any, *, repository: str, repository_id: int, pr_number: int) -> dict[str, Any]:
-    return _TERMINAL_HISTORY._terminal_row(record=record, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_terminal_history_ports())
+    row = _TERMINAL_HISTORY._terminal_row(record=record, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_terminal_history_ports())
+    late_discovery = record.get("late_discovery") if isinstance(record, dict) else None
+    if isinstance(late_discovery, dict) and late_discovery.get("released"):
+        row["late_discovery"] = late_discovery
+    return row
+
+
+def _late_discovery_context(
+    *, audit: Any, repository: str, head_sha: str, tier: str,
+    prior_rows: Sequence[Any], history_status: str, token: str,
+) -> Optional[dict[str, Any]]:
+    """Evidence the decision core needs. ``None`` downgrades nothing."""
+    if history_status != "available":
+        print(f"GATE-LATE-DISCOVERY-SKIPPED: history_{history_status}", file=sys.stderr)
+        return None
+    relation = audit.get("finding_relation") if isinstance(audit, dict) else None
+    prev_head = relation.get("previous_head_sha") if isinstance(relation, dict) else ""
+    hunks = None
+    if isinstance(prev_head, str) and prev_head and prev_head != head_sha:
+        hunks = _FIX_DELTA.collect_fix_delta_hunks(
+            repository=repository, prev_head=prev_head, head_sha=head_sha, token=token,
+        )
+    prior_run_ids = [
+        row["run_id"] for row in prior_rows
+        if isinstance(row, dict) and type(row.get("run_id")) is int and row["run_id"] > 0
+    ]
+    budget = _CONVERGENCE.pr_round_budget(
+        prior_run_ids=prior_run_ids, current_run_id=max(prior_run_ids, default=1),
+        current_eligible=False, tier=tier,
+    )
+    return _LATE_DISCOVERY.discovery_context(
+        audit=audit, head_sha=head_sha, eligible_round=budget["eligible_rounds"] + 1,
+        fix_delta_hunks=hunks,
+    )
 
 
 def _compute_pr_primary_convergence(
@@ -1002,6 +1055,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
     elif inherited_candidates:
         print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=environment_missing")
+    late_discovery_context = None
+    if scope is not None and isinstance(audit, dict) and audit.get("verdict") == "fail":
+        history_rows = silo_terminal_history.rows if silo_terminal_history is not None else ()
+        prior_rows = tuple(
+            row for row in history_rows
+            if isinstance(row, dict) and row.get("_eligible_primary_round") is True
+            and row.get("run_id") != identity.run_id
+        )
+        late_discovery_context = _late_discovery_context(
+            audit=audit, repository=args.repository, head_sha=identity.head_sha,
+            tier=scope.tier, prior_rows=prior_rows,
+            history_status=convergence_history_status, token=token or "",
+        )
     arbiter_release = _RELEASE.consume_arbiter_release(
         payload_b64=args.arbiter_release_b64,
         release_attempt=args.arbiter_release_attempt,
@@ -1040,6 +1106,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         neighbor_evidence=neighbor_evidence,
         inherited_rejection_matches=inherited_rejection_matches,
         arbiter_release=arbiter_release,
+        late_discovery_context=late_discovery_context,
     )
     if isinstance(audit, dict):
         if "finding_relation" in audit:

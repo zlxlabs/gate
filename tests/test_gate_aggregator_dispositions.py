@@ -312,11 +312,11 @@ def test_clean_round_at_cross_head_cap_marks_shadow_but_preserves_pass():
     )
     outcome = AGG.evaluate(
         **_base_kwargs(primary_result="success", audit=audit, scope=_scope_for(audit), audit_digest=_DIGEST_A),
-        prior_eligible_run_ids=(101, 102, 103, 104),
+        prior_eligible_run_ids=(101,),
         convergence_history_status="available",
     )
     assert outcome.gate_result == "pass"
-    assert outcome.convergence_shadow["eligible_rounds"] == 5
+    assert outcome.convergence_shadow["eligible_rounds"] == 2
     assert outcome.convergence_shadow["terminal_decision"] == "arbitration_required"
 
 def test_unavailable_primary_does_not_increment_cross_head_shadow_count():
