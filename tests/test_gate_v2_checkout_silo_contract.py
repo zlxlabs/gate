@@ -278,8 +278,10 @@ def test_all_required_jobs_present():
     raw, _ = _load_workflow()
     # sol_async / reply_arbiter_shadow 是非必需 job：存在但不被 gate/ledger 的 needs 引用（见
     # tests/test_gate_v2_sol_async_job.py、tests/test_gate_v2_reply_arbiter_shadow.py）。
+    # convergence 同理：只依赖 primary、continue-on-error，絶不进 gate 的 needs
+    # （见 tests/test_gate_convergence_job_contract.py）。
     assert set(raw["jobs"].keys()) == {
-        "classify_pr_paths", "quality", "primary", "advisor_classify", "advisor", "gate", "ledger",
+        "classify_pr_paths", "quality", "primary", "advisor_classify", "advisor", "convergence", "gate", "ledger",
         "sol_async", "sol_async_publish", "reply_arbiter_shadow", "reply_arbiter_enforce",
     }
 

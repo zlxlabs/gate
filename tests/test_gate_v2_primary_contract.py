@@ -314,10 +314,16 @@ def test_quality_exposes_ledger_input_upload_outcome_to_ledger():
     assert download["env"]["LEDGER_INPUT_BUNDLE"] == (
         "${{ needs.quality.outputs.ledger_input_bundle }}"
     )
-def test_only_ledger_job_has_continue_on_error():
+def test_only_advisory_jobs_have_continue_on_error():
     raw, _ = _load_workflow()
     jobs = raw["jobs"]
-    assert {job for job, spec in jobs.items() if spec.get("continue-on-error") is True} == {"ledger"}
+    # ledger 与 convergence 是仅有的两个「自身变红不传染 workflow」的 job：
+    # 前者由聚合器/发布闸自行复核，后者是不进 gate.needs 的纯信号 job
+    # （check `gate / convergence`，见 tests/test_gate_convergence_job_contract.py）。
+    # 其余 job 不得隐藏失败。
+    assert {job for job, spec in jobs.items() if spec.get("continue-on-error") is True} == {
+        "ledger", "convergence",
+    }
 def test_review_ledger_action_declares_and_forwards_input_short_circuited():
     """W5: action.yml 声明 input，composite run 按字面量转发，不用 shell 兜底。"""
     action = yaml.safe_load(

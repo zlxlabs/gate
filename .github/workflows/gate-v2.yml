@@ -2590,6 +2590,120 @@ jobs:
               sys.exit(1)
           PY
 
+  convergence:
+    # 收敛顾问只是信号，不是门禁：本轮 primary 结论为 failure 时才跑一次
+    # gate-hub 的 scripts/review/review-convergence-advisor（入口来自已发布的
+    # hub 快照 /opt/gate-hub，绝不来自 PR 代码），结论落成独立 check
+    # `gate / convergence`，供 agent-config 续修停机闸解锁（agent-config#9572）。
+    # 结构照抄上面的 advisor job（runner 选择、hub 快照、summary 首行解析、
+    # 错误行输出），只换入口与首行判据：仅当入口退出 0 且其 summary 首行为
+    # CONVERGENCE-VERDICT converging 时 success；patch_chasing / uncertain /
+    # 异常 / 首行无法解析一律 failure。
+    # 只依赖 primary：if 里引用的 needs.* 都是直接依赖（needs 上下文不暴露
+    # 间接依赖）；review_expected 等 classify 守卫由 primary 自身承担——
+    # primary 能跑并失败，说明那些守卫当时已通过。
+    # 独立性：job 级 continue-on-error 且绝不进入 gate 聚合 job 的 needs，
+    # 顾问判红不改变 gate 的结论、也不拦合并。
+    needs: [primary]
+    if: ${{ always() && needs.primary.result == 'failure' && github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
+    runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - name: Run the convergence advisor
+        id: run-convergence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GATE_HUB_DIR: /opt/gate-hub
+        run: |
+          gate_hub_dir="${GATE_HUB_DIR:-/opt/gate-hub}"
+          python3 - "$gate_hub_dir" <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          verdict = "error"
+          exit_code = "1"
+          advisor_summary_text = ""
+          advisor_error_lines = []
+          error_reasons = []
+          try:
+              hub_dir = Path(sys.argv[1])
+              pr_number = os.environ["PR_NUMBER"]
+              with tempfile.TemporaryDirectory(prefix="convergence-") as temp_dir:
+                  advisor_summary = Path(temp_dir) / "summary.md"
+                  advisor_env = os.environ.copy()
+                  advisor_env["GITHUB_STEP_SUMMARY"] = str(advisor_summary)
+                  completed = subprocess.run(
+                      ["python3", str(hub_dir / "scripts/review/review-convergence-advisor"), pr_number],
+                      env=advisor_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                      text=True, timeout=1020,
+                  )
+                  exit_code = str(completed.returncode)
+                  advisor_error_lines = [
+                      line[:500]
+                      for line in completed.stderr.splitlines()
+                      if line.startswith(("CONVERGENCE-", "REVIEW-CONVERGENCE-"))
+                  ][:6]
+                  advisor_summary_text = advisor_summary.read_text(encoding="utf-8")
+              first_line = (
+                  advisor_summary_text.splitlines()[0]
+                  if advisor_summary_text.splitlines() else ""
+              )
+              match = re.fullmatch(
+                  r"CONVERGENCE-VERDICT (converging|patch_chasing|uncertain)", first_line
+              )
+              if match is None:
+                  raise ValueError("review_convergence_advisor_summary_invalid")
+              verdict = match.group(1)
+          except Exception as exc:
+              verdict = "error"
+              error_reasons.append(f"advisor_failed type={type(exc).__name__}")
+          if verdict not in ("error", "converging"):
+              error_reasons.append(f"verdict_not_converging verdict={verdict}")
+          if exit_code != "0":
+              error_reasons.append(f"entry_exit_nonzero exit={exit_code}")
+          # Mirror the reasons into the job log: the step summary is not
+          # readable via the REST API (agent-config#7717, gate-hub#2468).
+          # Untrusted summary lines get a fixed prefix and have %, CR and LF
+          # stripped so the runner cannot parse them as a workflow command.
+          result_line = (
+              f"CONVERGENCE-RESULT verdict={verdict} exit={exit_code} head={os.environ['HEAD_SHA']}"
+          )
+          for line in advisor_error_lines:
+              sanitized = line.replace("%", "").replace("\r", "").replace("\n", "")
+              print(f"::warning::{sanitized}")
+          if advisor_summary_text:
+              summary_lines = advisor_summary_text.splitlines()
+              for line in summary_lines[:40]:
+                  sanitized = line.replace("%", "").replace("\r", "").replace("\n", "")
+                  print(f"CONVERGENCE-SUMMARY: {sanitized[:500]}")
+              if len(summary_lines) > 40:
+                  print(f"CONVERGENCE-SUMMARY-TRUNCATED lines={len(summary_lines)}")
+          for reason in error_reasons:
+              print(f"CONVERGENCE-JOB-ERROR: reason={reason}")
+          print(result_line)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              if advisor_summary_text:
+                  summary.write(advisor_summary_text)
+                  if not advisor_summary_text.endswith("\n"):
+                      summary.write("\n")
+              if advisor_error_lines:
+                  summary.write("\n".join(advisor_error_lines) + "\n")
+              for reason in error_reasons:
+                  summary.write(f"CONVERGENCE-JOB-ERROR: reason={reason}\n")
+              summary.write(result_line + "\n")
+          if verdict != "converging" or exit_code != "0":
+              sys.exit(1)
+          PY
+
   # ── gate (final aggregator — required check) ────────────────────────────
   gate:
     name: ${{ format('gate{0}', github.event.pull_request.draft && ' (draft)' || '') }}
