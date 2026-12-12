@@ -8,8 +8,6 @@ from pathlib import Path
 
 import yaml
 
-from scripts.v2_tag_guard import HOLD_MARKER, UNHOLD_MARKER
-
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "v2-tag-sync.yml"
@@ -83,14 +81,6 @@ def _candidate(work: Path) -> str:
     return sha
 
 
-def _commit_at(repo: Path, message: str, when: str) -> str:
-    """Commit with pinned author/committer dates so ``git log`` order is fixed."""
-
-    env = _git_env({"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
-    _git(repo, "commit", "--allow-empty", "-m", message, env=env)
-    return _git(repo, "rev-parse", "HEAD").stdout.strip()
-
-
 def _outputs(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -154,16 +144,23 @@ def _publish_env(tmp_path: Path, target: str, current_sha: str, current_tag_oid:
     })
 
 
-def _rewrite_git(bin_dir: Path, before: str, hook: str) -> None:
-    """A git on PATH that runs ``hook`` once, immediately before ``git <before>``."""
+def _rewrite_git(bin_dir: Path, before: str, hook: str, *, once: bool = True) -> None:
+    """A git on PATH that runs ``hook`` immediately before ``git <before>``.
 
+    ``once`` fires the hook only on the first matching call, which is what a
+    single intruding push needs; ``once=False`` fires it on every match so a
+    test can keep origin/main moving across the whole publish loop.
+    """
+
+    marker_guard = ' && [ ! -f "$GIT_HOOK_MARK" ]' if once else ""
+    marker_touch = '  touch "$GIT_HOOK_MARK"\n' if once else ""
     bin_dir.mkdir()
     (bin_dir / "git").write_text(
         "#!/bin/bash\n"
         "set -euo pipefail\n"
         "real=/usr/bin/git\n"
-        f'if [ "$*" = "{before}" ] && [ ! -f "$GIT_HOOK_MARK" ]; then\n'
-        '  touch "$GIT_HOOK_MARK"\n'
+        f'if [ "$*" = "{before}" ]{marker_guard}; then\n'
+        f"{marker_touch}"
         f"  {hook}\n"
         "fi\n"
         'exec "$real" "$@"\n',
@@ -211,43 +208,49 @@ def _intrude_lines(origin: Path, name: str, commit_message: str) -> list[str]:
     ]
 
 
-def test_hold_landing_before_pre_push_main_check_blocks_v2_promotion(tmp_path):
-    """A hold that reaches origin/main between the fetch and the pre-push
-    ls-remote is re-scanned on the next attempt and blocks the move."""
+def _concurrent_push_lines(origin: Path, name: str) -> list[str]:
+    """A hook body that advances origin/main by one fresh commit on every call."""
 
-    origin, work = _bare(tmp_path)
-    current_sha = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
-    current_oid = _git(work, "rev-parse", "refs/tags/v2").stdout.strip()
-    target = _candidate(work)
-    injected = tmp_path / "inject.sh"
-    _writer_hook(injected, origin, _intrude_lines(origin, "intruder", f"late {HOLD_MARKER}"))
-    bin_dir = tmp_path / "bin"
-    _rewrite_git(bin_dir, PRE_PUSH_MAIN, str(injected))
-    env = _publish_env(tmp_path, target, current_sha, current_oid, f"{bin_dir}:{os.environ['PATH']}")
-    env["GIT_HOOK_MARK"] = str(tmp_path / "marker")
-    result = _run(_publish_script(), work, env)
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert (tmp_path / "marker").is_file()
-    assert _outputs(tmp_path / "publish.out").get("publish_held") == "true"
-    assert _remote_v2(origin) == current_oid
+    return [
+        "python3 - <<'PY'\n",
+        "import os, subprocess, uuid\n",
+        "from pathlib import Path\n",
+        f"origin = Path({str(origin)!r})\n",
+        f"side = origin.parent / {name!r}\n",
+        "env = {**os.environ, 'GIT_AUTHOR_NAME': 'test', 'GIT_AUTHOR_EMAIL': 'test@example.com',\n",
+        "       'GIT_COMMITTER_NAME': 'test', 'GIT_COMMITTER_EMAIL': 'test@example.com'}\n",
+        "if not side.exists():\n",
+        "    subprocess.run(['git', 'clone', '--branch', 'main', str(origin), str(side)], check=True, capture_output=True)\n",
+        "    subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=side, check=True, env=env)\n",
+        "    subprocess.run(['git', 'config', 'user.name', 'test'], cwd=side, check=True, env=env)\n",
+        "subprocess.run(['git', 'commit', '--allow-empty', '-m', 'concurrent ' + uuid.uuid4().hex], cwd=side, check=True, capture_output=True, env=env)\n",
+        "subprocess.run(['git', 'push', 'origin', 'main'], cwd=side, check=True, capture_output=True, env=env)\n",
+        "PY\n",
+    ]
 
-    # A plain commit in that window is re-checked and still promotes.
+
+def test_plain_commit_landing_before_pre_push_main_check_is_rescanned_and_promoted(tmp_path):
+    """A plain commit that reaches origin/main between the fetch and the
+    pre-push ls-remote is re-fetched and re-checked, then the move proceeds."""
+
     plain = tmp_path / "plain"
-    origin2, work2 = _bare(plain)
-    current2 = _git(work2, "rev-parse", "refs/tags/v2").stdout.strip()
-    sha2 = _git(work2, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
-    target2 = _candidate(work2)
-    inject2 = plain / "inject.sh"
-    _writer_hook(inject2, origin2, _intrude_lines(origin2, "plain-intruder", "ordinary follow-up"))
-    bin2 = plain / "bin"
-    _rewrite_git(bin2, PRE_PUSH_MAIN, str(inject2))
-    env2 = _publish_env(plain, target2, sha2, current2, f"{bin2}:{os.environ['PATH']}")
-    env2["GIT_HOOK_MARK"] = str(plain / "marker")
-    env2["PUBLISH_OUTPUT"] = str(plain / "publish.out")
-    promoted = _run(_publish_script(), work2, env2)
+    origin, work = _bare(plain)
+    current = _git(work, "rev-parse", "refs/tags/v2").stdout.strip()
+    sha = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    target = _candidate(work)
+    injected = plain / "inject.sh"
+    _writer_hook(injected, origin, _intrude_lines(origin, "plain-intruder", "ordinary follow-up"))
+    bin_dir = plain / "bin"
+    _rewrite_git(bin_dir, PRE_PUSH_MAIN, str(injected))
+    env = _publish_env(plain, target, sha, current, f"{bin_dir}:{os.environ['PATH']}")
+    env["GIT_HOOK_MARK"] = str(plain / "marker")
+    promoted = _run(_publish_script(), work, env)
     assert promoted.returncode == 0, promoted.stderr + promoted.stdout
+    assert (plain / "marker").is_file()
     assert _outputs(plain / "publish.out").get("publish_held") == "false"
-    assert _remote_v2(origin2) == target2
+    # The re-fetched main is ahead of intended_sha, and the target is still an
+    # ancestor of it, so the move is allowed.
+    assert _remote_v2(origin) == target
 
     # No concurrent writer: the first push moves v2.
     quiet = tmp_path / "quiet"
@@ -261,6 +264,85 @@ def test_hold_landing_before_pre_push_main_check_blocks_v2_promotion(tmp_path):
     assert direct.returncode == 0, direct.stderr + direct.stdout
     assert _outputs(quiet / "publish.out").get("publish_held") == "false"
     assert _remote_v2(origin3) == target3
+
+
+def test_publish_aborts_after_origin_main_moves_before_every_pre_push_check(tmp_path):
+    """origin/main that keeps advancing between the fetch and the pre-push
+    ls-remote exhausts the three attempts and aborts without moving v2."""
+
+    origin, work = _bare(tmp_path)
+    current = _git(work, "rev-parse", "refs/tags/v2").stdout.strip()
+    sha = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    target = _candidate(work)
+    injected = tmp_path / "mover.sh"
+    _writer_hook(injected, origin, _concurrent_push_lines(origin, "mover"))
+    bin_dir = tmp_path / "bin"
+    _rewrite_git(bin_dir, PRE_PUSH_MAIN, str(injected), once=False)
+    env = _publish_env(tmp_path, target, sha, current, f"{bin_dir}:{os.environ['PATH']}")
+    result = _run(_publish_script(), work, env)
+    assert result.returncode != 0
+    assert "origin/main moved across 3 pre-push checks" in result.stdout + result.stderr
+    assert _remote_v2(origin) == current
+
+
+def test_publish_aborts_when_target_sha_removed_from_rewritten_main(tmp_path):
+    """A force-pushed origin/main that no longer contains the candidate must
+    abort the move instead of tagging a commit main has dropped."""
+
+    origin, work = _bare(tmp_path)
+    current_sha = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    current_oid = _git(work, "rev-parse", "refs/tags/v2").stdout.strip()
+    target = _candidate(work)
+    rewriter = tmp_path / "rewriter"
+    _git(work, "clone", "--branch", "main", str(origin), str(rewriter))
+    _git(rewriter, "reset", "--hard", "v2^{commit}")
+    rewritten = _commit(rewriter, "rewritten main without the candidate")
+    _git(rewriter, "push", "--force", "origin", "main")
+    dropped = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", target, rewritten],
+        cwd=origin,
+        check=False,
+    )
+    assert dropped.returncode == 1
+
+    result = _run(
+        _publish_script(),
+        work,
+        _publish_env(tmp_path, target, current_sha, current_oid),
+    )
+    assert result.returncode != 0
+    assert "no longer an ancestor" in result.stdout + result.stderr
+    assert _remote_v2(origin) == current_oid
+
+    # Any other merge-base status is a query failure: still no push.
+    broken_root = tmp_path / "broken-merge-base"
+    origin_b, work_b = _bare(broken_root)
+    current_b = _git(work_b, "rev-parse", "refs/tags/v2").stdout.strip()
+    sha_b = _git(work_b, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
+    target_b = _candidate(work_b)
+    broken = broken_root / "bin"
+    broken.mkdir()
+    (broken / "git").write_text(
+        "#!/bin/bash\n"
+        "set -euo pipefail\n"
+        'if [ "${1:-}" = merge-base ]; then\n'
+        "  echo broken-merge-base >&2\n"
+        "  exit 17\n"
+        "fi\n"
+        'exec /usr/bin/git "$@"\n',
+        encoding="utf-8",
+    )
+    (broken / "git").chmod(0o755)
+    failed = _run(
+        _publish_script(),
+        work_b,
+        _publish_env(
+            broken_root, target_b, sha_b, current_b, f"{broken}:{os.environ['PATH']}"
+        ),
+    )
+    assert failed.returncode != 0
+    assert "could not check" in failed.stdout + failed.stderr
+    assert _remote_v2(origin_b) == current_b
 
 
 def test_hold_file_landing_before_pre_push_main_check_blocks_v2_promotion(tmp_path):
@@ -334,126 +416,6 @@ def test_hold_query_error_fails_closed_in_sync_and_publish(tmp_path):
     assert publish.returncode != 0
     assert "publish_held=true" not in (tmp_path / "publish.out").read_text(encoding="utf-8") if (tmp_path / "publish.out").exists() else True
     assert _remote_v2(origin) == before
-
-    # An unreadable --messages-file is a query failure in every environment,
-    # including root: reading a directory raises IsADirectoryError.
-    bad_messages = tmp_path / "messages-dir"
-    bad_messages.mkdir()
-    read_fail = subprocess.run(
-        ["python3", str(REPO_ROOT / "scripts" / "v2_tag_guard.py"), "--enabled", "true", "--messages-file", str(bad_messages)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert read_fail.returncode == 2
-    assert "query failed" in read_fail.stdout
-
-    # A failing git log inside --git-range must fail the guard step as
-    # query_failed instead of reporting a hold.
-    broken_log = tmp_path / "broken-log-git"
-    broken_log.mkdir()
-    (broken_log / "git").write_text(
-        "#!/bin/bash\n"
-        "set -euo pipefail\n"
-        "if [ \"${1:-}\" = log ]; then\n"
-        "  echo broken-log >&2\n"
-        "  exit 17\n"
-        "fi\n"
-        "exec /usr/bin/git \"$@\"\n",
-        encoding="utf-8",
-    )
-    (broken_log / "git").chmod(0o755)
-    log_fail = _run_guard(work, tmp_path / "log.out", f"{broken_log}:{os.environ['PATH']}")
-    assert log_fail.returncode != 0, log_fail.stdout + log_fail.stderr
-    combined = log_fail.stdout + log_fail.stderr
-    assert "query failed" in combined
-    assert "advance=false" not in combined
-    assert _remote_v2(origin) == before
-
-
-def test_merged_branch_hold_survives_an_earlier_main_unhold(tmp_path):
-    """Date order is not causality: T1 side-branch hold, T2 main unhold,
-    T3 --no-ff merge. The unhold predates the merge, so it cannot clear a
-    hold that only becomes part of main at T3."""
-
-    origin, work = _bare(tmp_path)
-    current_sha = _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip()
-    current_oid = _git(work, "rev-parse", "refs/tags/v2").stdout.strip()
-    writer = tmp_path / "writer"
-    _git(work, "clone", "--branch", "main", str(origin), str(writer))
-    _git(writer, "config", "user.email", "test@example.com")
-    _git(writer, "config", "user.name", "test")
-    _git(writer, "checkout", "-b", "topic")
-    hold_sha = _commit_at(writer, f"branch hold {HOLD_MARKER}", "2026-01-01T00:00:00+0000")
-    _git(writer, "checkout", "main")
-    unhold_sha = _commit_at(writer, f"main unhold {UNHOLD_MARKER}", "2026-01-02T00:00:00+0000")
-    _git(writer, "merge", "--no-ff", "topic", "-m", "Merge topic into main")
-    _git(writer, "push", "origin", "main")
-    ordered = _git(
-        writer, "log", "--reverse", "--format=%H", f"{current_sha}..HEAD"
-    ).stdout.split()
-    assert ordered[:2] == [hold_sha, unhold_sha]
-    target = _git(writer, "rev-parse", "HEAD").stdout.strip()
-
-    guard = _run_guard(work, tmp_path / "merged-guard.out")
-    assert guard.returncode == 0, guard.stderr
-    assert (tmp_path / "merged-guard.out").read_text(encoding="utf-8").strip() == "advance=false"
-
-    published = _run(
-        _publish_script(),
-        work,
-        _publish_env(tmp_path, target, current_sha, current_oid),
-    )
-    assert published.returncode == 0, published.stderr + published.stdout
-    assert _outputs(tmp_path / "publish.out").get("publish_held") == "true"
-    assert _remote_v2(origin) == current_oid
-
-    _commit_at(writer, f"lift the breaker {UNHOLD_MARKER}", "2026-01-03T00:00:00+0000")
-    _git(writer, "push", "origin", "main")
-    cleared = _run_guard(work, tmp_path / "cleared-guard.out")
-    assert cleared.returncode == 0, cleared.stderr
-    assert (tmp_path / "cleared-guard.out").read_text(encoding="utf-8").strip() == "advance=true"
-
-    # An unhold stacked on top of the hold inside the side branch is its
-    # descendant, so merging that branch does clear the breaker.
-    lineage_root = tmp_path / "same-lineage"
-    origin2, work2 = _bare(lineage_root)
-    writer2 = lineage_root / "writer"
-    _git(work2, "clone", "--branch", "main", str(origin2), str(writer2))
-    _git(writer2, "config", "user.email", "test@example.com")
-    _git(writer2, "config", "user.name", "test")
-    _git(writer2, "checkout", "-b", "topic")
-    _commit_at(writer2, f"branch hold {HOLD_MARKER}", "2026-01-01T00:00:00+0000")
-    _commit_at(writer2, f"branch lifts it {UNHOLD_MARKER}", "2026-01-02T00:00:00+0000")
-    _git(writer2, "checkout", "main")
-    _git(writer2, "merge", "--no-ff", "topic", "-m", "Merge topic into main")
-    _git(writer2, "push", "origin", "main")
-    lineage = _run_guard(work2, lineage_root / "guard.out")
-    assert lineage.returncode == 0, lineage.stderr
-    assert (lineage_root / "guard.out").read_text(encoding="utf-8").strip() == "advance=true"
-
-
-def test_v2_tag_on_the_side_branch_still_scans_the_merged_hold(tmp_path):
-    origin, work = _bare(tmp_path)
-    writer = tmp_path / "writer"
-    _git(work, "clone", "--branch", "main", str(origin), str(writer))
-    _git(writer, "config", "user.email", "test@example.com")
-    _git(writer, "config", "user.name", "test")
-    _git(writer, "checkout", "-b", "topic")
-    side_sha = _commit_at(writer, "side branch base", "2025-12-31T00:00:00+0000")
-    _git(writer, "tag", "-f", "v2", side_sha)
-    _git(writer, "push", "--force", "origin", "refs/tags/v2")
-    _commit_at(writer, f"branch hold {HOLD_MARKER}", "2026-01-01T00:00:00+0000")
-    _git(writer, "checkout", "main")
-    _commit_at(writer, f"main unhold {UNHOLD_MARKER}", "2026-01-02T00:00:00+0000")
-    _git(writer, "merge", "--no-ff", "topic", "-m", "Merge topic into main")
-    _git(writer, "push", "origin", "main")
-    _git(work, "fetch", "--force", "origin", "refs/tags/v2:refs/tags/v2")
-
-    assert _git(work, "rev-parse", "refs/tags/v2^{commit}").stdout.strip() == side_sha
-    guard = _run_guard(work, tmp_path / "side-guard.out")
-    assert guard.returncode == 0, guard.stderr
-    assert (tmp_path / "side-guard.out").read_text(encoding="utf-8").strip() == "advance=false"
 
 
 def test_lightweight_and_annotated_v2_tag_lease(tmp_path):

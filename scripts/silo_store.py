@@ -439,7 +439,7 @@ class S3Client:
         encoding_types = [t.strip() for t in _xml_local_texts(root, "EncodingType") if t.strip()]
         if encoding_types not in ([], ["url"]):
             raise S3Error(f"unsupported ListObjectsV2 EncodingType: {encoding_types!r}")
-        # S3 EncodingType=url is form-urlencoded: space '+', literal '+' '%2B'.
+        # Production Silo is MinIO: <EncodingType>url</EncodingType> = Go url.QueryEscape form encoding (space '+', '+' '%2B', '%' '%25'), decoded with unquote_plus.
         decoded = [unquote_plus(key) if encoding_types else key for key in keys]
         result: dict = {
             "Contents": [{"Key": key} for key in decoded],

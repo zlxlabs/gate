@@ -7,14 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from scripts.v2_tag_guard import (
-    HOLD_MARKER,
-    UNHOLD_MARKER,
-    commit_messages_from_log,
-    main,
-    range_is_held,
-    verify_remote_tag,
-)
+from scripts.v2_tag_guard import main, verify_remote_tag
 from tests import v2_lag_observe
 from tests.v2_lag_observe import (
     evaluate_v2_lag,
@@ -55,7 +48,11 @@ def test_canary_verified_dispatch_enters_main_sync_without_payload_consumption()
     assert "EVENT_BEFORE" not in guard.get("env", {})
     assert "github.event.before" not in guard["run"]
     assert 'git log -1 --format=%B "${GITHUB_SHA}"' not in guard["run"]
-    assert '--git-range "refs/tags/v2^{commit}..refs/remotes/origin/main"' in guard["run"]
+    # Commit messages carry no breaker meaning any more: the guard takes only
+    # the switch and the breaker file from the origin/main tree.
+    assert "--git-range" not in guard["run"]
+    assert "--commit-message" not in guard["run"]
+    assert "--messages-file" not in guard["run"]
     assert "refs/remotes/origin/main:.github/v2-tag-sync.hold" in guard["run"]
     assert 'git fetch --force origin refs/tags/v2:refs/tags/v2' in guard["run"]
     assert 'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main' in guard["run"]
@@ -77,7 +74,6 @@ def test_sync_workflow_has_migration_switch_and_contract_before_push():
     assert "refs/tags/v2" in move_step["run"]
     assert '"${intended_sha}:refs/tags/v2"' in move_step["run"]
     assert '"--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}"' in move_step["run"]
-    assert '"--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}"' in move_step["run"]
     # A cross-ref read-only precondition on main does not exist in
     # receive-pack/GitHub, so main is re-read through ls-remote right before
     # the push instead of being pushed as an unmodified refspec.
@@ -94,7 +90,17 @@ def test_sync_workflow_has_migration_switch_and_contract_before_push():
     assert '"HEAD:refs/tags/v2"' not in move_step["run"]
     assert "publish_held=true" in move_step["run"]
     assert 'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main' in move_step["run"]
-    assert '--git-range "${CURRENT_SHA}..refs/remotes/origin/main"' in move_step["run"]
+    assert '--git-range "${CURRENT_SHA}..refs/remotes/origin/main"' not in move_step["run"]
+    assert "--commit-message" not in move_step["run"]
+    assert "--messages-file" not in move_step["run"]
+    # The candidate must still be reachable from the main being qualified, and
+    # a broken merge-base query aborts instead of promoting.
+    assert 'git merge-base --is-ancestor "${intended_sha}" "${main_sha}"' in move_step["run"]
+    assert "ancestor_status=$?" in move_step["run"]
+    assert 'if [ "${ancestor_status}" -eq 1 ]; then' in move_step["run"]
+    assert 'elif [ "${ancestor_status}" -ne 0 ]; then' in move_step["run"]
+    assert "is no longer an ancestor of origin/main" in move_step["run"]
+    assert "could not check ${intended_sha} against origin/main" in move_step["run"]
     assert "git ls-remote origin refs/tags/v2" in move_step["run"]
     assert "remote_result" in move_step["run"]
     assert "intended_sha" in move_step["run"]
@@ -276,27 +282,11 @@ def test_failure_probe_receives_the_extracted_fragment_as_env():
     )
 
 
-def test_breaker_marker_blocks_advancement(capsys):
-    assert main(
-        ["--enabled", "true", "--commit-message", f"fix caller {HOLD_MARKER}"]
-    ) == 1
-    assert f"held by commit message marker: {HOLD_MARKER}" in capsys.readouterr().out
-
-
 def test_squash_safe_breaker_file_blocks_advancement(tmp_path, capsys):
     hold_file = tmp_path / ".github" / "v2-tag-sync.hold"
     hold_file.parent.mkdir()
     hold_file.write_text("hold this migration")
-    assert main(
-        [
-            "--enabled",
-            "true",
-            "--commit-message",
-            "squashed pull request message",
-            "--hold-file",
-            str(hold_file),
-        ]
-    ) == 1
+    assert main(["--enabled", "true", "--hold-file", str(hold_file)]) == 1
     assert f"held by breaker file: {hold_file}" in capsys.readouterr().out
 
 
@@ -308,8 +298,6 @@ def test_breaker_file_query_failure_is_hold(tmp_path, capsys):
         [
             "--enabled",
             "true",
-            "--commit-message",
-            "clean squashed message",
             "--hold-file",
             str(hold_file),
         ]
@@ -416,8 +404,6 @@ def test_enabled_clean_commit_advances(capsys, tmp_path):
         [
             "--enabled",
             "true",
-            "--commit-message",
-            "fix implementation",
             "--hold-file",
             str(missing),
         ]
@@ -426,8 +412,31 @@ def test_enabled_clean_commit_advances(capsys, tmp_path):
 
 
 def test_disabled_migration_switch_blocks_advancement(capsys):
-    assert main(["--enabled", "", "--commit-message", "fix implementation"]) == 1
+    assert main(["--enabled", ""]) == 1
     assert "v2 tag sync disabled; set V2_TAG_SYNC_ENABLED=true after migration" in capsys.readouterr().out
+
+
+def test_retired_commit_message_markers_no_longer_change_the_verdict(tmp_path, capsys):
+    """The CLI has no commit-message entry at all and stray markers are inert."""
+
+    missing = tmp_path / "absent-v2-tag-sync.hold"
+    assert main(["--enabled", "true", "--hold-file", str(missing)]) == 0
+    assert "no breaker signal found" in capsys.readouterr().out
+    retired = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "v2_tag_guard.py"),
+            "--enabled",
+            "true",
+            "--commit-message",
+            "[v2-tag-sync:hold]",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert retired.returncode == 2
+    assert "unrecognized arguments" in retired.stderr
 
 
 def test_agents_md_requires_remote_v2_before_closing_issues():
@@ -625,64 +634,6 @@ def _commit(repo: Path, message: str) -> str:
     return _git(repo, "rev-parse", "HEAD").stdout.strip()
 
 
-def _range_messages(repo: Path, start: str, end: str) -> list[str]:
-    raw = subprocess.check_output(
-        ["git", "log", "--reverse", "-z", "--format=%B", f"{start}..{end}"],
-        cwd=repo,
-    )
-    return commit_messages_from_log(raw)
-
-
-def test_hold_then_unhold_walks_the_range_oldest_first(tmp_path):
-    repo = tmp_path / "range"
-    _init_repo(repo)
-    base = _commit(repo, "base")
-    _git(repo, "tag", "v2", base)
-    _commit(repo, f"branch commit {HOLD_MARKER}")
-    _commit(repo, "merge pull request")
-    held = _range_messages(repo, "v2^{commit}", "HEAD")
-    assert range_is_held(held) is True
-    _commit(repo, f"release the breaker {UNHOLD_MARKER}")
-    cleared = _range_messages(repo, "v2^{commit}", "HEAD")
-    assert range_is_held(cleared) is False
-    assert range_is_held([f"both {HOLD_MARKER} {UNHOLD_MARKER}"]) is True
-
-
-def test_messages_file_holds_and_single_message_entry_still_works(tmp_path, capsys):
-    messages = tmp_path / "messages"
-    payload = f"old {HOLD_MARKER}\n\0merge commit\n".encode()
-    messages.write_bytes(payload)
-    assert commit_messages_from_log(payload) == [f"old {HOLD_MARKER}\n", "merge commit\n"]
-    assert main(["--enabled", "true", "--messages-file", str(messages), "--hold-file", str(tmp_path / "absent")]) == 1
-    assert HOLD_MARKER in capsys.readouterr().out
-    cleared = tmp_path / "cleared"
-    cleared.write_bytes(f"old {HOLD_MARKER}\n\0later {UNHOLD_MARKER}\n".encode())
-    assert main(["--enabled", "true", "--messages-file", str(cleared), "--hold-file", str(tmp_path / "absent")]) == 0
-    assert main(["--enabled", "true", "--commit-message", f"fix caller {HOLD_MARKER}"]) == 1
-
-
-def test_git_range_entry_short_circuits_when_disabled_and_fails_on_bad_range(tmp_path, capsys):
-    """--git-range never shells out to git when the switch is off, and a
-    range that git cannot resolve is a query failure (exit 2), not a hold."""
-
-    assert main(["--enabled", "false", "--git-range", "not-a-real-range..HEAD"]) == 1
-    disabled = capsys.readouterr().out
-    assert "disabled" in disabled
-    assert "query failed" not in disabled
-
-    repo = tmp_path / "range-entry"
-    _init_repo(repo)
-    _commit(repo, "base only")
-    previous = os.getcwd()
-    os.chdir(repo)
-    try:
-        status = main(["--enabled", "true", "--git-range", "refs/tags/missing..HEAD"])
-    finally:
-        os.chdir(previous)
-    assert status == 2
-    assert "query failed" in capsys.readouterr().out
-
-
 def _bare_origin(tmp_path: Path) -> tuple[Path, Path]:
     """A bare origin plus a checkout whose v2 tag and origin/main match origin."""
 
@@ -734,37 +685,48 @@ def _run_guard(work: Path, output: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_four_events_hold_on_merged_branch_marker_until_unhold(tmp_path):
-    """push / dispatch / schedule / workflow_dispatch share one v2..origin/main scan.
+FOUR_EVENTS = ("push", "repository_dispatch", "schedule", "workflow_dispatch")
 
-    The guard script no longer reads the event name or github.event.before.
-    A hold that lived only on the merged branch commit still holds after the
-    merge commit itself has no marker. An unhold commit on main clears it.
+
+def test_four_events_hold_on_origin_main_breaker_file_until_deleted(tmp_path):
+    """push / dispatch / schedule / workflow_dispatch share one origin/main state.
+
+    The guard reads the switch and the breaker file from the origin/main tree
+    only. A file that lived only on the merged branch commit still freezes the
+    tag after the merge commit itself, and deleting it from origin/main
+    releases the tag. Commit messages are inert, so the deleting commit even
+    carries the retired literal.
     """
 
     origin, work = _bare_origin(tmp_path)
     branch = tmp_path / "pr"
     _git(work, "clone", "--branch", "main", str(origin), str(branch))
     _git(branch, "checkout", "-b", "topic")
-    _commit(branch, f"hold the tag {HOLD_MARKER}")
+    (branch / ".github").mkdir()
+    (branch / ".github" / "v2-tag-sync.hold").write_text("freeze\n", encoding="utf-8")
+    _git(branch, "add", ".github/v2-tag-sync.hold")
+    _commit(branch, "freeze the tag from a side branch")
     _git(branch, "checkout", "main")
     _git(branch, "merge", "--no-ff", "topic", "-m", "Merge topic into main")
     _git(branch, "push", "origin", "main")
     script = _guard_script()
     assert "GITHUB_EVENT_NAME" not in script
     assert "EVENT_BEFORE" not in script
-    for event_name in ("push", "repository_dispatch", "schedule", "workflow_dispatch"):
+    assert "--git-range" not in script
+    assert "--commit-message" not in script
+    for event_name in FOUR_EVENTS:
         output = tmp_path / f"guard-{event_name}"
         result = _run_guard(work, output)
         assert result.returncode == 0, result.stderr
         assert output.read_text(encoding="utf-8").strip() == "advance=false"
-        assert event_name
-    _git(branch, "commit", "--allow-empty", "-m", f"lift {UNHOLD_MARKER}")
+    _git(branch, "rm", "-q", ".github/v2-tag-sync.hold")
+    _git(branch, "commit", "-m", "delete the breaker file [v2-tag-sync:hold]")
     _git(branch, "push", "origin", "main")
-    cleared = tmp_path / "guard-cleared"
-    result = _run_guard(work, cleared)
-    assert result.returncode == 0, result.stderr
-    assert cleared.read_text(encoding="utf-8").strip() == "advance=true"
+    for event_name in FOUR_EVENTS:
+        cleared = tmp_path / f"guard-cleared-{event_name}"
+        result = _run_guard(work, cleared)
+        assert result.returncode == 0, result.stderr
+        assert cleared.read_text(encoding="utf-8").strip() == "advance=true"
 
 
 def test_publish_lease_refuses_a_moved_tag_and_keeps_the_other_value(tmp_path):
@@ -833,7 +795,7 @@ def test_publish_does_not_push_when_origin_main_gains_a_hold_file(tmp_path, caps
             ["git", "show", "refs/remotes/origin/main:.github/v2-tag-sync.hold"], cwd=work
         )
     )
-    assert main(["--enabled", "true", "--commit-message", "clean", "--hold-file", str(copy)]) == 1
+    assert main(["--enabled", "true", "--hold-file", str(copy)]) == 1
     assert "held by breaker file" in capsys.readouterr().out
     pushes = subprocess.run(
         ["git", "push", "origin", f"{current}:refs/tags/v2"],
