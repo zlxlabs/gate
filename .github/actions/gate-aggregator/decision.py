@@ -92,6 +92,11 @@ def _apply_late_discovery(
     missing context (no delta, round 1, same head) releases nothing. The
     structured record stays on the outcome even when some findings still block,
     so the panel can list exactly what was downgraded.
+
+    ``prior_open_findings`` only guards findings this round reports again — a
+    repeat. A prior finding the reviewer no longer reports is a normal
+    closure after the author fixed it; nothing here may drag it back into the
+    blocking set.
     """
     if not isinstance(context, dict) or outcome.disposition_audit is None:
         return

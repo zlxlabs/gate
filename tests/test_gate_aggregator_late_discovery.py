@@ -6,6 +6,7 @@ does not block the merge. A regression this round introduced, a repeat, and a
 blocker / security / test-integrity finding keep blocking. At the tier cap
 (internal: 3) only repeats and hard findings still block.
 """
+import copy
 import importlib.util
 import json
 import subprocess
@@ -459,7 +460,7 @@ def test_fix_delta_refuses_a_truncated_name_status_payload(monkeypatch, tmp_path
 def test_context_skips_when_history_or_previous_head_is_missing(capsys):
     audit = _audit([_finding("x")], relation=_relation([_finding("x")]))
     assert AGG._late_discovery_context(
-        audit=audit, repository="zlxlabs/gate", head_sha=HEAD, tier="internal",
+        audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
         prior_rows=(), history_status="history_unavailable", token="t",
     ) is None
     assert LATE.discovery_context(
@@ -480,7 +481,7 @@ def test_context_refuses_a_previous_head_that_is_not_the_eligible_prior_round(
         lambda **_kwargs: pytest.fail("the delta must not be read without a bound prior head"),
     )
     assert AGG._late_discovery_context(
-        audit=audit, repository="zlxlabs/gate", head_sha=HEAD, tier="internal",
+        audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
         prior_rows=(
             {"_eligible_primary_round": True, "run_id": 20, "run_attempt": 1, "head_sha": "3" * 40},
         ),
@@ -488,14 +489,14 @@ def test_context_refuses_a_previous_head_that_is_not_the_eligible_prior_round(
     ) is None
     # A history row that carries no usable head binds nothing either.
     assert AGG._late_discovery_context(
-        audit=audit, repository="zlxlabs/gate", head_sha=HEAD, tier="internal",
+        audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
         prior_rows=({"_eligible_primary_round": True, "run_id": 20, "run_attempt": 1},),
         history_status="available", token="t",
     ) is None
     # The bound prior head being this head is a rerun, not a new round.
     rerun = _audit([finding], relation=_relation([finding], previous_head=HEAD))
     assert AGG._late_discovery_context(
-        audit=rerun, repository="zlxlabs/gate", head_sha=HEAD, tier="internal",
+        audit=rerun, repository="zlxlabs/gate", head_sha=HEAD,
         prior_rows=(
             {"_eligible_primary_round": True, "run_id": 20, "run_attempt": 1, "head_sha": HEAD},
         ),
@@ -512,7 +513,7 @@ def test_context_counts_the_round_from_prior_canonical_rows(monkeypatch):
     audit = _audit([_finding("x")], relation=_relation([_finding("x")], prior_open=[prior]))
     monkeypatch.setattr(AGG._FIX_DELTA, "collect_fix_delta_hunks", lambda **_kwargs: _delta(TOUCHED))
     context = AGG._late_discovery_context(
-        audit=audit, repository="zlxlabs/gate", head_sha=HEAD, tier="internal",
+        audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
         prior_rows=(
             {"_eligible_primary_round": True, "run_id": 10, "run_attempt": 1, "head_sha": "3" * 40},
             {"_eligible_primary_round": True, "run_id": 20, "run_attempt": 1, "head_sha": PREV},
@@ -520,9 +521,93 @@ def test_context_counts_the_round_from_prior_canonical_rows(monkeypatch):
         ),
         history_status="available", token="t",
     )
-    assert context["eligible_round"] == 4
+    assert context["eligible_round"] == 3
     assert context["prior_open_findings"] == (_projected(prior),)
     assert context["fix_delta_hunks"] == _delta(TOUCHED)
+
+
+def test_same_head_rerun_does_not_spend_a_cross_head_round(monkeypatch):
+    """Three runs on one commit are one reviewed head, not three rounds."""
+    prior = _finding("old")
+    audit = _audit([_finding("x")], relation=_relation([_finding("x")], prior_open=[prior]))
+    monkeypatch.setattr(AGG._FIX_DELTA, "collect_fix_delta_hunks", lambda **_kwargs: _delta(TOUCHED))
+    context = AGG._late_discovery_context(
+        audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
+        prior_rows=tuple(
+            {"_eligible_primary_round": True, "run_id": 10 + index, "run_attempt": 1,
+             "head_sha": PREV}
+            for index in range(3)
+        ),
+        history_status="available", token="t",
+    )
+    assert context["eligible_round"] == 2
+    # Well under the internal cap, so a delta regression still blocks instead of
+    # being released as round_budget.
+    on_delta = _finding("on-delta", file=TOUCHED, line=12)
+    released, skip = LATE.classify_late_discovery(
+        findings=[on_delta], remaining_p1_ids=("on-delta",),
+        prior_open_findings=context["prior_open_findings"],
+        fix_delta_hunks=context["fix_delta_hunks"],
+        eligible_round=context["eligible_round"], round_limit=3,
+        line_tolerance=TOLERANCE,
+    )
+    assert (released, skip) == ((), None)
+
+
+def test_malformed_prior_open_entries_close_the_downgrade(capsys):
+    """An entry that names nothing could be a still-open repeat: fail closed."""
+    finding = _finding("fresh-major")
+    malformed = (
+        "old-id",
+        {"file": OLD_FILE},
+        {"id": "", "file": OLD_FILE, "category": ""},
+        {"id": "", "file": "", "category": "correctness"},
+    )
+    for entry in malformed:
+        relation = _relation([finding])
+        relation["open_findings"] = [entry]
+        assert LATE.discovery_context(
+            audit=_audit([finding], relation=relation), head_sha=HEAD,
+            eligible_round=2, fix_delta_hunks=_delta(TOUCHED),
+        ) is None
+        released, skip = LATE.classify_late_discovery(
+            findings=[finding], remaining_p1_ids=("fresh-major",),
+            prior_open_findings=(entry,), fix_delta_hunks=_delta(TOUCHED),
+            eligible_round=2, round_limit=3, line_tolerance=TOLERANCE,
+        )
+        assert (released, skip) == ((), "prior_open_findings_unavailable")
+    assert capsys.readouterr().err.count(
+        "GATE-LATE-DISCOVERY-SKIPPED: prior_open_findings_unavailable"
+    ) == len(malformed)
+
+    # An id-less entry with a real anchor is usable evidence, not malformed.
+    anchored = {"file": OLD_FILE, "category": "correctness", "line": 421}
+    accepted = LATE.discovery_context(
+        audit=_audit([finding], relation={**_relation([finding]), "open_findings": [anchored]}),
+        head_sha=HEAD, eligible_round=2, fix_delta_hunks=_delta(TOUCHED),
+    )
+    assert accepted["prior_open_findings"] == (anchored,)
+
+
+def test_decide_leaves_the_canonical_audit_untouched():
+    """The reviewer's bytes are read-only: only the disposition copy moves."""
+    fresh = _finding("scope-glob", file="scripts/delegate/scanned_root.py", line=99)
+    blocking = _finding("still-open")
+    audit = _audit([fresh, blocking], relation=_relation([fresh, blocking], prior_open=[blocking]))
+    before = copy.deepcopy(audit)
+    outcome = _decide(audit, _context([fresh, blocking], prior_open=[blocking]))
+    assert _released(outcome) == {"scope-glob": "late_discovery"}
+    assert outcome.disposition_audit.remaining_p1_ids == ("still-open",)
+    assert audit == before
+
+    green = _audit([fresh], relation=_relation([fresh]))
+    green_before = copy.deepcopy(green)
+    green_outcome = _decide(green, _context([fresh]))
+    assert (green_outcome.gate_result, green_outcome.reason_code) == (
+        "pass", "late_discovery_nonblocking",
+    )
+    assert green_outcome.disposition_audit.remaining_p1_ids == ()
+    assert green == green_before
 
 
 # --- synthetic replay of the #9555 eight-round loop --------------------------

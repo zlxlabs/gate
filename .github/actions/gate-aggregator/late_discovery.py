@@ -67,6 +67,20 @@ def anchor_in_fix_delta(
     return _load_neighbor_evidence().anchor_window_touched(hunks, line, tolerance)
 
 
+def _has_identity(item: Any) -> bool:
+    """A prior entry must be nameable: a non-empty id or a real anchor."""
+    if not isinstance(item, dict):
+        return False
+    finding_id = item.get("id")
+    if isinstance(finding_id, str) and finding_id:
+        return True
+    path, category = item.get("file"), item.get("category")
+    return (
+        isinstance(path, str) and bool(path)
+        and isinstance(category, str) and bool(category)
+    )
+
+
 def prior_open_findings(
     relation: Any, current_findings: Sequence[Any],
 ) -> Optional[tuple[dict[str, Any], ...]]:
@@ -79,15 +93,18 @@ def prior_open_findings(
     ever. Repeat and conflict entries stay: their prior row is what is still
     open.
 
-    ``None`` means the evidence is absent: no relation block, no
-    ``open_findings`` key, or a value that is not a list. An explicit empty
-    list is a real answer — nothing was left open. Absence is not a licence to
-    release, because it also hides every still-open repeat.
+    ``None`` means the evidence cannot be trusted: no relation block, no
+    ``open_findings`` key, a value that is not a list, or any entry that is not
+    an object with a non-empty id or a usable anchor. A malformed entry could
+    be a still-open repeat, so it closes the release instead of being skipped.
+    An explicit empty list is a real answer — nothing was left open.
     """
     if not isinstance(relation, dict) or "open_findings" not in relation:
         return None
     open_findings = relation.get("open_findings")
     if not isinstance(open_findings, list):
+        return None
+    if any(not _has_identity(item) for item in open_findings):
         return None
     items = relation.get("items")
     new_ids = {
@@ -100,7 +117,7 @@ def prior_open_findings(
     }
     return tuple(
         item for item in open_findings
-        if isinstance(item, dict) and not (
+        if not (
             isinstance(item.get("id"), str)
             and item["id"] in current_ids and item["id"] in new_ids
         )
@@ -201,9 +218,11 @@ def classify_late_discovery(
         return (), None
     if fix_delta_hunks is None:
         return (), "fix_delta_unavailable"
-    if not isinstance(prior_open_findings, (list, tuple)):
+    if not isinstance(prior_open_findings, (list, tuple)) or any(
+        not _has_identity(item) for item in prior_open_findings
+    ):
         return (), "prior_open_findings_unavailable"
-    prior = tuple(item for item in prior_open_findings if isinstance(item, dict))
+    prior = tuple(prior_open_findings)
     indexed = _finding_index(findings)
     at_cap = type(round_limit) is int and round_limit > 0 and eligible_round >= round_limit
     released: list[dict[str, str]] = []

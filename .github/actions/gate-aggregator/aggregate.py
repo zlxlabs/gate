@@ -566,8 +566,27 @@ def _latest_eligible_prior_head(prior_rows: Sequence[Any]) -> Optional[str]:
     return head
 
 
+def _prior_eligible_heads(prior_rows: Sequence[Any], head_sha: str) -> set[str]:
+    """Distinct heads already reviewed in an eligible prior round.
+
+    The cross-head budget counts commits, not workflow runs: rerunning the same
+    head re-reviews one tree, so it must not spend another round and trip the
+    brake early. The current head is excluded — it is this round.
+    """
+    heads: set[str] = set()
+    for row in prior_rows:
+        if not isinstance(row, dict) or row.get("_eligible_primary_round") is not True:
+            continue
+        row_head = row.get("head_sha")
+        if not isinstance(row_head, str) or not re.fullmatch(r"[0-9a-f]{40}", row_head):
+            continue
+        if row_head != head_sha:
+            heads.add(row_head)
+    return heads
+
+
 def _late_discovery_context(
-    *, audit: Any, repository: str, head_sha: str, tier: str,
+    *, audit: Any, repository: str, head_sha: str,
     prior_rows: Sequence[Any], history_status: str, token: str,
 ) -> Optional[dict[str, Any]]:
     """Evidence the decision core needs. ``None`` downgrades nothing."""
@@ -589,16 +608,9 @@ def _late_discovery_context(
     hunks = _FIX_DELTA.collect_fix_delta_hunks(
         repository=repository, prev_head=prev_head, head_sha=head_sha, token=token,
     )
-    prior_run_ids = [
-        row["run_id"] for row in prior_rows
-        if isinstance(row, dict) and type(row.get("run_id")) is int and row["run_id"] > 0
-    ]
-    budget = _CONVERGENCE.pr_round_budget(
-        prior_run_ids=prior_run_ids, current_run_id=max(prior_run_ids, default=1),
-        current_eligible=False, tier=tier,
-    )
     return _LATE_DISCOVERY.discovery_context(
-        audit=audit, head_sha=head_sha, eligible_round=budget["eligible_rounds"] + 1,
+        audit=audit, head_sha=head_sha,
+        eligible_round=len(_prior_eligible_heads(prior_rows, head_sha)) + 1,
         fix_delta_hunks=hunks,
     )
 
@@ -1096,7 +1108,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         )
         late_discovery_context = _late_discovery_context(
             audit=audit, repository=args.repository, head_sha=identity.head_sha,
-            tier=scope.tier, prior_rows=prior_rows,
+            prior_rows=prior_rows,
             history_status=convergence_history_status, token=token or "",
         )
     arbiter_release = _RELEASE.consume_arbiter_release(
