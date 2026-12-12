@@ -7,7 +7,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/gate-v2.yml"
 
 
 def test_convergence_handoff_contract():
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    jobs = workflow["jobs"]
     primary_steps = {step["name"]: step for step in jobs["primary"]["steps"] if "name" in step}
     job = jobs["convergence"]
     checkout, dns, download, run, diagnostic = job["steps"]
@@ -38,7 +39,11 @@ def test_convergence_handoff_contract():
     assert job["timeout-minutes"] == jobs["advisor"]["timeout-minutes"]
     assert "continue-on-error" not in job
     assert all("continue-on-error" not in step for step in job["steps"])
+    # The token and repository allow comparing two fixed commits, not fetching review history.
+    assert job.get("permissions", workflow["permissions"])["contents"] == "read"
     assert run["env"] == {
+        "REPOSITORY": "${{ github.repository }}",
+        "GH_TOKEN": "${{ github.token }}",
         "CURRENT_AUDIT_PATH": "${{ runner.temp }}/convergence-input/primary-review-audit.json",
         "PREVIOUS_FINDINGS_PATH": "${{ runner.temp }}/convergence-input/previous-findings.json",
         "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
