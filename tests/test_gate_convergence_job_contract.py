@@ -7,7 +7,7 @@ publishes the advisor's three-value verdict as its own check
 (`gate / convergence`, written by the GitHub Actions platform from the job
 name) for agent-config's resume-stop gate (agent-config#9572).
 
-Three invariants make it safe to add to a workflow every caller pins:
+Invariants that make it safe to add to a workflow every caller pins:
 
 - advisory isolation — the job never enters the `gate` aggregator's `needs`, so
   a red advisor cannot block a merge (and no job-level `continue-on-error` may
@@ -18,10 +18,19 @@ Three invariants make it safe to add to a workflow every caller pins:
   to the entry as `HEAD_SHA`. The job never reads the PR's live head
   (`pulls/<pr>`), because that value moves: sampling it before/after the entry
   leaves windows (a push that reverts, an empty read) in which another head's
-  convergence state would be published under this run's check.
+  convergence state would be published under this run's check;
+- the entry reports back the head it analysed (`CONVERGENCE-HEAD <sha>`, second
+  summary line) and a run only succeeds when that line equals the run's head
+  verbatim — passing `HEAD_SHA` in does not prove the entry used it.
+
+Operationally the job must also stay bounded and reapable: the entry's stdout /
+stderr go to temp files and only a bounded tail is read for diagnostics, and on
+timeout the entry's whole process group (it starts a new session) is killed
+before the `CONVERGENCE-JOB-ERROR` and `CONVERGENCE-RESULT` lines are emitted.
 
 success ⇔ (entry exit 0 AND first summary line `CONVERGENCE-VERDICT
-converging`); patch_chasing / uncertain / any exception is a failure with a
+converging` AND second summary line `CONVERGENCE-HEAD <this run's head>`);
+patch_chasing / uncertain / an unbound head / any exception is a failure with a
 grep-able `CONVERGENCE-JOB-ERROR:` reason.
 """
 from pathlib import Path
@@ -29,6 +38,7 @@ from pathlib import Path
 import os
 import re
 import subprocess
+import time
 
 import pytest
 import yaml
@@ -37,6 +47,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-v2.yml"
 HEAD_SHA = "h" * 40
+OTHER_HEAD_SHA = "f" * 40
 ENTRY = "scripts/review/review-convergence-advisor"
 VERDICT_RE = "CONVERGENCE-VERDICT (converging|patch_chasing|uncertain)"
 PARSED_VERDICTS = {
@@ -48,8 +59,10 @@ PARSED_VERDICTS = {
 # summary, printing CONVERGENCE-JOB-ERROR and writing the final
 # CONVERGENCE-RESULT line.
 PARSE_MARGIN_SECONDS = 120
+TAIL_BYTES_CONSTANT = "ENTRY_OUTPUT_TAIL_BYTES"
 
 STUB_SOURCE = '''import os
+import subprocess
 import sys
 import time
 
@@ -62,9 +75,26 @@ if env_path:
     with open(env_path, "w", encoding="utf-8") as record:
         for key in ("HEAD_SHA", "PR_NUMBER", "REPOSITORY"):
             record.write(f"{key}={os.environ.get(key, '')}\\n")
+child_marker = os.environ.get("FAKE_ENTRY_CHILD_MARKER")
+if child_marker:
+    # A descendant in the entry's own process group that outlives a kill of the
+    # direct child only: it proves the timeout path reaps the group.
+    subprocess.Popen([
+        sys.executable, "-c",
+        "import sys, time\\ntime.sleep(float(sys.argv[2]))\\n"
+        "open(sys.argv[1], 'a').write('ALIVE')",
+        child_marker, os.environ.get("FAKE_ENTRY_CHILD_SLEEP", "2"),
+    ])
 time.sleep(float(os.environ.get("FAKE_ENTRY_SLEEP", "0")))
 with open(os.environ["GITHUB_STEP_SUMMARY"], "w", encoding="utf-8") as summary:
     summary.write(os.environ.get("FAKE_SUMMARY_TEXT", ""))
+# Chatty entries write diagnostics before and after a large blob of noise, so a
+# bounded tail read can be told apart from an unbounded one.
+sys.stderr.write(os.environ.get("FAKE_ERROR_HEAD", ""))
+noise_bytes = int(os.environ.get("FAKE_ERROR_NOISE_BYTES", "0") or "0")
+if noise_bytes:
+    noise_line = "noise-" + "x" * 200 + "\\n"
+    sys.stderr.write(noise_line * (noise_bytes // len(noise_line) + 1))
 sys.stderr.write(os.environ.get("FAKE_ERROR_TEXT", ""))
 sys.exit(int(os.environ.get("FAKE_ENTRY_EXIT", "0")))
 '''
@@ -95,6 +125,18 @@ def _step():
     job = _job()
     assert len(job["steps"]) == 1
     return job["steps"][0]
+
+
+def _summary(*, first_line="CONVERGENCE-VERDICT converging", head_line=None,
+             extra_lines=()):
+    """Compose an entry summary: verdict first, then the analysed head."""
+    if head_line is None:
+        head_line = f"CONVERGENCE-HEAD {HEAD_SHA}"
+    lines = [first_line]
+    if head_line:
+        lines.append(head_line)
+    lines.extend(extra_lines)
+    return "\n".join(lines) + "\n"
 
 
 # ── structural contracts ─────────────────────────────────────────────────
@@ -152,7 +194,7 @@ def test_convergence_never_reads_the_live_pr_head():
     # bookkeeping, no head consistency verdict of any kind.
     assert "pulls/" not in run
     assert '"gh", "api"' not in run
-    for gone in ("head_before", "head_after", "head_moved", "expected_head", "pr_head_sha"):
+    for gone in ("head_before", "head_after", "head_moved", "pr_head_sha"):
         assert gone not in run, gone
     # the immutable input is this run's head, taken from the event and handed to
     # the entry explicitly rather than inherited by accident
@@ -184,6 +226,23 @@ def test_convergence_step_invokes_the_published_hub_entry():
     assert step["env"]["GH_REPO"] == "${{ github.repository }}"
     assert step["env"]["REPOSITORY"] == "${{ github.repository }}"
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
+
+
+def test_convergence_step_bounds_entry_output_and_reaps_its_process_group():
+    run = _step()["run"]
+    # reliability-convergence-unbounded-stderr: stdout/stderr go to temp files
+    # and only a bounded tail is read, so a chatty entry cannot accumulate in
+    # memory and diagnostics survive a killed entry.
+    assert "stderr=subprocess.PIPE" not in run
+    assert "stdout=subprocess.DEVNULL, stderr=subprocess.PIPE" not in run
+    assert 'stdout=out_handle, stderr=err_handle' in run
+    assert "read_tail(entry_stderr, ENTRY_OUTPUT_TAIL_BYTES)" in run
+    assert re.search(r"ENTRY_OUTPUT_TAIL_BYTES = (\d+)", run)
+    # reliability-convergence-timeout-descendants: the entry runs in its own
+    # session and the timeout path kills the whole group, not just the child.
+    assert "start_new_session=True" in run
+    assert "os.killpg(process.pid, signum)" in run
+    assert "terminate_entry(process)" in run
 
 
 # ── execution-level contracts (stub hub snapshot) ────────────────────────
@@ -230,20 +289,33 @@ def _run_step(tmp_path, *, extra_env, summary, cwd=REPO_ROOT, hub=None,
 
 
 def _run_convergence(tmp_path, *, summary_text=None, exit_code=0, error_text="",
-                     cwd=REPO_ROOT, hub=None):
+                     cwd=REPO_ROOT, hub=None, run_text=None, extra_env=None):
     summary = tmp_path / "summary.md"
+    env = {
+        "FAKE_SUMMARY_TEXT": _summary() if summary_text is None else summary_text,
+        "FAKE_ENTRY_EXIT": str(exit_code),
+        "FAKE_ERROR_TEXT": error_text,
+        "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
+        "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
+    }
+    env.update(extra_env or {})
     proc = _run_step(
-        tmp_path,
-        extra_env={
-            "FAKE_SUMMARY_TEXT": summary_text or "",
-            "FAKE_ENTRY_EXIT": str(exit_code),
-            "FAKE_ERROR_TEXT": error_text,
-            "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
-            "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
-        },
-        summary=summary, cwd=cwd, hub=hub,
+        tmp_path, extra_env=env, summary=summary, cwd=cwd, hub=hub,
+        run_text=run_text,
     )
     return proc, summary.read_text(encoding="utf-8")
+
+
+def _shrink_entry_timeout(run):
+    """Rewrite the entry timeout literal to 1s, leaving the code path intact."""
+    match = re.search(r"ENTRY_TIMEOUT_SECONDS = (\d+)", run)
+    assert match, "the entry timeout must stay a named, greppable budget"
+    timeout_seconds = int(match.group(1))
+    shrunk = run.replace(
+        f"ENTRY_TIMEOUT_SECONDS = {timeout_seconds}", "ENTRY_TIMEOUT_SECONDS = 1",
+    )
+    assert shrunk != run
+    return timeout_seconds, shrunk
 
 
 @pytest.mark.parametrize(
@@ -260,9 +332,9 @@ def _run_convergence(tmp_path, *, summary_text=None, exit_code=0, error_text="",
 def test_convergence_job_succeeds_only_on_converging_with_exit_zero(
     tmp_path, first_line, exit_code, expect_success,
 ):
+    summary_text = _summary(first_line=first_line) if first_line else ""
     proc, summary = _run_convergence(
-        tmp_path, summary_text=f"{first_line}\n" if first_line else "",
-        exit_code=exit_code,
+        tmp_path, summary_text=summary_text, exit_code=exit_code,
     )
     expected_verdict = PARSED_VERDICTS.get(first_line, "error")
     last_line = summary.strip().splitlines()[-1]
@@ -286,13 +358,57 @@ def test_convergence_job_succeeds_only_on_converging_with_exit_zero(
         assert all(line in proc.stdout for line in error_lines)
 
 
+@pytest.mark.parametrize(
+    "head_line,expect_success",
+    [
+        (f"CONVERGENCE-HEAD {HEAD_SHA}", True),
+        (f"CONVERGENCE-HEAD {OTHER_HEAD_SHA}", False),
+        ("", False),  # the entry never reported a head
+    ],
+)
+def test_convergence_job_requires_the_entry_to_report_this_runs_head(
+    tmp_path, head_line, expect_success,
+):
+    """feedback correctness-convergence-entry-head-binding, three states.
+
+    Handing HEAD_SHA to the entry does not prove the entry analysed it: the
+    summary's second line must echo this run's head verbatim, and converging
+    never survives a missing or foreign head.
+    """
+    proc, summary = _run_convergence(
+        tmp_path, summary_text=_summary(head_line=head_line),
+    )
+    if expect_success:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "head_unbound" not in summary
+        last_line = summary.strip().splitlines()[-1]
+        assert last_line == (
+            f"CONVERGENCE-RESULT verdict=converging exit=0 head={HEAD_SHA}"
+        )
+        return
+    assert proc.returncode != 0
+    bound_line = (
+        "CONVERGENCE-JOB-ERROR: reason=head_unbound "
+        f"actual={head_line or '-'} expected=CONVERGENCE-HEAD {HEAD_SHA}"
+    )
+    assert bound_line in summary
+    assert bound_line in proc.stdout
+    # a converging verdict for an unbound head is never published as success
+    last_line = summary.strip().splitlines()[-1]
+    assert last_line == (
+        f"CONVERGENCE-RESULT verdict=error exit=0 head={HEAD_SHA}"
+    )
+
+
 def test_convergence_job_keeps_the_advisors_verdict_reason_and_evidence(
     tmp_path,
 ):
-    summary_text = (
-        "CONVERGENCE-VERDICT patch_chasing\n"
-        "理由: 同一断言连续三轮失败，修复未触及断言\n"
-        "证据: gate-hub run 12345 summary artifact gate-run-12345\n"
+    summary_text = _summary(
+        first_line="CONVERGENCE-VERDICT patch_chasing",
+        extra_lines=(
+            "理由: 同一断言连续三轮失败，修复未触及断言",
+            "证据: gate-hub run 12345 summary artifact gate-run-12345",
+        ),
     )
     proc, summary = _run_convergence(tmp_path, summary_text=summary_text)
     assert proc.returncode != 0
@@ -309,6 +425,7 @@ def test_convergence_job_keeps_the_advisors_verdict_reason_and_evidence(
     ]
     assert logged == [
         "CONVERGENCE-SUMMARY: CONVERGENCE-VERDICT patch_chasing",
+        f"CONVERGENCE-SUMMARY: CONVERGENCE-HEAD {HEAD_SHA}",
         "CONVERGENCE-SUMMARY: 理由: 同一断言连续三轮失败，修复未触及断言",
         "CONVERGENCE-SUMMARY: 证据: gate-hub run 12345 summary artifact gate-run-12345",
     ]
@@ -325,7 +442,7 @@ def test_convergence_step_passes_the_pr_number_to_the_entry(tmp_path):
     proc = _run_step(
         tmp_path,
         extra_env={
-            "FAKE_SUMMARY_TEXT": "CONVERGENCE-VERDICT converging\n",
+            "FAKE_SUMMARY_TEXT": _summary(),
             "FAKE_ENTRY_EXIT": "0",
             "FAKE_ERROR_TEXT": "",
             "FAKE_ENTRY_ARGV_RECORD": str(argv_record),
@@ -361,7 +478,7 @@ def test_convergence_job_fails_loudly_when_the_entry_is_missing(tmp_path):
 def test_convergence_job_never_lets_error_lines_inject_workflow_commands(tmp_path):
     proc, summary = _run_convergence(
         tmp_path,
-        summary_text="CONVERGENCE-VERDICT converging\n",
+        summary_text=_summary(),
         error_text=(
             "REVIEW-CONVERGENCE-ERROR: pwned%0A::error::annotation\r\n"
             "::error::raw-line\n"
@@ -396,7 +513,7 @@ def test_convergence_job_hands_the_run_head_to_the_entry_and_reads_no_pr_head(
     proc = _run_step(
         tmp_path,
         extra_env={
-            "FAKE_SUMMARY_TEXT": "CONVERGENCE-VERDICT converging\n",
+            "FAKE_SUMMARY_TEXT": _summary(),
             "FAKE_ENTRY_EXIT": "0",
             "FAKE_ERROR_TEXT": "",
             "FAKE_ENTRY_ARGV_RECORD": str(argv_record),
@@ -422,6 +539,30 @@ def test_convergence_job_hands_the_run_head_to_the_entry_and_reads_no_pr_head(
     )
 
 
+def test_convergence_job_reads_only_a_bounded_stderr_tail(tmp_path):
+    """reliability-convergence-unbounded-stderr."""
+    early = "REVIEW-CONVERGENCE-ERROR: early-line\n"
+    late = "REVIEW-CONVERGENCE-ERROR: late-line\n"
+    proc, summary = _run_convergence(
+        tmp_path,
+        summary_text=_summary(),
+        error_text=late,
+        extra_env={
+            "FAKE_ERROR_HEAD": early,
+            # 1 MiB of noise between the two diagnostics: the tail (64 KiB) can
+            # only reach the last one
+            "FAKE_ERROR_NOISE_BYTES": str(1024 * 1024),
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    # the tail reaches the last diagnostic line ...
+    assert "::warning::REVIEW-CONVERGENCE-ERROR: late-line" in proc.stdout
+    assert "REVIEW-CONVERGENCE-ERROR: late-line" in summary
+    # ... and a line that fell out of the bounded window is never read at all
+    assert "early-line" not in proc.stdout + proc.stderr
+    assert "early-line" not in summary
+
+
 def test_convergence_job_reports_a_hung_entry_within_the_timeout_budget(tmp_path):
     job = _job()
     run = _step()["run"]
@@ -429,43 +570,54 @@ def test_convergence_job_reports_a_hung_entry_within_the_timeout_budget(tmp_path
     # parse/error margin has to fit inside the job's own timeout, or a hung entry
     # ends as a bare platform job timeout with no CONVERGENCE-JOB-ERROR and no
     # final CONVERGENCE-RESULT line.
-    match = re.search(r"ENTRY_TIMEOUT_SECONDS = (\d+)", run)
-    assert match, "the entry timeout must stay a named, greppable budget"
-    timeout_seconds = int(match.group(1))
+    timeout_seconds, shrunk = _shrink_entry_timeout(run)
     assert timeout_seconds + PARSE_MARGIN_SECONDS < job["timeout-minutes"] * 60
     assert "timeout=ENTRY_TIMEOUT_SECONDS" in run
-    # shrink the budget so the timeout path is observable in a test run: the
-    # substitution only rewrites the number, the code path stays the shipped one
-    shrunk = run.replace(
-        f"ENTRY_TIMEOUT_SECONDS = {timeout_seconds}", "ENTRY_TIMEOUT_SECONDS = 1",
-    )
-    assert shrunk != run
     argv_record = tmp_path / "argv.txt"
-    summary = tmp_path / "summary.md"
-    proc = _run_step(
+    proc, summary = _run_convergence(
         tmp_path,
-        extra_env={
-            "FAKE_ENTRY_ARGV_RECORD": str(argv_record),
-            "FAKE_ENTRY_SLEEP": "10",
-            "FAKE_ENTRY_EXIT": "0",
-            "FAKE_ERROR_TEXT": "",
-            "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
-            "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
-        },
-        summary=summary,
+        summary_text="",
         run_text=shrunk,
+        extra_env={"FAKE_ENTRY_ARGV_RECORD": str(argv_record), "FAKE_ENTRY_SLEEP": "10"},
     )
     assert proc.returncode != 0
     # the entry did run — a hang is not resolved by skipping it
     assert argv_record.read_text(encoding="utf-8") == "42"
-    text = summary.read_text(encoding="utf-8")
     assert (
         "CONVERGENCE-JOB-ERROR: reason=advisor_failed type=TimeoutExpired"
-    ) in text
+    ) in summary
     assert (
         "CONVERGENCE-JOB-ERROR: reason=advisor_failed type=TimeoutExpired"
     ) in proc.stdout
     # the last line still lands, so the check-run carries a reason
-    assert text.strip().splitlines()[-1] == (
+    assert summary.strip().splitlines()[-1] == (
         f"CONVERGENCE-RESULT verdict=error exit=1 head={HEAD_SHA}"
     )
+
+
+def test_convergence_job_kills_the_whole_entry_process_group_on_timeout(tmp_path):
+    """reliability-convergence-timeout-descendants."""
+    _, shrunk = _shrink_entry_timeout(_step()["run"])
+    child_marker = tmp_path / "descendant-alive.txt"
+    proc, summary = _run_convergence(
+        tmp_path,
+        summary_text="",
+        run_text=shrunk,
+        extra_env={
+            "FAKE_ENTRY_SLEEP": "10",
+            "FAKE_ENTRY_CHILD_MARKER": str(child_marker),
+            "FAKE_ENTRY_CHILD_SLEEP": "2",
+        },
+    )
+    assert proc.returncode != 0
+    assert (
+        "CONVERGENCE-JOB-ERROR: reason=advisor_failed type=TimeoutExpired"
+    ) in summary
+    # the descendant would write its marker 2s after the 1s timeout: give it the
+    # time it needs and assert the group kill (not just the direct child) got it
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if child_marker.exists():
+            break
+        time.sleep(0.2)
+    assert not child_marker.exists(), "entry descendant survived the timeout"

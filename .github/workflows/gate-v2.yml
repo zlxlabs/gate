@@ -2628,6 +2628,7 @@ jobs:
           python3 - "$gate_hub_dir" <<'PY'
           import os
           import re
+          import signal
           import subprocess
           import sys
           import tempfile
@@ -2637,10 +2638,36 @@ jobs:
           # （20min=1200s）：入口挂死时本 step 仍能打印 CONVERGENCE-JOB-ERROR 与
           # 末行 CONVERGENCE-RESULT，check-run 不会只剩 GitHub 的「job 超时」。
           ENTRY_TIMEOUT_SECONDS = 1020
+          # 入口诊断输出只读末尾这么多字节：一次运行可能吐出几十 MB，整块读进内存
+          # 既浪费也容易被一个话痨入口拖垮。首行可能被截断，所以只用来提取错误行。
+          ENTRY_OUTPUT_TAIL_BYTES = 65536
+
+          def read_tail(path, limit):
+              size = path.stat().st_size
+              with path.open("rb") as handle:
+                  if size > limit:
+                      handle.seek(size - limit)
+                  return handle.read(limit).decode("utf-8", errors="replace")
+
+          def terminate_entry(process):
+              # 入口以 start_new_session 启动，它就是自己进程组的组长（pgid == pid）。
+              # 只杀 direct child 会把它拉起的子进程留成孤儿：那些进程继续占住 runner，
+              # 并拖住本 step 后续的 CONVERGENCE-* 输出。先 TERM 整个进程组，不停再 KILL。
+              for signum in (signal.SIGTERM, signal.SIGKILL):
+                  try:
+                      os.killpg(process.pid, signum)
+                  except ProcessLookupError:
+                      pass
+                  try:
+                      return process.wait(timeout=15)
+                  except subprocess.TimeoutExpired:
+                      continue
+              return process.wait()
 
           verdict = "error"
           exit_code = "1"
           entry_ran = False
+          head_bound = False
           head_sha = os.environ["HEAD_SHA"]
           advisor_summary_text = ""
           advisor_error_lines = []
@@ -2650,39 +2677,62 @@ jobs:
               hub_dir = Path(sys.argv[1])
               pr_number = os.environ["PR_NUMBER"]
               with tempfile.TemporaryDirectory(prefix="convergence-") as temp_dir:
-                  advisor_summary = Path(temp_dir) / "summary.md"
+                  temp_path = Path(temp_dir)
+                  advisor_summary = temp_path / "summary.md"
+                  entry_stdout = temp_path / "entry.stdout"
+                  entry_stderr = temp_path / "entry.stderr"
                   advisor_env = os.environ.copy()
                   advisor_env["GITHUB_STEP_SUMMARY"] = str(advisor_summary)
                   # 唯一输入是本次 run 的不可变 head。绝不采样 PR 当前 head：
                   # 那个值随时可变，按它判定会把别的 head 的收敛状态冒充成本 run
                   # 的结论（变化后恢复、读取为空等窗口无法用采样消除）。
                   advisor_env["HEAD_SHA"] = head_sha
-                  completed = subprocess.run(
-                      ["python3", str(hub_dir / "scripts/review/review-convergence-advisor"), pr_number],
-                      env=advisor_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                      text=True, timeout=ENTRY_TIMEOUT_SECONDS,
-                  )
+                  # stdout/stderr 落到临时文件（而不是管道）：输出不在内存里无界累积，
+                  # 超时清理后也能拿到入口已经吐出来的错误行。
+                  with entry_stdout.open("wb") as out_handle, entry_stderr.open("wb") as err_handle:
+                      process = subprocess.Popen(
+                          ["python3", str(hub_dir / "scripts/review/review-convergence-advisor"), pr_number],
+                          env=advisor_env, stdin=subprocess.DEVNULL,
+                          stdout=out_handle, stderr=err_handle,
+                          start_new_session=True,
+                      )
+                      try:
+                          process.wait(timeout=ENTRY_TIMEOUT_SECONDS)
+                      except subprocess.TimeoutExpired:
+                          terminate_entry(process)
+                          raise
                   entry_ran = True
-                  exit_code = str(completed.returncode)
+                  exit_code = str(process.returncode)
                   advisor_error_lines = [
                       line[:500]
-                      for line in completed.stderr.splitlines()
+                      for line in read_tail(entry_stderr, ENTRY_OUTPUT_TAIL_BYTES).splitlines()
                       if line.startswith(("CONVERGENCE-", "REVIEW-CONVERGENCE-"))
                   ][:6]
                   advisor_summary_text = advisor_summary.read_text(encoding="utf-8")
-              first_line = (
-                  advisor_summary_text.splitlines()[0]
-                  if advisor_summary_text.splitlines() else ""
-              )
+              summary_lines = advisor_summary_text.splitlines()
+              first_line = summary_lines[0] if summary_lines else ""
+              head_line = summary_lines[1] if len(summary_lines) > 1 else ""
               match = re.fullmatch(
                   r"CONVERGENCE-VERDICT (converging|patch_chasing|uncertain)", first_line
               )
               if match is None:
                   raise ValueError("review_convergence_advisor_summary_invalid")
               verdict = match.group(1)
+              # 入口是跨仓发布面：把 HEAD_SHA 传进去并不能证明它按这个 sha 判定，
+              # 所以要求它在 summary 第二行回报自己实际分析的 head，并且与本 run 的
+              # head 逐字相等。缺失或不等一律 failure（本 job 不读 PR 当前 head）。
+              expected_head_line = f"CONVERGENCE-HEAD {head_sha}"
+              if head_line == expected_head_line:
+                  head_bound = True
+              else:
+                  error_reasons.append(
+                      f"head_unbound actual={head_line[:80] or '-'} expected={expected_head_line}"
+                  )
           except Exception as exc:
               verdict = "error"
               error_reasons.append(f"advisor_failed type={type(exc).__name__}")
+          if verdict != "error" and not head_bound:
+              verdict = "error"
           if verdict not in ("error", "converging"):
               error_reasons.append(f"verdict_not_converging verdict={verdict}")
           if entry_ran and exit_code != "0":
