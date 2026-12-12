@@ -132,7 +132,7 @@ _POLICY_BY_TIER = {
     "internal": (2, 5),
     "saas": (2, 8),
 }
-_PR_ROUND_LIMIT_BY_TIER = {"personal": 5, "internal": 8, "saas": 12}
+_PR_ROUND_LIMIT_BY_TIER = {"personal": 5, "internal": 5, "saas": 12}
 
 
 def validate_scope(scope: Scope) -> None:

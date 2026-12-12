@@ -168,7 +168,7 @@ def test_reason_domain_and_convergence_limits_remain_unchanged():
     assert LATE.SHADOW_CLASSIFICATIONS == ("repeat", "fix_delta", "redline", "late_discovery")
     assert "late_discovery_nonblocking" not in AGG.TERMINAL_REASON_DOMAIN
     assert "round_budget_nonblocking" not in AGG.TERMINAL_REASON_DOMAIN
-    assert CONV._PR_ROUND_LIMIT_BY_TIER == {"personal": 5, "internal": 8, "saas": 12}
+    assert CONV._PR_ROUND_LIMIT_BY_TIER == {"personal": 5, "internal": 5, "saas": 12}
 
 
 # --- 2. Four shadow classifications & precedence ----------------------------
