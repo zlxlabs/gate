@@ -168,7 +168,7 @@ def test_reason_domain_and_convergence_limits_remain_unchanged():
     assert LATE.SHADOW_CLASSIFICATIONS == ("repeat", "fix_delta", "redline", "late_discovery")
     assert "late_discovery_nonblocking" not in AGG.TERMINAL_REASON_DOMAIN
     assert "round_budget_nonblocking" not in AGG.TERMINAL_REASON_DOMAIN
-    assert CONV._PR_ROUND_LIMIT_BY_TIER == {"personal": 5, "internal": 8, "saas": 12}
+    assert CONV._PR_ROUND_LIMIT_BY_TIER == {"personal": 5, "internal": 5, "saas": 12}
 
 
 # --- 2. Four shadow classifications & precedence ----------------------------
@@ -1091,7 +1091,7 @@ def test_panel_and_summary_render_shadow_section_and_preserve_existing_shadow_li
         repository_id=IDENTITY.repository_id, pr_number=IDENTITY.pr,
     )
     panel = AGG.render_status_panel([row])
-    assert "PR 累计主审轮（影子）：`3/8 · collecting`" in panel
+    assert "PR 累计主审轮（影子）：`3/5 · collecting`" in panel
     assert "#### 后续轮次发现分类（影子，不影响本次结论）" in panel
     assert "按去重 head 计数，同 head 重跑不计数）：`3`" in panel
     for fid, cls in (("r1", "repeat"), ("d1", "fix_delta"), ("s1", "redline"), ("l1", "late_discovery")):

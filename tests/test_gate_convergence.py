@@ -1356,8 +1356,16 @@ def test_all_state_event_cells_are_callable():
 
 
 def test_pr_round_budget_uses_tier_specific_cross_head_limits():
-    expected_limits = {"personal": 5, "internal": 8, "saas": 12}
+    expected_limits = {"personal": 5, "internal": 5, "saas": 12}
     for tier, limit in expected_limits.items():
+        before_limit = CONV.pr_round_budget(
+            prior_run_ids=range(1, limit - 1),
+            current_run_id=limit - 1,
+            current_eligible=True,
+            tier=tier,
+        )
+        assert before_limit["eligible_rounds"] == limit - 1
+        assert before_limit["terminal_decision"] == "collecting"
         result = CONV.pr_round_budget(
             prior_run_ids=range(1, limit),
             current_run_id=limit,
