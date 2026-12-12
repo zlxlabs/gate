@@ -8,15 +8,58 @@ from pathlib import Path
 
 
 HOLD_MARKER = "[v2-tag-sync:hold]"
+UNHOLD_MARKER = "[v2-tag-sync:unhold]"
 HOLD_FILE = ".github/v2-tag-sync.hold"
 
 
+def commit_messages_from_log(raw: str | bytes) -> list[str]:
+    """Split ``git log --reverse -z --format=%B`` output into commit bodies.
+
+    ``-z`` terminates each record with NUL and does not add the extra newline
+    that ``%x00`` inside ``--format`` inserts between records. A trailing
+    empty field after the final NUL is not a commit.
+    """
+
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", "surrogateescape")
+    else:
+        text = raw
+    if not text:
+        return []
+    if "\0" not in text:
+        return [text]
+    parts = text.split("\0")
+    if parts and parts[-1] == "":
+        parts = parts[:-1]
+    return parts
+
+
+def range_is_held(messages: list[str]) -> bool:
+    """Walk ``current_v2..tip`` oldest-first. A later unhold clears an earlier hold.
+
+    A commit that contains both markers stays held: unhold only counts when
+    the hold marker is absent from that same message.
+    """
+
+    held = False
+    for message in messages:
+        if HOLD_MARKER in message:
+            held = True
+        elif UNHOLD_MARKER in message:
+            held = False
+    return held
+
+
 def evaluate_advance(
-    enabled: str, commit_message: str, hold_file: str | Path = HOLD_FILE
+    enabled: str,
+    commit_message: str,
+    hold_file: str | Path = HOLD_FILE,
+    commit_messages: list[str] | None = None,
 ) -> tuple[bool, str]:
     if enabled != "true":
         return False, "v2 tag sync disabled; set V2_TAG_SYNC_ENABLED=true after migration"
-    if HOLD_MARKER in commit_message:
+    messages = list(commit_messages) if commit_messages is not None else [commit_message]
+    if range_is_held(messages):
         return False, f"v2 tag sync held by commit message marker: {HOLD_MARKER}"
     path = Path(hold_file)
     try:
@@ -32,11 +75,14 @@ def evaluate_advance(
 
 
 def should_advance(
-    enabled: str, commit_message: str, hold_file: str | Path = HOLD_FILE
+    enabled: str,
+    commit_message: str,
+    hold_file: str | Path = HOLD_FILE,
+    commit_messages: list[str] | None = None,
 ) -> bool:
-    """Return whether this commit is allowed to advance the moving tag."""
+    """Return whether this range is allowed to advance the moving tag."""
 
-    allowed, _ = evaluate_advance(enabled, commit_message, hold_file)
+    allowed, _ = evaluate_advance(enabled, commit_message, hold_file, commit_messages)
     return allowed
 
 
@@ -57,8 +103,20 @@ def _remote_tag_sha(remote_result: str) -> str | None:
 def verify_remote_tag(
     intended_sha: str, push_exit_code: int, remote_result: str
 ) -> bool:
-    """Verify the remote ref, regardless of the local push exit status."""
+    """Verify the remote ref. A non-zero push is never success.
 
+    ``remote_sha == intended_sha`` must not hide a rejected
+    ``--force-with-lease`` or a concurrent push that happened to land on the
+    same commit. The remote value is still read from ``ls-remote`` and
+    compared, but only after the push itself exited 0.
+    """
+
+    if push_exit_code != 0:
+        print(
+            "remote v2 verification failed: push rejected "
+            f"(push exit code {push_exit_code})"
+        )
+        return False
     remote_sha = _remote_tag_sha(remote_result)
     if remote_sha is None:
         print(
@@ -83,10 +141,21 @@ def verify_remote_tag(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--enabled", required=True)
-    parser.add_argument("--commit-message", required=True)
+    parser.add_argument("--commit-message", default="")
+    parser.add_argument(
+        "--messages-file",
+        default="",
+        help="NUL-separated git log --reverse -z --format=%%B of current_v2..tip",
+    )
     parser.add_argument("--hold-file", default=HOLD_FILE)
     args = parser.parse_args(argv)
-    allowed, message = evaluate_advance(args.enabled, args.commit_message, args.hold_file)
+    commit_messages = None
+    if args.messages_file:
+        raw = Path(args.messages_file).read_bytes()
+        commit_messages = commit_messages_from_log(raw)
+    allowed, message = evaluate_advance(
+        args.enabled, args.commit_message, args.hold_file, commit_messages
+    )
     print(message)
     return 0 if allowed else 1
 
