@@ -2,7 +2,8 @@
 
 The job runs the same two producer legs as the shadow job, but it publishes the
 arbiter artifact (gzip+base64) for the required gate to consume, and it stays
-off unless the tier switch is the literal ``1`` and the shadow switch is not.
+off unless the tier switch is the literal ``1``. The shadow switch no longer
+mutes it (gate-hub#3057): observation and enforcement run independently.
 """
 from __future__ import annotations
 
@@ -101,10 +102,12 @@ def _tier_or_result(part: str, context: dict) -> bool:
     return all(_comparison(piece.strip(), context) for piece in _split_top_level(inner, "&&"))
 
 
-def test_enforce_if_is_tier_literal_and_mutually_exclusive_with_shadow():
+def test_enforce_if_is_tier_literal_and_not_muted_by_shadow():
     condition = _job()["if"]
     assert condition.startswith("${{ !cancelled() &&")
-    assert "vars.REPLY_ARBITER_SHADOW != '1'" in condition
+    # The shadow switch used to mute enforcement entirely. It must not appear
+    # in this condition at all: observation and enforcement are independent.
+    assert "REPLY_ARBITER_SHADOW" not in condition
     for tier, variable in (
         ("personal", "REPLY_ARBITER_ENFORCE_PERSONAL"),
         ("internal", "REPLY_ARBITER_ENFORCE_INTERNAL"),
@@ -118,8 +121,8 @@ def test_enforce_if_is_tier_literal_and_mutually_exclusive_with_shadow():
             "inputs.tier": tier, f"vars.{variable}": "1",
             "needs.primary.result": "failure",
         })) is True
-    # Both switches at '1': the shadow wins and enforce does not run (item 11).
-    assert _evaluate(condition, _context(**{"vars.REPLY_ARBITER_SHADOW": "1"})) is False
+    # Both switches at '1': the shadow keeps observing and enforce still runs.
+    assert _evaluate(condition, _context(**{"vars.REPLY_ARBITER_SHADOW": "1"})) is True
     refused = {
         "primary cancelled": {"needs.primary.result": "cancelled"},
         "primary skipped": {"needs.primary.result": "skipped"},
@@ -262,10 +265,13 @@ def _fake_gate_hub(tmp_path: Path) -> tuple[Path, Path, Path]:
         f"pathlib.Path({str(calls)!r}).open('a').write('review-reply-author\\n')\n"
         f"pathlib.Path(argv[argv.index('--out') + 1]).write_text(json.dumps({BUILTIN_REPLIES!r}))\n",
         encoding="utf-8")
+    prior_path = tmp_path / "prior-rounds.txt"
     (review / "review-arbiter").write_text(
         "import pathlib, sys\n"
         "argv = sys.argv[1:]\n"
         f"pathlib.Path({str(calls)!r}).open('a').write('review-arbiter\\n')\n"
+        f"pathlib.Path({str(prior_path)!r}).write_text("
+        "argv[argv.index('--prior-rounds') + 1])\n"
         f"pathlib.Path({str(received)!r}).write_text("
         "pathlib.Path(argv[argv.index('--author-replies') + 1]).read_text())\n"
         f"pathlib.Path(argv[argv.index('--out') + 1]).write_text({arbiter_artifact!r})\n",
@@ -292,7 +298,8 @@ def _comment(payload: dict | None, association: str = "OWNER") -> dict:
     return {"id": 1, "author_association": association, "body": body}
 
 
-def _run_legs(tmp_path: Path, comments: list[dict]) -> tuple[dict, list[str], dict, Path]:
+def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0"
+              ) -> tuple[dict, list[str], dict, Path]:
     """Run the real legs step block against stubbed gh + gate-hub entries."""
     _sparse_scripts(tmp_path)
     gate_hub, calls, received = _fake_gate_hub(tmp_path)
@@ -313,6 +320,7 @@ def _run_legs(tmp_path: Path, comments: list[dict]) -> tuple[dict, list[str], di
         "AGENT_REPLIES_STATUS": str(tmp_path / "agent-replies.env"),
         "GITHUB_OUTPUT": str(output),
         "PATH": _fake_gh(tmp_path, comments),
+        "PRIOR_ROUNDS": prior_rounds,
     }
     result = _bash(_step(_job(), LEGS)["run"], env, tmp_path)
     assert result.returncode == 0, result.stderr
@@ -342,6 +350,85 @@ def test_legs_step_falls_back_to_the_builtin_author_without_a_trusted_comment(tm
     assert outputs["author_exit"] == "0"
     assert outputs["author_source"] == "builtin_reply_author"
     assert json.loads(received.read_text(encoding="utf-8")) == BUILTIN_REPLIES
+
+
+def test_legs_step_forwards_the_resolved_prior_rounds_not_a_literal():
+    """--prior-rounds is this PR's resolved eligible-round count, never a hardcoded 0."""
+    legs = _step(_job(), LEGS)
+    invocations = [
+        line for line in _bash_lines(legs["run"])
+        if "review-arbiter" in line and "--primary-audit" in line
+    ]
+    assert len(invocations) == 1, invocations
+    value = shlex.split(invocations[0])[shlex.split(invocations[0]).index("--prior-rounds") + 1]
+    assert value == "$PRIOR_ROUNDS"
+    assert legs["env"]["PRIOR_ROUNDS"] == (
+        "${{ steps.enforce_prior_rounds.outputs.prior_rounds }}"
+    )
+    resolver = _step(_job(), "Resolve prior eligible primary rounds")
+    assert resolver["id"] == "enforce_prior_rounds"
+    assert resolver["if"] == "steps.enforce_preflight.outputs.status == 'ok'"
+    assert "_load_pr_convergence_history" in resolver["run"]
+    assert "_eligible_primary_round" in resolver["run"]
+    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" in resolver["run"]
+    # The aggregator the resolver imports is part of the job's sparse checkout.
+    checkout = _step(_job(), "Checkout gate tools for reply arbiter enforce")
+    assert ".github/actions/gate-aggregator" in checkout["env"]["GATE_CHECKOUT_SPARSE"]
+
+
+def _bash_lines(run: str) -> list[str]:
+    return re.sub(r"\\\n\s*", " ", run).splitlines()
+
+
+def test_prior_rounds_resolver_degrades_loudly_and_passes_a_real_count(tmp_path):
+    """The resolver step prints the history count, and a broken history is a logged 0."""
+    _sparse_scripts(tmp_path)
+    aggregator = tmp_path / "_gate-silo-src" / ".github" / "actions" / "gate-aggregator"
+    aggregator.mkdir(parents=True)
+    (aggregator / "aggregate.py").write_text(
+        "def _load_pr_convergence_history(**_kwargs):\n"
+        "    class History:\n"
+        "        rows = [\n"
+        "            {'_eligible_primary_round': True, 'run_id': 11},\n"
+        "            {'_eligible_primary_round': True, 'run_id': 22},\n"
+        "            {'_eligible_primary_round': False, 'run_id': 33},\n"
+        "            {'_eligible_primary_round': True, 'run_id': 99},\n"
+        "        ]\n"
+        "    return 'available', (), History()\n",
+        encoding="utf-8",
+    )
+    resolver = _step(_job(), "Resolve prior eligible primary rounds")
+    output = tmp_path / "github_output"
+    output.write_text("", encoding="utf-8")
+    env = {
+        "REPOSITORY": "zlxlabs/gate", "REPOSITORY_ID": "1", "PR_NUMBER": "7",
+        "RUN_ID": "99", "GITHUB_OUTPUT": str(output),
+    }
+    result = _bash(resolver["run"], env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" not in result.stderr
+    assert "prior_rounds=2" in output.read_text(encoding="utf-8")
+
+    (aggregator / "aggregate.py").write_text(
+        "def _load_pr_convergence_history(**_kwargs):\n"
+        "    return 'history_unavailable', (), None\n",
+        encoding="utf-8",
+    )
+    output.write_text("", encoding="utf-8")
+    result = _bash(resolver["run"], env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" in result.stderr
+    assert "prior_rounds=0" in output.read_text(encoding="utf-8")
+
+
+def test_legs_step_passes_the_nonzero_prior_rounds_to_the_arbiter(tmp_path):
+    """The value the legs step forwards is exactly what the arbiter receives."""
+    outputs, calls, _env, received = _run_legs(tmp_path, [_comment({
+        "schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)],
+    })], prior_rounds="3")
+    assert calls == ["review-arbiter"]
+    assert received.parent.joinpath("prior-rounds.txt").read_text(encoding="utf-8") == "3"
+    assert outputs["arbiter_exit"] == "0"
 
 
 def test_legs_step_asks_for_agent_replies_before_the_builtin_author():

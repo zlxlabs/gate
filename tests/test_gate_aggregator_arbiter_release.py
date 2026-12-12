@@ -117,7 +117,7 @@ def _b64(record) -> str:
     return base64.b64encode(gzip.compress(raw)).decode("ascii")
 
 
-def _release(audit, record, *, switch="1", attempt="1"):
+def _release(audit, record, *, switch="1", attempt="1", tier=None):
     audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
     return AGG._RELEASE.consume_arbiter_release(
         payload_b64=_b64(record),
@@ -128,6 +128,7 @@ def _release(audit, record, *, switch="1", attempt="1"):
         identity=IDENTITY,
         repository=REPO,
         audit_source_attempt=int(attempt) if attempt.isdigit() else 1,
+        tier=tier,
     )
 
 
@@ -237,7 +238,8 @@ def test_one_release_leaves_the_other_finding_in_remaining():
     assert _terminal_for(outcome)["disposition_receipt_consumption"]["remaining_p1_ids"] == ["p2"]
 
 
-def test_block_overturn_never_releases_and_keeps_the_gate_red():
+def test_block_overturn_never_releases_without_a_tier_and_keeps_the_gate_red():
+    """Callers that omit ``tier`` keep the strictest policy (must_respond only)."""
     audit = _audit(_finding("p1", gate_action="block"), _finding("p2"))
     record = _bound_record(audit, _overturn("p1"), _overturn("p2"))
     consumed = _release(audit, record)
@@ -246,6 +248,40 @@ def test_block_overturn_never_releases_and_keeps_the_gate_red():
     outcome = _evaluate(audit, consumed)
     assert outcome.gate_result == "fail"
     assert "p1" in outcome.disposition_audit.remaining_p1_ids
+
+
+@pytest.mark.parametrize("tier", ["personal", "internal"])
+def test_personal_and_internal_release_a_fully_evidenced_block(tier):
+    """gate-hub#3057: personal/internal may release a block, evidence checks unchanged."""
+    audit = _audit(_finding("p1", gate_action="block"))
+    record = _bound_record(audit, _overturn("p1"))
+    consumed = _release(audit, record, tier=tier)
+    assert [item["finding_id"] for item in consumed["released"]] == ["p1"]
+    assert consumed["rejected"] == []
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "pass"
+    assert outcome.reason_code == "arbiter_release_resolved"
+
+
+@pytest.mark.parametrize("tier", ["saas", None, "unknown"])
+def test_saas_and_unset_tier_still_refuse_a_block(tier):
+    audit = _audit(_finding("p1", gate_action="block"))
+    consumed = _release(audit, _bound_record(audit, _overturn("p1")), tier=tier)
+    assert consumed is None
+
+
+def test_block_release_still_demands_the_full_evidence_gate():
+    """Widening the gate_action set must not loosen any other binding check."""
+    audit = _audit(_finding("p1", gate_action="block"))
+    record = _bound_record(audit, _overturn("p1"))
+    record["decisions"][0].update(author_reply_digest="")
+    assert _release(audit, record, tier="internal") is None
+    record = _bound_record(audit, _overturn("p1"))
+    record["decisions"][0].update(producer_family="")
+    assert _release(audit, record, tier="internal") is None
+    record = _bound_record(audit, _overturn("p1"))
+    record["premise_checks"][0]["checks"][0].update(status="fail")
+    assert _release(audit, record, tier="personal") is None
 
 
 def test_same_family_overturn_is_released_with_both_families_recorded_as_is():
