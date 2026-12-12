@@ -248,7 +248,8 @@ def test_fix1_literal_pathspecs_isolates_glob_filenames_in_real_git(
     _git(repo, "commit", "-qm", "base")
     prev_sha = _git(repo, "rev-parse", "HEAD")
 
-    # Modify glob-named files near line 2..4, and decoy files far away at line 50..70.
+    # Modify glob-named files near line 2..4, decoy files far away at line 50..70,
+    # and add an extra glob-matching file a1b.py (status A -> NOT passed to unified diff).
     edits = {
         "a*b.py": (2, "glob star changed\n"),
         "axb.py": (50, "decoy star changed\n"),
@@ -261,13 +262,15 @@ def test_fix1_literal_pathspecs_isolates_glob_filenames_in_real_git(
         lines = list(base_lines)
         lines[line_no - 1] = content
         (repo / name).write_text("".join(lines), encoding="utf-8")
-    _git(repo, "add", "--", *files)
+    (repo / "a1b.py").write_text("added glob decoy\n", encoding="utf-8")
+    _git(repo, "add", "--", *files, "a1b.py")
     _git(repo, "commit", "-qm", "head")
     head_sha = _git(repo, "rev-parse", "HEAD")
 
     neighbor = FIX_DELTA._neighbor()
     real_run_git = neighbor._run_git
     recorded_argvs: list[list[str]] = []
+    unified_stdouts: list[str] = []
 
     class _LocalCollector:
         def __init__(self, **_kwargs):
@@ -284,7 +287,10 @@ def test_fix1_literal_pathspecs_isolates_glob_filenames_in_real_git(
 
     def spy_run_git(argv, **kwargs):
         recorded_argvs.append(list(argv))
-        return real_run_git(argv, **kwargs)
+        result = real_run_git(argv, **kwargs)
+        if "--unified=0" in argv:
+            unified_stdouts.append(result.stdout.decode("utf-8", errors="replace"))
+        return result
 
     monkeypatch.setattr(neighbor, "_Collector", _LocalCollector)
     monkeypatch.setattr(neighbor, "_run_git", spy_run_git)
@@ -294,10 +300,17 @@ def test_fix1_literal_pathspecs_isolates_glob_filenames_in_real_git(
     )
     assert skip is None
     assert hunks is not None
-    # Every git call carries --literal-pathspecs before diff, and per-file diffs keep --.
+    # Every git call carries --literal-pathspecs before diff, and all modified files
+    # are diffed in ONE batched --unified=0 call keeping --.
     assert recorded_argvs and all("--literal-pathspecs" in argv for argv in recorded_argvs)
-    per_file_argvs = [argv for argv in recorded_argvs if "--unified=0" in argv]
-    assert per_file_argvs and all("--" in argv for argv in per_file_argvs)
+    unified_argvs = [argv for argv in recorded_argvs if "--unified=0" in argv]
+    assert len(unified_argvs) == 1
+    assert "--" in unified_argvs[0]
+    # Because --literal-pathspecs is active, added a1b.py (not in modified paths)
+    # is never expanded by glob a*b.py / a?b.py in the batched diff stdout.
+    assert len(unified_stdouts) == 1
+    assert "diff --git a/a1b.py" not in unified_stdouts[0]
+    assert hunks["a1b.py"] is None
 
     # Positive: each glob-named file gets ONLY its own line hunk, never the decoy's.
     assert hunks["a*b.py"] == [(2, 1, 2, 1)]
@@ -510,7 +523,9 @@ def test_skip_history_and_head_mismatches_log_exact_reasons(capsys, monkeypatch)
         prior_rows=({"_eligible_primary_round": True, "run_id": 20, "run_attempt": 1},),
         history_status="available", token="tok",
     )
-    assert bad_prior["skip_reason"] == "prior_eligible_round_head_unavailable"
+    assert bad_prior == {
+        "status": "skipped", "skip_reason": "eligible_history_malformed", "eligible_round": None,
+    }
 
     wrong_head = AGG._late_discovery_context(
         audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
@@ -530,11 +545,76 @@ def test_skip_history_and_head_mismatches_log_exact_reasons(capsys, monkeypatch)
     err = capsys.readouterr().err
     for marker in (
         "GATE-LATE-DISCOVERY-SKIPPED: history_unavailable",
-        "GATE-LATE-DISCOVERY-SKIPPED: prior_eligible_round_head_unavailable",
+        "GATE-LATE-DISCOVERY-SKIPPED: eligible_history_malformed",
         "GATE-LATE-DISCOVERY-SKIPPED: prev_head_not_prior_eligible_round",
         "GATE-LATE-DISCOVERY-SKIPPED: same_head",
     ):
         assert marker in err
+
+
+def test_malformed_eligible_history_skips_instead_of_undercounting(capsys, monkeypatch):
+    """Any eligible row with missing/malformed head skips the round; valid rows classify."""
+    finding = _finding("fresh", file="scripts/delegate/other.py", line=99)
+    audit = _audit([finding], relation=_relation([finding]))
+    monkeypatch.setattr(FIX_DELTA, "collect_fix_delta_hunks", lambda **_kw: (_delta(TOUCHED), None))
+
+    # Positive: all eligible rows valid (ineligible row without head_sha is ignored).
+    valid_rows = (
+        {"_eligible_primary_round": True, "run_id": 10, "run_attempt": 1, "head_sha": "3" * 40},
+        {"_eligible_primary_round": True, "run_id": 20, "run_attempt": 1, "head_sha": PREV},
+        {"_eligible_primary_round": False, "run_id": 30, "run_attempt": 1},
+    )
+    ready_ctx = AGG._late_discovery_context(
+        audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
+        prior_rows=valid_rows, history_status="available", token="tok",
+    )
+    assert ready_ctx["status"] == "ready"
+    assert ready_ctx["eligible_round"] == 3
+    valid_outcome = _evaluate(audit, ready_ctx, prior_runs=(10, 20))
+    assert valid_outcome.late_discovery_shadow["status"] == "classified"
+    assert _shadow_map(valid_outcome) == {"fresh": "late_discovery"}
+
+    # Negative: one valid eligible row plus one eligible row with malformed head_sha
+    # must skip with eligible_history_malformed (never undercount or classify partially).
+    bad_rows_variants = (
+        {"_eligible_primary_round": True, "run_id": 15, "run_attempt": 1},
+        {"_eligible_primary_round": True, "run_id": 15, "run_attempt": 1, "head_sha": "not-a-sha"},
+        {"_eligible_primary_round": True, "run_id": 15, "run_attempt": 1, "head_sha": ["1" * 40]},
+        {"_eligible_primary_round": True, "run_id": "bad", "run_attempt": 1, "head_sha": "4" * 40},
+    )
+    baseline = _evaluate(audit, None, prior_runs=(10, 20))
+    for malformed_row in bad_rows_variants:
+        capsys.readouterr()
+        mixed_rows = (
+            {"_eligible_primary_round": True, "run_id": 20, "run_attempt": 1, "head_sha": PREV},
+            malformed_row,
+        )
+        ctx = AGG._late_discovery_context(
+            audit=audit, repository="zlxlabs/gate", head_sha=HEAD,
+            prior_rows=mixed_rows, history_status="available", token="tok",
+        )
+        assert ctx == {
+            "status": "skipped", "skip_reason": "eligible_history_malformed", "eligible_round": None,
+        }
+        assert "GATE-LATE-DISCOVERY-SKIPPED: eligible_history_malformed" in capsys.readouterr().err
+        outcome = _evaluate(audit, ctx, prior_runs=(10, 20))
+        assert outcome.late_discovery_shadow == ctx
+        assert (outcome.gate_result, outcome.classification, outcome.reason_code) == (
+            baseline.gate_result, baseline.classification, baseline.reason_code,
+        )
+        assert outcome.disposition_audit.remaining_p1_ids == baseline.disposition_audit.remaining_p1_ids
+        envelope = AGG.build_terminal_envelope(
+            repository="zlxlabs/gate",
+            identity=IDENTITY.__class__(**{**IDENTITY.__dict__, "head_sha": HEAD, "run_id": audit["run_id"]}),
+            quality_result="success", primary_result="failure", review_expected=True,
+            is_draft=False, runner="self", outcome=outcome,
+        )
+        row = AGG._terminal_row(
+            envelope, repository="zlxlabs/gate",
+            repository_id=IDENTITY.repository_id, pr_number=IDENTITY.pr,
+        )
+        panel = AGG.render_status_panel([row])
+        assert "已跳过（原因：`eligible_history_malformed`）" in panel
 
 
 def test_skip_fix_delta_failures_and_module_isolated_patching(capsys, monkeypatch, tmp_path):
@@ -606,8 +686,10 @@ def test_fix_delta_reads_unicode_paths_and_holds_hunkless_files_whole(
     monkeypatch, tmp_path,
 ):
     unicode_path = "scripts/delegate/中文 名字.py"
+    tricky_path = "scripts/foo b/bar.py"
     name_status = b"\0".join([
         b"M", unicode_path.encode("utf-8"),
+        b"M", tricky_path.encode("utf-8"),
         b"M", b"assets/logo.png",
         b"R100", b"old/name.py", b"new/name.py",
         b"A", b"scripts/added.py",
@@ -627,15 +709,20 @@ def test_fix_delta_reads_unicode_paths_and_holds_hunkless_files_whole(
         def _fetch_commit_into(self, _caller_dir, _sha):
             return None
 
+    batched_diff = (
+        f"diff --git a/{unicode_path} b/{unicode_path}\n"
+        "@@ -40,0 +40,2 @@\n+x\n+y\n"
+        f"diff --git a/{tricky_path} b/{tricky_path}\n"
+        "@@ -5 +5 @@\n-old\n+new\n"
+        "diff --git a/assets/logo.png b/assets/logo.png\n"
+        "Binary files a/assets/logo.png and b/assets/logo.png differ\n"
+    ).encode("utf-8")
+
     def fake_run_git(argv, *, cwd=None, timeout_s):
         calls.append(list(argv))
         if "--name-status" in argv:
             return subprocess.CompletedProcess(argv, 0, stdout=name_status, stderr=b"")
-        if argv[-1] == unicode_path:
-            return subprocess.CompletedProcess(
-                argv, 0, stdout=b"@@ -40,0 +40,2 @@\n+x\n+y\n", stderr=b"",
-            )
-        return subprocess.CompletedProcess(argv, 0, stdout=b"", stderr=b"")
+        return subprocess.CompletedProcess(argv, 0, stdout=batched_diff, stderr=b"")
 
     monkeypatch.setattr(neighbor, "_Collector", _Collector)
     monkeypatch.setattr(neighbor, "_run_git", fake_run_git)
@@ -643,13 +730,79 @@ def test_fix_delta_reads_unicode_paths_and_holds_hunkless_files_whole(
         repository="zlxlabs/gate", prev_head=PREV, head_sha=HEAD, token="t",
     )
     assert skip is None
+    assert len(calls) == 2
+    assert calls[1][-4:] == ["--", unicode_path, tricky_path, "assets/logo.png"]
     assert hunks[unicode_path] == [(40, 0, 40, 2)]
+    assert hunks[tricky_path] == [(5, 1, 5, 1)]
     assert hunks["assets/logo.png"] is None
     assert hunks["old/name.py"] is None and hunks["new/name.py"] is None
     assert hunks["scripts/added.py"] is None
     assert calls and all(
         argv[3:6] == ["-c", "core.quotepath=false", "--literal-pathspecs"] for argv in calls
     ), calls
+
+
+def test_unhashable_shadow_fields_never_crash_history_or_classification():
+    """Unhashable classification/status/category/relation values never raise TypeError."""
+    base = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
+        "repository_id": IDENTITY.repository_id, "pr_number": IDENTITY.pr,
+        "run_id": 1, "run_attempt": 1, "head_sha": HEAD, "gate_result": "fail",
+        "classification": "code_fail", "reason_code": "primary_findings",
+        "primary_result": "failure", "audit": {"available": True},
+        "convergence_shadow": {
+            "history_status": "available", "eligible_rounds": 2, "limit": 8,
+            "terminal_decision": "collecting", "eligible_this_round": True,
+        },
+    }
+    for bad_cls in ({}, [], None):
+        malformed_record = {
+            **base,
+            "late_discovery_shadow": {
+                "status": "classified",
+                "eligible_round": 2,
+                "items": [{"finding_id": "f1", "classification": bad_cls}],
+            },
+        }
+        row = AGG._terminal_row(
+            malformed_record, repository="zlxlabs/gate",
+            repository_id=IDENTITY.repository_id, pr_number=IDENTITY.pr,
+        )
+        assert "late_discovery_shadow" not in row
+        assert (row["gate_result"], row["classification"], row["reason_code"]) == (
+            "fail", "code_fail", "primary_findings",
+        )
+        # Direct panel render with unprojected unhashable classification also does not crash.
+        raw_row = {
+            **row,
+            "late_discovery_shadow": malformed_record["late_discovery_shadow"],
+        }
+        assert "f1" in AGG.render_status_panel([raw_row])
+
+    # Unhashable status / finding_id in project_shadow_record returns None cleanly.
+    assert LATE.project_shadow_record({"status": {}, "skip_reason": "x"}) is None
+    assert LATE.project_shadow_record({
+        "status": "classified", "eligible_round": 2,
+        "items": [{"finding_id": [], "classification": "repeat"}],
+    }) is None
+
+    # Unhashable relation_to_previous in prior_open_findings returns skip cleanly.
+    f1 = _finding("f1")
+    for bad_rel in ({}, []):
+        rel = _relation([f1])
+        rel["open_findings"] = [_projected(f1)]
+        rel["items"][0]["relation_to_previous"] = bad_rel
+        assert LATE.prior_open_findings(rel, [f1]) == (None, "same_id_ambiguity")
+
+    # Unhashable category in classify_late_discovery never raises TypeError.
+    weird = _finding("weird", file=OLD_FILE, line=99, category=["security"])
+    items, skip = LATE.classify_late_discovery(
+        findings=[weird], remaining_p1_ids=("weird",),
+        prior_open_findings=(), fix_delta_hunks=_delta(TOUCHED),
+        eligible_round=2, line_tolerance=TOLERANCE,
+    )
+    assert skip is None
+    assert items == ({"finding_id": "weird", "classification": "late_discovery"},)
 
 
 def test_skip_malformed_and_missing_prior_open_entries(capsys):

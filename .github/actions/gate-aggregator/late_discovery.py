@@ -34,44 +34,39 @@ _REDLINE_CATEGORIES = frozenset({"security", "test_integrity"})
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
 
 
-def latest_eligible_prior_head(prior_rows: Sequence[Any]) -> Optional[str]:
-    """Head of the most recent eligible prior round, or ``None``.
+def analyze_eligible_prior_rows(
+    prior_rows: Sequence[Any], head_sha: str,
+) -> tuple[Optional[str], Optional[set[str]], Optional[str]]:
+    """Validate eligible prior rows and return ``(latest_head, prior_heads, skip_reason)``.
 
-    ``fix_delta`` may only be taken from a head the history itself marks as an
-    eligible primary round.
+    Every row marked ``_eligible_primary_round is True`` must carry a valid
+    40-hex ``head_sha`` and positive integer ``run_id`` / ``run_attempt``.
+    A malformed eligible row returns ``(None, None, "eligible_history_malformed")``
+    rather than undercounting rounds or choosing the wrong baseline head.
+    Cross-commit round counting deduplicates by head SHA and excludes ``head_sha``.
     """
     latest: Optional[tuple[int, int]] = None
-    head: Optional[str] = None
-    for row in prior_rows:
-        if not isinstance(row, dict) or row.get("_eligible_primary_round") is not True:
-            continue
-        row_head, run_id, attempt = row.get("head_sha"), row.get("run_id"), row.get("run_attempt")
-        if not isinstance(row_head, str) or not _SHA40_RE.fullmatch(row_head):
-            continue
-        if type(run_id) is not int or type(attempt) is not int:
-            continue
-        key = (run_id, attempt)
-        if latest is None or key > latest:
-            latest, head = key, row_head
-    return head
-
-
-def prior_eligible_heads(prior_rows: Sequence[Any], head_sha: str) -> set[str]:
-    """Distinct heads already reviewed in an eligible prior round.
-
-    Cross-commit round counting deduplicates by head SHA so rerunning the same
-    head never increments the round count. The current head is excluded.
-    """
+    latest_head: Optional[str] = None
     heads: set[str] = set()
     for row in prior_rows:
         if not isinstance(row, dict) or row.get("_eligible_primary_round") is not True:
             continue
         row_head = row.get("head_sha")
-        if not isinstance(row_head, str) or not _SHA40_RE.fullmatch(row_head):
-            continue
+        run_id = row.get("run_id")
+        attempt = row.get("run_attempt")
+        if (
+            type(row_head) is not str
+            or not _SHA40_RE.fullmatch(row_head)
+            or type(run_id) is not int or run_id <= 0
+            or type(attempt) is not int or attempt <= 0
+        ):
+            return None, None, "eligible_history_malformed"
+        key = (run_id, attempt)
+        if latest is None or key > latest:
+            latest, latest_head = key, row_head
         if row_head != head_sha:
             heads.add(row_head)
-    return heads
+    return latest_head, heads, None
 
 
 def skipped_shadow(reason: str, *, eligible_round: Optional[int] = None) -> dict[str, Any]:
@@ -108,10 +103,12 @@ def project_shadow_record(raw: Any) -> Optional[dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     status = raw.get("status")
+    if type(status) is not str:
+        return None
     eligible_round = raw.get("eligible_round")
     if status == "skipped":
         reason = raw.get("skip_reason")
-        if not isinstance(reason, str) or not reason:
+        if type(reason) is not str or not reason:
             return None
         if eligible_round is not None and (type(eligible_round) is not int or eligible_round < 1):
             return None
@@ -127,9 +124,9 @@ def project_shadow_record(raw: Any) -> Optional[dict[str, Any]]:
             if not isinstance(item, dict):
                 return None
             finding_id, classification = item.get("finding_id"), item.get("classification")
-            if not isinstance(finding_id, str) or not finding_id:
+            if type(finding_id) is not str or not finding_id:
                 return None
-            if classification not in _SHADOW_CLASSIFICATION_SET:
+            if type(classification) is not str or classification not in _SHADOW_CLASSIFICATION_SET:
                 return None
             projected.append({"finding_id": finding_id, "classification": classification})
         return build_shadow_record(eligible_round=eligible_round, items=projected)
@@ -164,7 +161,7 @@ def anchor_in_fix_delta(
     A created/deleted/binary/rename file maps to ``None`` and counts whole-file.
     A lineless finding on a touched file also counts as on the delta.
     """
-    if not isinstance(path, str) or path not in hunks_by_file:
+    if type(path) is not str or path not in hunks_by_file:
         return False
     hunks = hunks_by_file[path]
     if hunks is None or type(line) is not int:
@@ -272,6 +269,8 @@ def prior_open_findings(
         if rel_item is None:
             return None, "same_id_ambiguity"
         rel = rel_item.get("relation_to_previous")
+        if type(rel) is not str:
+            return None, "same_id_ambiguity"
         if rel == "new":
             if finding_id in referenced_prior_ids:
                 return None, "same_id_ambiguity"
@@ -440,9 +439,12 @@ def classify_late_discovery(
         finding = indexed.get(finding_id)
         if finding is None:
             return (), "finding_record_missing"
+        category = finding.get("category")
         if is_still_open(finding_id, finding, prior, line_tolerance):
             classification = "repeat"
-        elif finding.get("severity") == "blocker" or finding.get("category") in _REDLINE_CATEGORIES:
+        elif finding.get("severity") == "blocker" or (
+            type(category) is str and category in _REDLINE_CATEGORIES
+        ):
             classification = "redline"
         elif anchor_in_fix_delta(
             fix_delta_hunks, finding.get("file"), finding.get("line"), line_tolerance,

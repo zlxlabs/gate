@@ -8,11 +8,11 @@ into a greppable ``GATE-LATE-DISCOVERY-SKIPPED:`` line plus ``(None, reason)``
 so shadow classification marks itself skipped rather than guessing.
 
 Paths are read with ``core.quotepath=false`` and NUL-separated name-status
-output, and per-file diffs pass top-level ``--literal-pathspecs`` together with
-``--`` so filenames containing glob characters (``*``, ``?``, ``[``) never match
-other files. A changed file with no text hunk (binary, mode-only, pure rename,
-typechange, empty add/delete) maps to ``None`` so the whole file counts as
-touched.
+output, and modified paths are diffed in a single batched ``git diff`` call
+with top-level ``--literal-pathspecs`` together with ``--`` so filenames
+containing glob characters (``*``, ``?``, ``[``) never match other files. A
+changed file with no text hunk (binary, mode-only, pure rename, typechange,
+empty add/delete) maps to ``None`` so the whole file counts as touched.
 """
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 _CANONICAL_NEIGHBOR_NAME = "gate_neighbor_evidence_from_aggregate"
 _WHOLE_FILE_STATUSES = frozenset({"A", "D", "R", "C", "T"})
@@ -93,6 +93,35 @@ def _name_status_entries(payload: bytes) -> Optional[list[tuple[str, list[str]]]
     return entries
 
 
+def _parse_batched_hunks(
+    diff_text: str,
+    modified_paths: Sequence[str],
+    parse_hunks: Any,
+) -> dict[str, list[tuple[int, int, int, int]]]:
+    """Split one multi-file ``git diff --unified=0`` payload into per-path hunks.
+
+    Because ``--no-renames --no-ext-diff --src-prefix=a/ --dst-prefix=b/`` is
+    passed and only ``M`` paths are requested, every canonical unquoted section
+    starts with ``diff --git a/<path> b/<path>``. Unrecognized headers reset
+    ``current_path`` to ``None`` so hunks never bleed into another file.
+    """
+    header_to_path = {f"diff --git a/{path} b/{path}": path for path in modified_paths}
+    hunk_lines_by_path: dict[str, list[str]] = {}
+    current_path: Optional[str] = None
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            current_path = header_to_path.get(line)
+            if current_path is not None:
+                hunk_lines_by_path.setdefault(current_path, [])
+            continue
+        if current_path is not None and line.startswith("@@ "):
+            hunk_lines_by_path[current_path].append(line)
+    return {
+        path: parse_hunks("\n".join(lines))
+        for path, lines in hunk_lines_by_path.items()
+    }
+
+
 def collect_fix_delta_hunks(
     *, repository: str, prev_head: str, head_sha: str, token: str,
 ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
@@ -133,6 +162,7 @@ def collect_fix_delta_hunks(
         if entries is None:
             return _skip("git_name_status_unparsable")
         hunks: dict[str, Any] = {}
+        modified_paths: list[str] = []
         for status, paths in entries:
             canonical = [path for path in paths if neighbor.is_canonical_path(path)]
             if not canonical:
@@ -142,18 +172,30 @@ def collect_fix_delta_hunks(
                     hunks[path] = None
                 continue
             path = canonical[-1]
+            if path not in hunks:
+                modified_paths.append(path)
+        if modified_paths:
             file_diff = neighbor._run_git(
-                _git(str(caller_dir), "diff", "--unified=0", prev_head, head_sha, "--", path),
+                _git(
+                    str(caller_dir),
+                    "diff", "--unified=0", "--no-renames", "--no-ext-diff",
+                    "--src-prefix=a/", "--dst-prefix=b/",
+                    prev_head, head_sha, "--", *modified_paths,
+                ),
                 timeout_s=neighbor._GIT_DIFF_TIMEOUT_S,
             )
             if file_diff.returncode != 0:
                 return _skip("git_diff_failed")
-            parsed = neighbor.parse_unified_zero_hunks(
+            parsed_by_path = _parse_batched_hunks(
                 file_diff.stdout.decode("utf-8", errors="replace"),
+                modified_paths,
+                neighbor.parse_unified_zero_hunks,
             )
-            # No text hunk (binary, mode-only, empty payload) means there is no
-            # line to match: hold the whole file as touched instead of missing it.
-            hunks[path] = parsed or None
+            for path in modified_paths:
+                # No text hunk (binary, mode-only, empty payload, or quoted
+                # header) means there is no line to match: hold the whole file
+                # as touched instead of missing it.
+                hunks[path] = parsed_by_path.get(path) or None
         return hunks, None
     except subprocess.TimeoutExpired:
         return _skip("git_diff_timeout")

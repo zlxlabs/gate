@@ -76,7 +76,13 @@ from gate_disposition_projection import (  # noqa: E402
 def _record_late_discovery_shadow(
     outcome: Outcome, audit: Any, context: Any,
 ) -> None:
-    """Attach shadow-only classification to ``outcome`` without altering verdicts."""
+    """Attach shadow-only classification to ``outcome`` without altering verdicts.
+
+    Intentional shadow-only scope: this intentionally does not alter blocking
+    findings, gate verdicts, reason codes, or round-budget decisions; it only
+    records per-finding shadow classifications for post-hoc evaluation, and any
+    release/enforcement policy is deferred to a follow-up card.
+    """
     if not isinstance(context, dict) or outcome.disposition_audit is None:
         return
     if context.get("status") == "skipped":
@@ -670,6 +676,8 @@ def evaluate(
         outcome.disposition_audit = disposition_audit
         if release_block is not None:
             outcome.arbiter_release = release_block
+        # Intentional shadow-only telemetry: never mutates disposition_audit,
+        # verdicts, reason_code, or round-budget decisions (policy deferred).
         _record_late_discovery_shadow(outcome, audit, late_discovery_context)
         state = convergence_state or _CONVERGENCE.initial_state(scope)
         coverage_status = ((audit.get("result") or {}).get("coverage") or {}).get("status")

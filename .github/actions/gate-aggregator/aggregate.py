@@ -558,23 +558,21 @@ def _late_discovery_context(
     if history_status != "available":
         reason = "history_unavailable" if history_status == "history_unavailable" else f"history_{history_status}"
         return _skip_late_discovery(reason)
-    prior_heads = _LATE_DISCOVERY.prior_eligible_heads(prior_rows, head_sha)
+    eligible_prior_head, prior_heads, history_skip = _LATE_DISCOVERY.analyze_eligible_prior_rows(
+        prior_rows, head_sha,
+    )
+    if history_skip is not None or prior_heads is None:
+        return _skip_late_discovery(history_skip or "eligible_history_malformed")
     eligible_round = len(prior_heads) + 1
-    eligible_prior_head = _LATE_DISCOVERY.latest_eligible_prior_head(prior_rows)
     relation = audit.get("finding_relation") if isinstance(audit, dict) else None
     prev_head = relation.get("previous_head_sha") if isinstance(relation, dict) else None
     if eligible_prior_head is None:
-        has_eligible_prior = any(
-            isinstance(row, dict) and row.get("_eligible_primary_round") is True
-            for row in prior_rows
-        )
-        reason = "prior_eligible_round_head_unavailable" if has_eligible_prior else "round_lt_2"
-        return _skip_late_discovery(reason, eligible_round=eligible_round)
+        return _skip_late_discovery("round_lt_2", eligible_round=eligible_round)
     if eligible_prior_head == head_sha or prev_head == head_sha:
         return _skip_late_discovery("same_head", eligible_round=eligible_round)
     if eligible_round < 2:
         return _skip_late_discovery("round_lt_2", eligible_round=eligible_round)
-    if not isinstance(prev_head, str) or not prev_head:
+    if type(prev_head) is not str or not prev_head:
         return _skip_late_discovery("prev_head_unavailable", eligible_round=eligible_round)
     if prev_head != eligible_prior_head:
         return _skip_late_discovery("prev_head_not_prior_eligible_round", eligible_round=eligible_round)

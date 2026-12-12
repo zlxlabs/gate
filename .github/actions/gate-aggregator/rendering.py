@@ -376,7 +376,11 @@ def _late_discovery_shadow_lines(shadow: Any) -> list[str]:
             continue
         finding_id = item.get("finding_id")
         classification = item.get("classification")
-        label = _LATE_DISCOVERY_SHADOW_LABELS.get(classification, str(classification))
+        label = (
+            _LATE_DISCOVERY_SHADOW_LABELS.get(classification, classification)
+            if type(classification) is str
+            else str(classification)
+        )
         lines.append(f"- `{finding_id}`：`{classification}`（{label}）")
     return lines
 
