@@ -48,7 +48,14 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert job.get("if") == "always()"
     assert "needs" not in job
     assert job["runs-on"] == raw["jobs"]["gate"]["runs-on"]
-    assert job["outputs"]["review_expected"] == "${{ steps.classify.outputs.review_expected }}"
+    assert job["outputs"] == {
+        "review_expected": "${{ steps.classify.outputs.review_expected }}",
+        "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
+        "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",
+        "reuse_caller_checks": "${{ steps.quality-reuse-lookup.outputs.reuse_caller_checks || steps.quality-reuse-defaults.outputs.reuse_caller_checks }}",
+        "reuse_preflight_result": "${{ steps.quality-reuse-lookup.outputs.reuse_preflight_result || steps.quality-reuse-defaults.outputs.reuse_preflight_result }}",
+        "reuse_reason": "${{ steps.quality-reuse-lookup.outputs.reuse_reason || steps.quality-reuse-defaults.outputs.reuse_reason }}",
+    }
     step = next(s for s in job["steps"] if s.get("id") == "classify")
     run = step["run"]
     assert CLASSIFY_SCRIPT in run
@@ -57,14 +64,14 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert "exit 0" in run
     assert "compare/" in run
     assert "pulls/" not in run
-    assert step["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
-    assert step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
-    assert step["env"]["REVIEW_EXEMPT_PATHS"] == "${{ inputs.review_exempt_paths }}"
-    assert "${{ inputs.review_exempt_paths }}" not in run
-    assert set(job["outputs"]) == {
-        "review_expected", "quality_reusable", "reuse_source_run_id",
-        "reuse_caller_checks", "reuse_preflight_result", "reuse_reason",
+    assert step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "REVIEW_EXEMPT_PATHS": "${{ inputs.review_exempt_paths }}",
     }
+    assert "${{ inputs.review_exempt_paths }}" not in run
     assert FORK_GUARD in job["runs-on"]
     assert "ubuntu-latest" in job["runs-on"]
     checkout = next(

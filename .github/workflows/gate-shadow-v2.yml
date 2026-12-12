@@ -1,14 +1,17 @@
 # Retired zero-slot compatibility shell (gate-hub#2956, gate#535 item 5).
 #
 # Shadow Calibration no longer schedules any machine. The workflow_call input
-# signature, read-only permissions ceiling, and concurrency group stay so the
-# fleet's existing .github/workflows/gate-shadow.yml callers keep invoking
-# this file at @v2 without a caller PR. The only job is `retired`. Its `if`
+# signature, read-only permissions ceiling, and concurrency group stay.
+# Callers that track the moving tag @v2 skip with zero runner slots only after
+# v2-tag-sync.yml moves that tag onto a commit that contains this shell; until
+# then @v2 still names the previous workflow. Callers pinned to an older
+# immutable commit SHA keep running that revision until they follow @v2 or
+# delete .github/workflows/gate-shadow.yml. The only job is `retired`. Its `if`
 # compares github.repository to the empty string, which is never true for a
 # workflow_call, so GitHub skips the job before a runner is claimed and no
-# hosted minutes are consumed. A literal `${{ false }}` is rejected by
-# actionlint (`if-cond`). Do not add a runner label, a write permission, or
-# a job whose `if` can evaluate true.
+# hosted minutes are consumed. A literal false condition is rejected by
+# actionlint (if-cond). Do not add a runner label, a write permission, or a
+# job whose `if` can evaluate true.
 name: gate-shadow
 
 on:

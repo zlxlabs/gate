@@ -2,11 +2,20 @@
 
 Shadow Calibration no longer schedules a runner. These locks keep the
 workflow_call input signature, the read-only permissions ceiling, and the
-zero-slot job (`github.repository == ''`, never true on a call) so existing fleet callers keep invoking
-`.github/workflows/gate-shadow-v2.yml` without a caller PR. Required Gate
-coverage stays in test_gate_v2_contract.py / test_gate_v2_primary_contract.py
-/ test_classify_step_bound.py / test_gate_checkout_mirror.py / test_gate_source.py;
-nothing here asserts against gate-v2.yml internals.
+zero-slot job (`github.repository == ''`, never true on a call).
+
+Callers that track the moving tag @v2 become a zero-slot skip only after
+v2-tag-sync.yml moves that tag onto a commit that contains this shell.
+Callers pinned to an older immutable commit SHA keep running that older
+workflow until they follow @v2 or delete gate-shadow.yml.
+
+This file also keeps the Required Gate locks that used to be asserted by
+cross-file comparison with the shadow workflow: gate-v2.yml has no
+workflow-level concurrency, does not speak the retired resolved-policy
+snapshot protocol, and its classify_pr_paths job keeps the routing and the
+six outputs. The same facts are locked again in
+tests/test_gate_v2_checkout_silo_contract.py and
+tests/test_gate_v2_quality_reuse.py so one shard cannot drop them unseen.
 """
 from pathlib import Path
 
@@ -17,6 +26,7 @@ from _gha_lint import find_arithmetic_gha_expression_offenders
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-shadow-v2.yml"
 CALLER_TEMPLATE = REPO_ROOT / "templates" / "caller-gate-shadow-v2.yml"
+REQUIRED_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-v2.yml"
 
 EXPECTED_INPUTS = {
     "tier": {"type": "string", "default": "personal"},
@@ -129,3 +139,69 @@ def test_caller_template_still_calls_the_retired_workflow():
     offenders = find_arithmetic_gha_expression_offenders(CALLER_TEMPLATE)
     assert not offenders, offenders
     assert "Retired zero-slot compatibility" in CALLER_TEMPLATE.read_text(encoding="utf-8")
+
+
+def test_shadow_retirement_preserves_required_gate_classifier_routing_and_outputs():
+    """Shard-local copy of the Required Gate locks the retired shadow file used to mirror."""
+    from test_gate_v2_contract import assert_workflow_sha_checkout
+
+    required_text = REQUIRED_WORKFLOW.read_text(encoding="utf-8")
+    required_raw = yaml.safe_load(required_text)
+    assert "concurrency" not in required_raw
+    assert "--require-resolved-policy" not in required_text
+    assert "REVIEW_RESOLVED_POLICY_JSON" not in required_text
+
+    required_job = required_raw["jobs"]["classify_pr_paths"]
+    assert required_job.get("if") == "always()"
+    assert "needs" not in required_job
+    assert required_job["runs-on"] == required_raw["jobs"]["gate"]["runs-on"]
+    assert required_job["outputs"] == {
+        "review_expected": "${{ steps.classify.outputs.review_expected }}",
+        "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
+        "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",
+        "reuse_caller_checks": "${{ steps.quality-reuse-lookup.outputs.reuse_caller_checks || steps.quality-reuse-defaults.outputs.reuse_caller_checks }}",
+        "reuse_preflight_result": "${{ steps.quality-reuse-lookup.outputs.reuse_preflight_result || steps.quality-reuse-defaults.outputs.reuse_preflight_result }}",
+        "reuse_reason": "${{ steps.quality-reuse-lookup.outputs.reuse_reason || steps.quality-reuse-defaults.outputs.reuse_reason }}",
+    }
+
+    steps = required_job["steps"]
+    checkout_idx = next(
+        index for index, step in enumerate(steps)
+        if step.get("name") == "Checkout classify script at this workflow's own commit"
+    )
+    classify_idx = next(index for index, step in enumerate(steps) if step.get("id") == "classify")
+    defaults_step = next(step for step in steps if step.get("id") == "quality-reuse-defaults")
+    lookup_step = next(step for step in steps if step.get("id") == "quality-reuse-lookup")
+    assert checkout_idx < classify_idx
+    assert_workflow_sha_checkout(steps[checkout_idx], path="_gate-classify-src", sparse=[])
+    assert steps[checkout_idx]["env"] == {
+        "GATE_CHECKOUT_REPOSITORY": "${{ job.workflow_repository }}",
+        "GATE_CHECKOUT_REF": "${{ job.workflow_sha }}",
+        "GATE_CHECKOUT_PATH": "_gate-classify-src",
+        "GATE_GITHUB_TOKEN": "${{ github.token }}",
+    }
+    classify_step = steps[classify_idx]
+    assert classify_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "REVIEW_EXEMPT_PATHS": "${{ inputs.review_exempt_paths }}",
+    }
+    run = classify_step["run"]
+    assert "_gate-classify-src/scripts/classify_pr_reviewable_paths.py" in run
+    assert 'echo "review_expected=true" >> "$GITHUB_OUTPUT"' in run
+    assert "exit 0" in run
+    assert "compare/" in run
+    assert "review_expected=false" not in run
+    assert "pulls/" not in run
+    assert "${{ inputs.review_exempt_paths }}" not in run
+    assert defaults_step.get("if") == "always()"
+    assert "quality_reusable=false" in defaults_step["run"]
+    assert lookup_step.get("continue-on-error") is True
+
+    shell = WORKFLOW.read_text(encoding="utf-8")
+    caller = CALLER_TEMPLATE.read_text(encoding="utf-8")
+    for text in (shell, caller):
+        assert "v2-tag-sync.yml" in text
+        assert "immutable commit SHA" in text
