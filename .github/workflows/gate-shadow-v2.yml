@@ -3,10 +3,12 @@
 # Shadow Calibration no longer schedules any machine. The workflow_call input
 # signature, read-only permissions ceiling, and concurrency group stay so the
 # fleet's existing .github/workflows/gate-shadow.yml callers keep invoking
-# this file at @v2 without a caller PR. The only job is `retired`: its `if`
-# is constantly false, so GitHub skips it before a runner is claimed and no
-# hosted minutes are consumed. Do not add a runner label, a write
-# permission, or a job whose `if` can evaluate true.
+# this file at @v2 without a caller PR. The only job is `retired`. Its `if`
+# compares github.repository to the empty string, which is never true for a
+# workflow_call, so GitHub skips the job before a runner is claimed and no
+# hosted minutes are consumed. A literal `${{ false }}` is rejected by
+# actionlint (`if-cond`). Do not add a runner label, a write permission, or
+# a job whose `if` can evaluate true.
 name: gate-shadow
 
 on:
@@ -34,7 +36,7 @@ concurrency:
 
 jobs:
   retired:
-    if: ${{ false }}
+    if: ${{ github.repository == '' }}
     runs-on: ubuntu-latest
     steps:
       - name: Retired shadow calibration shell

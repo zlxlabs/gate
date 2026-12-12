@@ -2,7 +2,7 @@
 
 Shadow Calibration no longer schedules a runner. These locks keep the
 workflow_call input signature, the read-only permissions ceiling, and the
-zero-slot `if: ${{ false }}` job so existing fleet callers keep invoking
+zero-slot job (`github.repository == ''`, never true on a call) so existing fleet callers keep invoking
 `.github/workflows/gate-shadow-v2.yml` without a caller PR. Required Gate
 coverage stays in test_gate_v2_contract.py / test_gate_v2_primary_contract.py
 / test_classify_step_bound.py / test_gate_checkout_mirror.py / test_gate_source.py;
@@ -77,7 +77,10 @@ def test_retired_shell_claims_no_runner_slot():
     assert "codex" not in text
     assert set(raw["jobs"]) == {"retired"}
     job = raw["jobs"]["retired"]
-    assert job["if"] == "${{ false }}"
+    # actionlint rejects a literal `${{ false }}` (if-cond). github.repository
+    # is never empty on a workflow_call, so the job is still skipped before a
+    # runner is claimed.
+    assert job["if"] == "${{ github.repository == '' }}"
     assert job["runs-on"] == "ubuntu-latest"
     assert "self-hosted" not in str(job["runs-on"])
     steps = job["steps"]

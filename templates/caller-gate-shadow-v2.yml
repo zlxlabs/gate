@@ -1,7 +1,8 @@
 # Retired zero-slot compatibility caller (gate-hub#2956, gate#535 item 5).
 #
-# gate-shadow-v2.yml is a compatibility shell: every job is `if: ${{ false }}`
-# and consumes no runner slot. This template stays on disk so pinned-uses and
+# gate-shadow-v2.yml is a compatibility shell: its only job is skipped before
+# a runner is claimed (if compares github.repository to empty, never true
+# here) and consumes no runner slot. This template stays on disk so pinned-uses and
 # onboarding references do not dangle. Do not point a new repo at it.
 #
 # Dropped into a business repo as .github/workflows/gate-shadow.yml (a SEPARATE file
