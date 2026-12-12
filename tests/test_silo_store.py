@@ -632,6 +632,10 @@ class _FakeS3Handler(BaseHTTPRequestHandler):
             self.server.objects[unquote(key)] = body
             self._send(200, b"", content_type="text/plain")
         elif self.command == "GET" and not key:
+            override = getattr(self.server, "list_body_override", None)
+            if override is not None:
+                self._send(200, override)
+                return
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             assert query.get("list-type") == ["2"], self.path
             encoding_type = (query.get("encoding-type") or [""])[0]
@@ -1679,3 +1683,44 @@ def test_put_review_record_http_failure_keeps_source_bytes(tmp_path, failure):
     assert result.returncode == store.EXIT_ERROR
     assert source.read_bytes() == source_bytes
     assert not any(item["method"] == "DELETE" for item in server.received)
+
+
+def test_list_without_encoding_type_keeps_key_bytes_verbatim(monkeypatch):
+    """A server that did not URL-encode the response must not be decoded: a
+    literal '+' or '%2B' in <Key> stays part of the object key."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a+b%2B.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        listed = client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert [item["Key"] for item in listed["Contents"]] == ["notes/a+b%2B.json"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_list_with_unknown_encoding_type_fails_closed(monkeypatch):
+    """Only 'url' or an absent EncodingType are understood; anything else is a
+    loud error instead of silently returning keys with the wrong bytes."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<EncodingType>xml</EncodingType>"
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/a.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        with pytest.raises(store.S3Error) as caught:
+            client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+        assert "unsupported ListObjectsV2 EncodingType" in str(caught.value)
+        assert "'xml'" in str(caught.value)
+    finally:
+        server.shutdown()
+        server.server_close()

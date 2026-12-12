@@ -436,8 +436,13 @@ class S3Client:
         truncated = _xml_local_texts(root, "IsTruncated")
         is_truncated = bool(truncated) and truncated[0].strip().lower() == "true"
         tokens = _xml_local_texts(root, "NextContinuationToken")
+        encoding_types = [t.strip() for t in _xml_local_texts(root, "EncodingType") if t.strip()]
+        if encoding_types not in ([], ["url"]):
+            raise S3Error(f"unsupported ListObjectsV2 EncodingType: {encoding_types!r}")
+        # S3 EncodingType=url is form-urlencoded: space '+', literal '+' '%2B'.
+        decoded = [unquote_plus(key) if encoding_types else key for key in keys]
         result: dict = {
-            "Contents": [{"Key": unquote_plus(key)} for key in keys],
+            "Contents": [{"Key": key} for key in decoded],
             "IsTruncated": is_truncated,
             "KeyCount": len(keys),
         }

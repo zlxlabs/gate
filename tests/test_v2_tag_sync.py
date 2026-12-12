@@ -55,7 +55,7 @@ def test_canary_verified_dispatch_enters_main_sync_without_payload_consumption()
     assert "EVENT_BEFORE" not in guard.get("env", {})
     assert "github.event.before" not in guard["run"]
     assert 'git log -1 --format=%B "${GITHUB_SHA}"' not in guard["run"]
-    assert 'git log --reverse -z --format=%B "refs/tags/v2^{commit}..refs/remotes/origin/main"' in guard["run"]
+    assert '--git-range "refs/tags/v2^{commit}..refs/remotes/origin/main"' in guard["run"]
     assert "refs/remotes/origin/main:.github/v2-tag-sync.hold" in guard["run"]
     assert 'git fetch --force origin refs/tags/v2:refs/tags/v2' in guard["run"]
     assert 'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main' in guard["run"]
@@ -77,15 +77,24 @@ def test_sync_workflow_has_migration_switch_and_contract_before_push():
     assert "refs/tags/v2" in move_step["run"]
     assert '"${intended_sha}:refs/tags/v2"' in move_step["run"]
     assert '"--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}"' in move_step["run"]
-    assert '"--force-with-lease=refs/heads/main:${main_sha}"' in move_step["run"]
-    assert "git push --atomic origin" in move_step["run"]
+    assert '"--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}"' in move_step["run"]
+    # A cross-ref read-only precondition on main does not exist in
+    # receive-pack/GitHub, so main is re-read through ls-remote right before
+    # the push instead of being pushed as an unmodified refspec.
+    assert '"--force-with-lease=refs/heads/main:${main_sha}"' not in move_step["run"]
+    assert '"${main_sha}:refs/heads/main"' not in move_step["run"]
+    assert "git push --atomic origin" not in move_step["run"]
+    assert 'git ls-remote --refs origin refs/heads/main' in move_step["run"]
+    assert 'pre_push_main_oid="${pre_push_main%%[[:space:]]*}"' in move_step["run"]
+    assert 'if [ "${pre_push_main_oid}" != "${main_sha}" ]; then' in move_step["run"]
+    assert "origin/main moved across 3 pre-push checks" in move_step["run"]
     assert "--force\n" not in move_step["run"] and " --force" not in move_step["run"].replace(
         "--force-with-lease", ""
     )
     assert '"HEAD:refs/tags/v2"' not in move_step["run"]
     assert "publish_held=true" in move_step["run"]
     assert 'git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main' in move_step["run"]
-    assert 'git log --reverse -z --format=%B "${CURRENT_SHA}..refs/remotes/origin/main"' in move_step["run"]
+    assert '--git-range "${CURRENT_SHA}..refs/remotes/origin/main"' in move_step["run"]
     assert "git ls-remote origin refs/tags/v2" in move_step["run"]
     assert "remote_result" in move_step["run"]
     assert "intended_sha" in move_step["run"]
@@ -650,6 +659,28 @@ def test_messages_file_holds_and_single_message_entry_still_works(tmp_path, caps
     cleared.write_bytes(f"old {HOLD_MARKER}\n\0later {UNHOLD_MARKER}\n".encode())
     assert main(["--enabled", "true", "--messages-file", str(cleared), "--hold-file", str(tmp_path / "absent")]) == 0
     assert main(["--enabled", "true", "--commit-message", f"fix caller {HOLD_MARKER}"]) == 1
+
+
+def test_git_range_entry_short_circuits_when_disabled_and_fails_on_bad_range(tmp_path, capsys):
+    """--git-range never shells out to git when the switch is off, and a
+    range that git cannot resolve is a query failure (exit 2), not a hold."""
+
+    assert main(["--enabled", "false", "--git-range", "not-a-real-range..HEAD"]) == 1
+    disabled = capsys.readouterr().out
+    assert "disabled" in disabled
+    assert "query failed" not in disabled
+
+    repo = tmp_path / "range-entry"
+    _init_repo(repo)
+    _commit(repo, "base only")
+    previous = os.getcwd()
+    os.chdir(repo)
+    try:
+        status = main(["--enabled", "true", "--git-range", "refs/tags/missing..HEAD"])
+    finally:
+        os.chdir(previous)
+    assert status == 2
+    assert "query failed" in capsys.readouterr().out
 
 
 def _bare_origin(tmp_path: Path) -> tuple[Path, Path]:

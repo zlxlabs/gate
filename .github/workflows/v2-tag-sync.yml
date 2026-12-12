@@ -54,6 +54,8 @@ jobs:
           # Every other event (push, repository_dispatch, schedule,
           # workflow_dispatch) scans the same current_v2..origin/main range
           # and the hold file on origin/main, not the checkout of GITHUB_SHA.
+          # The range is handed to v2_tag_guard.py as --git-range so the
+          # marker causality is judged by ancestry, not by log order.
           if [ "${V2_TAG_SYNC_ENABLED:-}" != "true" ]; then
             set +e
             guard_out="$(python3 scripts/v2_tag_guard.py \
@@ -79,10 +81,8 @@ jobs:
             echo "::error::v2 tag guard could not fetch origin v2 or main"
             exit 1
           fi
-          messages_file="${RUNNER_TEMP:-/tmp}/v2-tag-sync-messages"
           hold_copy="${RUNNER_TEMP:-/tmp}/v2-tag-sync.hold"
-          rm -f "${messages_file}" "${hold_copy}"
-          git log --reverse -z --format=%B "refs/tags/v2^{commit}..refs/remotes/origin/main" > "${messages_file}"
+          rm -f "${hold_copy}"
           hold_spec="refs/remotes/origin/main:.github/v2-tag-sync.hold"
           if ! tree_type="$(git cat-file -t "refs/remotes/origin/main^{tree}")" || [ "${tree_type}" != "tree" ]; then
             echo "::error::could not read origin/main tree before checking breaker file"
@@ -101,7 +101,7 @@ jobs:
           set +e
           guard_out="$(python3 scripts/v2_tag_guard.py \
             --enabled "${V2_TAG_SYNC_ENABLED:-}" \
-            --messages-file "${messages_file}" \
+            --git-range "refs/tags/v2^{commit}..refs/remotes/origin/main" \
             --hold-file "${hold_copy}")"
           guard_status=$?
           set -e
@@ -276,10 +276,18 @@ jobs:
         run: |
           set -euo pipefail
           intended_sha="${TARGET_SHA}"
-          # Re-read origin/main inside a bounded CAS loop. The tag lease is the
-          # unpeeled tag object id, and the main lease rejects a hold that
-          # landed between fetch and push without moving v2.
-          messages_file="${RUNNER_TEMP:-/tmp}/v2-tag-sync-publish-messages"
+          # Re-read origin/main inside a bounded loop. Git receive-pack and
+          # GitHub offer no server-side read-only precondition on an unmodified
+          # ref, so the tag push cannot carry a cross-ref CAS; it carries only
+          # the unpeeled tag lease. What this loop guarantees: the holder file
+          # and the marker history are re-scanned on every fetched main, and
+          # origin/main is re-read through ls-remote immediately before the
+          # push, so a hold already present on origin/main before that final
+          # read always blocks the move. A hold landing concurrently with the
+          # push lies outside intended_sha's history, so moving v2 onto
+          # intended_sha linearises strictly before that concurrent hold, and
+          # the tag is never rolled back (v2 monotonicity outranks undoing it).
+          # The next sync run observes the new hold and stops further advances.
           hold_copy="${RUNNER_TEMP:-/tmp}/v2-tag-sync-publish.hold"
           push_status=1
           for attempt in 1 2 3; do
@@ -288,8 +296,7 @@ jobs:
               exit 1
             fi
             main_sha="$(git rev-parse --verify refs/remotes/origin/main)"
-            rm -f "${messages_file}" "${hold_copy}"
-            git log --reverse -z --format=%B "${CURRENT_SHA}..refs/remotes/origin/main" > "${messages_file}"
+            rm -f "${hold_copy}"
             hold_spec="refs/remotes/origin/main:.github/v2-tag-sync.hold"
             if ! tree_type="$(git cat-file -t "refs/remotes/origin/main^{tree}")" || [ "${tree_type}" != "tree" ]; then
               echo "::error::could not read origin/main tree before checking breaker file"
@@ -308,7 +315,7 @@ jobs:
             set +e
             guard_out="$(python3 scripts/v2_tag_guard.py \
               --enabled "${V2_TAG_SYNC_ENABLED:-}" \
-              --messages-file "${messages_file}" \
+              --git-range "${CURRENT_SHA}..refs/remotes/origin/main" \
               --hold-file "${hold_copy}")"
             guard_status=$?
             set -e
@@ -322,12 +329,25 @@ jobs:
               echo "::error::v2 tag guard query failed (status ${guard_status})"
               exit 1
             fi
+            if ! pre_push_main="$(git ls-remote --refs origin refs/heads/main)"; then
+              echo "::error::publish could not re-read origin/main before pushing v2"
+              exit 1
+            fi
+            pre_push_main_oid="${pre_push_main%%[[:space:]]*}"
+            if [ -z "${pre_push_main_oid}" ]; then
+              echo "::error::publish received empty origin/main ref before pushing v2"
+              exit 1
+            fi
+            if [ "${pre_push_main_oid}" != "${main_sha}" ]; then
+              if [ "${attempt}" -lt 3 ]; then
+                continue
+              fi
+              echo "::error::origin/main moved across 3 pre-push checks; aborting v2 promotion"
+              exit 1
+            fi
             set +e
-            git push --atomic origin \
-              "${main_sha}:refs/heads/main" \
-              "${intended_sha}:refs/tags/v2" \
-              "--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}" \
-              "--force-with-lease=refs/heads/main:${main_sha}"
+            git push origin "${intended_sha}:refs/tags/v2" \
+              "--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}"
             push_status=$?
             set -e
             if [ "${push_status}" -eq 0 ]; then
