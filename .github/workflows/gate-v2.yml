@@ -2342,6 +2342,17 @@ jobs:
           printf '::warning::%s\n' "$result"
           exit 0
 
+      - name: Upload convergence inputs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: convergence-input-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/previous-findings.json
+            ${{ runner.temp }}/primary-review-audit.json
+          retention-days: 1
+          if-no-files-found: ignore
+
   # ── advisor_classify + advisor (enforcing pair; agent-config merge gate) ─
   advisor_classify:
     # 只做 human 路径分类且恒成功：human: 命中全部为 human:declared:* 时输出
@@ -2589,6 +2600,33 @@ jobs:
           if verdict != "no_backdoor" or exit_code != "0":
               sys.exit(1)
           PY
+
+  convergence:
+    # Inputs are produced by primary in this same run and snapshot. The advisor
+    # entrypoint is the published gate-hub snapshot on the runner, not PR code.
+    # timeout-minutes bounds a hung advisor.
+    needs: [primary]
+    if: ${{ always() && needs.primary.result == 'failure' && github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
+    runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
+    timeout-minutes: 20
+    steps:
+      - name: Download convergence inputs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: convergence-input-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/convergence-input
+      - name: Run convergence advisor
+        env:
+          CURRENT_AUDIT_PATH: ${{ runner.temp }}/convergence-input/primary-review-audit.json
+          PREVIOUS_FINDINGS_PATH: ${{ runner.temp }}/convergence-input/previous-findings.json
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GATE_HUB_DIR: /opt/gate-hub
+        run: |
+          python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-convergence-advisor" "$PR_NUMBER"
+          summary_head=$(head -n 2 "$GITHUB_STEP_SUMMARY" | head -c 4096)
+          [ "$(printf '%s\n' "$summary_head" | sed -n 1p)" = "CONVERGENCE-VERDICT converging" ] || { echo "::error::CONVERGENCE-SUMMARY-MISMATCH: first line"; exit 1; }
+          [ "$(printf '%s\n' "$summary_head" | sed -n 2p)" = "CONVERGENCE-HEAD ${HEAD_SHA}" ] || { echo "::error::CONVERGENCE-SUMMARY-MISMATCH: head line"; exit 1; }
 
   # ── gate (final aggregator — required check) ────────────────────────────
   gate:
