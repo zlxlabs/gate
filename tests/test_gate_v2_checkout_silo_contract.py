@@ -4,6 +4,10 @@ from test_gate_v2_contract import (
     CLASSIFY_GUARD,
     CLASSIFY_JOB_ID,
     CLASSIFY_SCRIPT,
+    DRAFT_GUARD,
+    FORK_GUARD,
+    PR_AUTHOR_HUMAN_GUARD,
+    RUNNER_GUARD,
     DISPOSITION_CHECKOUT_SUBDIR,
     GATE_CHECKOUT_MIRROR_CALL,
     PRIMARY_RESULT_DOMAIN,
@@ -57,8 +61,24 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     assert step["env"]["REVIEW_EXEMPT_PATHS"] == "${{ inputs.review_exempt_paths }}"
     assert "${{ inputs.review_exempt_paths }}" not in run
-    assert "== 'true'" not in str(raw["jobs"]["primary"].get("if", ""))
-    assert CLASSIFY_GUARD in str(raw["jobs"]["primary"].get("if", ""))
+    assert set(job["outputs"]) == {
+        "review_expected", "quality_reusable", "reuse_source_run_id",
+        "reuse_caller_checks", "reuse_preflight_result", "reuse_reason",
+    }
+    assert FORK_GUARD in job["runs-on"]
+    assert "ubuntu-latest" in job["runs-on"]
+    checkout = next(
+        s for s in job["steps"]
+        if s.get("name") == "Checkout classify script at this workflow's own commit"
+    )
+    assert checkout["env"]["GATE_CHECKOUT_REPOSITORY"] == "${{ job.workflow_repository }}"
+    assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
+    assert checkout["env"]["GATE_CHECKOUT_PATH"] == "_gate-classify-src"
+    assert 'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout' in checkout["run"]
+    primary_if = str(raw["jobs"]["primary"].get("if", ""))
+    assert "== 'true'" not in primary_if
+    for guard in (DRAFT_GUARD, FORK_GUARD, RUNNER_GUARD, CLASSIFY_GUARD, PR_AUTHOR_HUMAN_GUARD):
+        assert guard in primary_if, guard
 def test_workflow_call_inputs_include_review_exempt_paths():
     _, trigger = _load_workflow()
     assert set(trigger["workflow_call"]["inputs"]) == {
@@ -182,6 +202,9 @@ def test_classify_listing_failure_does_not_output_false(tmp_path):
 def test_required_v2_has_no_workflow_level_concurrency():
     raw, _ = _load_workflow()
     assert "concurrency" not in raw
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "--require-resolved-policy" not in text
+    assert "REVIEW_RESOLVED_POLICY_JSON" not in text
 def test_gate_panel_writer_lock_remains_cancel_false():
     raw, _ = _load_workflow()
     # Byte-exact contract with base: the full mapping (complete group literal

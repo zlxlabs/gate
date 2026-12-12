@@ -276,12 +276,16 @@ def test_gate_v2_mirror_defaults_keep_the_original_checkout_context(tmp_path, re
 
 @pytest.mark.parametrize(
     ("target", "target_path"),
-    (("primary", None), ("quality", None)),
+    (("primary", None), ("primary", "_gate-classify-src")),
 )
 @pytest.mark.parametrize("mode", ("hit", "miss", "failure"))
 def test_gate_v2_checkout_targets_hit_miss_and_failure_cleanup(tmp_path, request, target, target_path, mode):
-    """Required Gate keeps the mirror hit/miss/failure contract the retired
-    shadow jobs used to duplicate. The script under test is gate-v2.yml's."""
+    """Root checkout and a subdirectory target that must read GATE_CHECKOUT_*.
+
+    The subdirectory case sets GITHUB_REPOSITORY / GITHUB_SHA to values that
+    are not the fixture, so a script that ignored GATE_CHECKOUT_REPOSITORY,
+    GATE_CHECKOUT_REF, and GATE_CHECKOUT_PATH cannot land on the fixture sha.
+    """
     fixture = _fixture(tmp_path, advance_mirror=(mode == "miss"))
     request.addfinalizer(lambda: _stop_git_daemon(fixture["server"]))
     workflow = _workflow()
@@ -289,13 +293,25 @@ def test_gate_v2_checkout_targets_hit_miss_and_failure_cleanup(tmp_path, request
     steps = workflow["jobs"][target]["steps"]
     prime = next(step for step in steps if step.get("name") == MIRROR_STEP)
     checkout = next(step for step in steps if step.get("uses", "").startswith(CHECKOUT_ACTION))
-    workspace_root = tmp_path / f"{target}-{mode}-workspace"
+    workspace_root = tmp_path / f"{target}-{mode}-{target_path or 'root'}-workspace"
     workspace_root.mkdir()
     workspace = workspace_root / target_path if target_path else workspace_root
-    assert "GATE_CHECKOUT_REPOSITORY" not in prime["env"]
-    assert "GATE_CHECKOUT_REF" not in prime["env"]
-    assert "GATE_CHECKOUT_PATH" not in prime["env"]
-    assert checkout["with"] == {"fetch-depth": 1}
+    script_env = None
+    if target_path is None:
+        assert "GATE_CHECKOUT_REPOSITORY" not in prime["env"]
+        assert "GATE_CHECKOUT_REF" not in prime["env"]
+        assert "GATE_CHECKOUT_PATH" not in prime["env"]
+        assert checkout["with"] == {"fetch-depth": 1}
+    else:
+        script_env = {
+            "GITHUB_REPOSITORY": "zlxlabs/default-other",
+            "GITHUB_SHA": "0" * 40,
+            "GATE_CHECKOUT_REPOSITORY": "zlxlabs/repo",
+            "GATE_CHECKOUT_REF": fixture["sha"],
+            "GATE_CHECKOUT_PATH": target_path,
+        }
+        assert script_env["GITHUB_REPOSITORY"] != script_env["GATE_CHECKOUT_REPOSITORY"]
+        assert script_env["GITHUB_SHA"] != script_env["GATE_CHECKOUT_REF"]
 
     server_url = None
     if mode == "failure":
@@ -308,10 +324,15 @@ def test_gate_v2_checkout_targets_hit_miss_and_failure_cleanup(tmp_path, request
         fixture,
         workspace_root,
         server_url=server_url,
+        script_env=script_env,
     )
 
+    if target_path is not None:
+        assert not (workspace_root / ".git").exists()
     if mode == "failure":
         _assert_failed_prefetch_then_plain_fetch(run, workspace, fixture, "origin-fetch-failed")
+        if target_path is not None:
+            assert not (workspace_root / ".git").exists()
         return
 
     assert run.returncode == 0, f"{run.stderr}\n{run.stdout}"
@@ -325,10 +346,16 @@ def test_gate_v2_checkout_targets_hit_miss_and_failure_cleanup(tmp_path, request
         assert result["reason"] == "sha-missing"
         assert result["origin_fetch_pack_bytes"] > 0
     assert not (workspace / ".git/objects/info/alternates").exists()
+    if target_path is not None:
+        assert not (workspace_root / ".git").exists()
+        assert _git("remote", "get-url", "origin", cwd=workspace) == fixture["origin_url"]
+        assert _git("rev-parse", "HEAD", cwd=workspace) == fixture["sha"]
     _run_action_checkout(workspace, fixture["origin_url"], fixture["sha"])
     _git("update-ref", "-d", TEMP_REF, cwd=workspace)
     assert _git("rev-parse", "HEAD", cwd=workspace) == fixture["sha"]
     assert not _git("status", "--porcelain=v1", cwd=workspace)
+    if target_path is not None:
+        assert not (workspace_root / ".git").exists()
 
 
 def test_mirror_hit_localizes_checkout_and_sends_no_origin_pack(tmp_path, request):
