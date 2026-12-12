@@ -163,6 +163,48 @@ def test_disabled_switch_skips_entire_evidence_step():
     assert evidence["if"] == "steps.guard.outputs.advance == 'true'"
 
 
+def test_disabled_branch_runs_the_shell_fragment_and_reports_disabled(tmp_path):
+    """A switch that is not ``true`` must exit 0 with ``advance=false`` and
+    the word ``disabled`` - never ``query_failed`` - and must not touch the
+    remote at all, so no git binary is even needed."""
+
+    raw, _ = _load()
+    guard = next(step for step in raw["jobs"]["sync"]["steps"] if step.get("id") == "guard")
+    script = guard["run"]
+    disabled = script[: script.index("if ! git fetch --force origin")]
+    disabled = disabled.replace('>> "$GITHUB_OUTPUT"', '> "$GUARD_OUTPUT"').replace(
+        "python3 scripts/v2_tag_guard.py",
+        f"python3 {REPO_ROOT / 'scripts' / 'v2_tag_guard.py'}",
+    )
+    assert "--commit-message" not in disabled
+    assert "--git-range" not in disabled
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "git").write_text("#!/bin/bash\nexit 97\n", encoding="utf-8")
+    (bin_dir / "git").chmod(0o755)
+    output = tmp_path / "guard-disabled.out"
+    for enabled in ("", "false"):
+        env = {
+            **_git_env(),
+            "V2_TAG_SYNC_ENABLED": enabled,
+            "GUARD_OUTPUT": str(output),
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        }
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", disabled],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr + result.stdout
+        assert "disabled" in result.stdout
+        assert "query failed" not in result.stdout
+        assert output.read_text(encoding="utf-8").strip() == "advance=false"
+        output.unlink()
+
+
 def test_publish_job_reports_exactly_one_of_seven_states():
     raw, _ = _load()
     publish_steps = raw["jobs"]["publish"]["steps"]
