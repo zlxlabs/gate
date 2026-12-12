@@ -8,19 +8,27 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/gate-v2.yml"
 
 def test_convergence_handoff_contract():
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
-    upload = jobs["primary"]["steps"][-1]
+    primary_steps = {step["name"]: step for step in jobs["primary"]["steps"] if "name" in step}
     job = jobs["convergence"]
-    download, run = job["steps"]
-    name = "convergence-input-${{ github.run_id }}-${{ github.run_attempt }}"
-    assert upload["if"] == "always()"
-    assert upload["uses"].startswith("actions/upload-artifact@")
-    assert upload["with"]["name"] == download["with"]["name"] == name
-    assert upload["with"]["path"].splitlines() == [
-        "${{ runner.temp }}/previous-findings.json",
-        "${{ runner.temp }}/primary-review-audit.json",
-    ]
-    assert upload["with"]["retention-days"] == 1
-    assert upload["with"]["if-no-files-found"] == "ignore"
+    checkout, dns, download, run = job["steps"]
+    for primary_name, key, filename in (
+        ("Upload canonical primary audit", "AUDIT_NAME", "primary-review-audit.json"),
+        ("Upload previous findings", "FINDINGS_NAME", "previous-findings.json"),
+    ):
+        upload = primary_steps[primary_name]
+        assert upload["if"] == "always()"
+        assert upload["continue-on-error"] is True
+        producer_name = upload["env"]["ARTIFACT_NAME"]
+        assert "${{ github.run_id }}" in producer_name
+        assert "${{ github.run_attempt }}" in producer_name
+        assert download["env"][key] == producer_name.replace("${{ github.run_attempt }}", "${{ needs.primary.outputs.audit_attempt }}")
+        assert f'--key "d14/${{{{ github.repository_id }}}}/${key}" --dest "$INPUT_DIR/{filename}"' in download["run"]
+    assert 'reason=source_file_missing' in primary_steps["Upload previous findings"]["run"]
+    assert all("actions/upload-artifact@" not in str(step) and "actions/download-artifact@" not in str(step) for j in jobs.values() for step in j.get("steps", []))
+    assert job["env"] == jobs["gate"]["env"]
+    assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
+    assert "magicdns" in dns["run"]
+    assert download["env"]["INPUT_DIR"] == "${{ runner.temp }}/convergence-input"
     assert job["needs"] == ["primary"]
     for guard in ("always()", "needs.primary.result == 'failure'", "github.event.pull_request.draft != true", "github.event.pull_request.head.repo.full_name == github.repository", "inputs.runner == 'self'", "dependabot[bot]", "startsWith(toJSON(github.event.pull_request.user.login)", "endsWith(toJSON(github.event.pull_request.user.login)", "!= '\"\"'"):
         assert guard in job["if"]
@@ -28,8 +36,6 @@ def test_convergence_handoff_contract():
     assert job["timeout-minutes"] == jobs["advisor"]["timeout-minutes"]
     assert "continue-on-error" not in job
     assert all("continue-on-error" not in step for step in job["steps"])
-    assert download["uses"].startswith("actions/download-artifact@")
-    assert download["with"]["path"] == "${{ runner.temp }}/convergence-input"
     assert run["env"] == {
         "CURRENT_AUDIT_PATH": "${{ runner.temp }}/convergence-input/primary-review-audit.json",
         "PREVIOUS_FINDINGS_PATH": "${{ runner.temp }}/convergence-input/previous-findings.json",

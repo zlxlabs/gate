@@ -2112,6 +2112,30 @@ jobs:
           fi
 
       # gate-silo-region: bookkeeping
+      - name: Upload previous findings
+        if: always()
+        continue-on-error: true
+        env:
+          ARTIFACT_NAME: previous-findings-v1-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          FINDINGS_PATH: ${{ runner.temp }}/previous-findings.json
+        run: |
+          set -euo pipefail
+          if [ ! -s "$FINDINGS_PATH" ]; then
+            echo "::warning::GATE-ARCHIVE-DEFERRED kind=previous-findings key=d14/${{ github.repository_id }}/$ARTIFACT_NAME reason=source_file_missing"
+            exit 1
+          fi
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then
+            echo "::warning::GATE-ARCHIVE-DEFERRED kind=previous-findings key=d14/${{ github.repository_id }}/$ARTIFACT_NAME reason=missing_credentials"
+            exit 1
+          fi
+          if ! out="$($SILO_EXEC put --tier d14 --repo-id "${{ github.repository_id }}" --name "$ARTIFACT_NAME" --file "$FINDINGS_PATH" 2>&1)"; then
+            reason=$(printf '%s' "$out" | python3 "${SILO_STORE%/*}/archive_failure_reason.py" || true)
+            echo "::warning::GATE-ARCHIVE-DEFERRED kind=previous-findings key=d14/${{ github.repository_id }}/$ARTIFACT_NAME reason=${reason:-unclassified}"
+            printf '%s\n' "$out" >&2
+            exit 1
+          fi
+
+      # gate-silo-region: bookkeeping
       - name: Upload primary review diagnostics
         # The finalizer creates manifest.json for an absent/empty producer
         # directory; --empty skip keeps this best-effort path from changing the
@@ -2341,17 +2365,6 @@ jobs:
           printf '%s\n' "$result"
           printf '::warning::%s\n' "$result"
           exit 0
-
-      - name: Upload convergence inputs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: convergence-input-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/previous-findings.json
-            ${{ runner.temp }}/primary-review-audit.json
-          retention-days: 1
-          if-no-files-found: ignore
 
   # ── advisor_classify + advisor (enforcing pair; agent-config merge gate) ─
   advisor_classify:
@@ -2609,12 +2622,46 @@ jobs:
     if: ${{ always() && needs.primary.result == 'failure' && github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
     runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 20
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SILO_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SILO_SECRET_KEY }}
+      SILO_STORE: ${{ github.workspace }}/_gate-aggregator-src/scripts/silo_store.py
+      SILO_EXEC: ${{ github.workspace }}/_gate-aggregator-src/scripts/silo_exec.sh
     steps:
-      - name: Download convergence inputs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: convergence-input-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/convergence-input
+      - name: Checkout gate-aggregator at this workflow's own commit
+        env:
+          GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
+          GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
+          GATE_CHECKOUT_PATH: _gate-aggregator-src
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
+          python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
+      # gate-silo-region: verdict
+      - name: Resolve Silo hostname via MagicDNS
+        run: |
+          set -euo pipefail
+          SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)"
+          SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
+          if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then exit 1; fi
+          if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
+          elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
+          else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
+          fi
+      # gate-silo-region: verdict
+      - name: Download convergence inputs from Silo
+        env:
+          AUDIT_NAME: primary-audit-v2-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ needs.primary.outputs.audit_attempt }}
+          FINDINGS_NAME: previous-findings-v1-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ needs.primary.outputs.audit_attempt }}
+          AUDIT_ATTEMPT: ${{ needs.primary.outputs.audit_attempt }}
+          INPUT_DIR: ${{ runner.temp }}/convergence-input
+        run: |
+          set -euo pipefail
+          [ -n "$AUDIT_ATTEMPT" ]
+          mkdir -p "$INPUT_DIR"
+          "$SILO_EXEC" get --key "d14/${{ github.repository_id }}/$AUDIT_NAME" --dest "$INPUT_DIR/primary-review-audit.json"
+          "$SILO_EXEC" get --key "d14/${{ github.repository_id }}/$FINDINGS_NAME" --dest "$INPUT_DIR/previous-findings.json"
       - name: Run convergence advisor
         env:
           CURRENT_AUDIT_PATH: ${{ runner.temp }}/convergence-input/primary-review-audit.json
