@@ -341,7 +341,12 @@ def test_reply_arbiter_shadow_leg_argv_matches_the_gate_hub_producer_clis():
     author_out = shlex.split(author_line)[shlex.split(author_line).index("--out") + 1]
     arbiter_replies = shlex.split(arbiter_line)[shlex.split(arbiter_line).index("--author-replies") + 1]
     assert author_out == arbiter_replies
-    assert shlex.split(arbiter_line)[shlex.split(arbiter_line).index("--prior-rounds") + 1] == "0"
+    # The shadow job has no history resolver, so it degrades to 0 out loud instead of
+    # baking the zero into the invocation (gate-hub#3057).
+    prior = shlex.split(arbiter_line)[shlex.split(arbiter_line).index("--prior-rounds") + 1]
+    assert prior == "$PRIOR_ROUNDS"
+    assert "PRIOR_ROUNDS=0" in legs["run"]
+    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED: source=reply-arbiter-shadow" in legs["run"]
     # resolve_review_diff_scope hard-requires an explicit run mode (missing → ReviewScopeError);
     # both entries run PAYLOAD_ONLY exactly like review-primary's own step.
     assert legs["env"]["REVIEW_RUN_MODE"] == "PAYLOAD_ONLY"

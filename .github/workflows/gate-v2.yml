@@ -4113,15 +4113,15 @@ jobs:
             --comment-file "$COMMENT_PATH"
 
   # ── 实权放行作业（#2649 卡 D2）────────────────────────────────
-  # 按档开关字面量为 '1'、且影子开关不是 '1' 时，跑 review-reply-author 与
-  # review-arbiter --author-replies。产物以 gzip+base64 交给 gate；入口非 0 或产物
+  # 按档开关字面量为 '1' 时，跑 review-reply-author 与 review-arbiter
+  # --author-replies；影子开关不再互斥。产物以 gzip+base64 交给 gate；入口非 0 或产物
   # 缺失时输出为空、作业仍成功，聚合器按无放行处理。
   reply_arbiter_enforce:
     needs: [primary]
     # must_respond 会让 primary 失败而 audit 照常发布，这正是要放行的场景，所以
     # primary 的 success / failure 两态都启动。作业级 if 必须以 !cancelled() 开头。
-    # 按档三段静态条件，且与影子互斥（vars.REPLY_ARBITER_SHADOW != '1'）。
-    if: ${{ !cancelled() && (needs.primary.result == 'success' || needs.primary.result == 'failure') && github.event.pull_request.head.repo.full_name == github.repository && ((inputs.tier == 'personal' && vars.REPLY_ARBITER_ENFORCE_PERSONAL == '1') || (inputs.tier == 'internal' && vars.REPLY_ARBITER_ENFORCE_INTERNAL == '1') || (inputs.tier == 'saas' && vars.REPLY_ARBITER_ENFORCE_SAAS == '1')) && vars.REPLY_ARBITER_SHADOW != '1' }}
+    # 按档三段静态条件；不再与影子开关互斥（gate-hub#3057）。
+    if: ${{ !cancelled() && (needs.primary.result == 'success' || needs.primary.result == 'failure') && github.event.pull_request.head.repo.full_name == github.repository && ((inputs.tier == 'personal' && vars.REPLY_ARBITER_ENFORCE_PERSONAL == '1') || (inputs.tier == 'internal' && vars.REPLY_ARBITER_ENFORCE_INTERNAL == '1') || (inputs.tier == 'saas' && vars.REPLY_ARBITER_ENFORCE_SAAS == '1')) }}
     # 与 sol_async 同一 review 槽：runner 镜像里已有 gate-hub、/opt/review-auth、/opt/pi-state。
     runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
     # 35 分钟 = 作者腿 900s + 裁决腿 900s + 5 分钟收尾余量；两段预算各自由
@@ -4185,6 +4185,7 @@ jobs:
             scripts/silo_exec.sh
             scripts/scrub_outbound.py
             scripts/reply_arbiter_enforce.py
+            .github/actions/gate-aggregator
           GATE_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -4214,6 +4215,62 @@ jobs:
           python3 _gate-silo-src/scripts/reply_arbiter_enforce.py preflight \
             --audit "$AUDIT_PATH" --head "$CHECKOUT_HEAD" --out "$PREFLIGHT_OUT"
           while IFS= read -r pair; do echo "$pair" >> "$GITHUB_OUTPUT"; done < "$PREFLIGHT_OUT"
+
+      - name: Resolve prior eligible primary rounds
+        # --prior-rounds 是不含本轮的合格主审轮数，与 followup_round 同一计数单位：
+        # 终态历史里 _eligible_primary_round 为真的行按 run id 去重。历史不可用或解析
+        # 失败时显式降级为 0 并在 stderr 打 GATE-ARBITER-PRIOR-ROUNDS-DEGRADED，从不写死
+        # 常量。降级输出仍是 0，本步不失败，后续模型腿照常跑。
+        id: enforce_prior_rounds
+        if: steps.enforce_preflight.outputs.status == 'ok'
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          prior_rounds=$(python3 - "$REPOSITORY" "$REPOSITORY_ID" "$PR_NUMBER" "$RUN_ID" <<'PY'
+          import contextlib
+          import importlib.util
+          import sys
+          from pathlib import Path
+
+          module_path = Path("_gate-silo-src/.github/actions/gate-aggregator/aggregate.py")
+          spec = importlib.util.spec_from_file_location("gate_arbiter_prior_rounds_aggregate", module_path)
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          repository, repository_id, pr_number, run_id = sys.argv[1:5]
+          # The history loader annotates its own degradation on stdout; this
+          # step's stdout is the round count, so those lines go to stderr.
+          with contextlib.redirect_stdout(sys.stderr):
+              status, _prior_ids, history = module._load_pr_convergence_history(
+              repository=repository, repository_id=int(repository_id),
+              pr_number=int(pr_number), current_run_id=int(run_id),
+          )
+          if status != "available":
+              raise SystemExit("history_unavailable")
+          run_ids = {
+              row["run_id"] for row in history.rows
+              if row.get("_eligible_primary_round") is True and row.get("run_id") != int(run_id)
+          }
+          if any(type(item) is not int or item <= 0 for item in run_ids):
+              raise SystemExit("prior_run_ids_invalid")
+          print(len(run_ids))
+          PY
+          )
+          rc=$?
+          set -e
+          case "$prior_rounds" in
+            ''|*[!0-9]*) rc=1 ;;
+          esac
+          if [ "$rc" -ne 0 ]; then
+            printf 'GATE-ARBITER-PRIOR-ROUNDS-DEGRADED: source=pr-convergence-history detail=%s\n' \
+              "${prior_rounds:-history_unavailable}" >&2
+            prior_rounds=0
+          fi
+          echo "prior_rounds=$prior_rounds" >> "$GITHUB_OUTPUT"
 
       - name: Materialize review scope commits
         # 与 sol_async 同一口径：入口的 resolve_review_diff_scope 需要本地可解析
@@ -4303,6 +4360,7 @@ jobs:
           REVIEW_RUN_MODE: PAYLOAD_ONLY
           GATE_TIER: ${{ inputs.tier }}
           REVIEW_GATE_TIMEOUT_S: "900"
+          PRIOR_ROUNDS: ${{ steps.enforce_prior_rounds.outputs.prior_rounds }}
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -4344,7 +4402,7 @@ jobs:
             python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-arbiter" \
               --primary-audit "$AUDIT_PATH" \
               --author-replies "$REPLIES_OUT" \
-              --out "$ARBITER_OUT" --prior-rounds 0 \
+              --out "$ARBITER_OUT" --prior-rounds "$PRIOR_ROUNDS" \
               >"$ARBITER_STDERR" 2>&1
             arb_rc=$?
             if [ "$arb_rc" -ne 0 ]; then
@@ -4683,6 +4741,9 @@ jobs:
           REVIEW_GATE_TIMEOUT_S: "900"
         run: |
           set -u
+          # 影子作业没有历史解析步：显式降级为 0 并留可 grep 的日志，不写死常量。
+          PRIOR_ROUNDS=0
+          printf 'GATE-ARBITER-PRIOR-ROUNDS-DEGRADED: source=reply-arbiter-shadow detail=no_history_resolver\n' >&2
           mkdir -p "$OUT_DIR"
           REPLIES_OUT="$OUT_DIR/author-replies.json"
           ARBITER_OUT="$OUT_DIR/arbiter-audit.json"
@@ -4705,7 +4766,7 @@ jobs:
             python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-arbiter" \
               --primary-audit "$AUDIT_PATH" \
               --author-replies "$REPLIES_OUT" \
-              --out "$ARBITER_OUT" --prior-rounds 0 \
+              --out "$ARBITER_OUT" --prior-rounds "$PRIOR_ROUNDS" \
               >"$ARBITER_STDERR" 2>&1
             arb_rc=$?
             if [ "$arb_rc" -ne 0 ]; then
