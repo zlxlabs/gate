@@ -2602,13 +2602,13 @@ jobs:
     # 只依赖 primary：if 里引用的 needs.* 都是直接依赖（needs 上下文不暴露
     # 间接依赖）；review_expected 等 classify 守卫由 primary 自身承担——
     # primary 能跑并失败，说明那些守卫当时已通过。
-    # 独立性：job 级 continue-on-error 且绝不进入 gate 聚合 job 的 needs，
-    # 顾问判红不改变 gate 的结论、也不拦合并。
+    # 独立性：绝不进入 gate 聚合 job 的 needs，所以本 job 变红不改变 gate 的
+    # 结论、也不拦合并；但本 job 自身**不设** continue-on-error（照 advisor），
+    # 否则 check-run 无法如实反映非 converging。
     needs: [primary]
     if: ${{ always() && needs.primary.result == 'failure' && github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
     runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 20
-    continue-on-error: true
     steps:
       - name: Run the convergence advisor
         id: run-convergence
@@ -2631,44 +2631,71 @@ jobs:
 
           verdict = "error"
           exit_code = "1"
+          entry_ran = False
+          head_before = ""
+          head_after = ""
+          expected_head = os.environ["HEAD_SHA"]
           advisor_summary_text = ""
           advisor_error_lines = []
           error_reasons = []
+
+          def pr_head_sha(repository, pr_number):
+              completed = subprocess.run(
+                  ["gh", "api", f"repos/{repository}/pulls/{pr_number}", "--jq", ".head.sha"],
+                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=90,
+                  check=True,
+              )
+              return completed.stdout.strip()
+
           try:
               hub_dir = Path(sys.argv[1])
               pr_number = os.environ["PR_NUMBER"]
-              with tempfile.TemporaryDirectory(prefix="convergence-") as temp_dir:
-                  advisor_summary = Path(temp_dir) / "summary.md"
-                  advisor_env = os.environ.copy()
-                  advisor_env["GITHUB_STEP_SUMMARY"] = str(advisor_summary)
-                  completed = subprocess.run(
-                      ["python3", str(hub_dir / "scripts/review/review-convergence-advisor"), pr_number],
-                      env=advisor_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                      text=True, timeout=1020,
+              repository = os.environ["REPOSITORY"]
+              # Bind the verdict to the head THIS run reviewed: the entry reads
+              # the live PR, so a push mid-flight would otherwise publish another
+              # head's convergence state under this run's check.
+              head_before = pr_head_sha(repository, pr_number)
+              if head_before == expected_head:
+                  with tempfile.TemporaryDirectory(prefix="convergence-") as temp_dir:
+                      advisor_summary = Path(temp_dir) / "summary.md"
+                      advisor_env = os.environ.copy()
+                      advisor_env["GITHUB_STEP_SUMMARY"] = str(advisor_summary)
+                      completed = subprocess.run(
+                          ["python3", str(hub_dir / "scripts/review/review-convergence-advisor"), pr_number],
+                          env=advisor_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                          text=True, timeout=1020,
+                      )
+                      entry_ran = True
+                      exit_code = str(completed.returncode)
+                      advisor_error_lines = [
+                          line[:500]
+                          for line in completed.stderr.splitlines()
+                          if line.startswith(("CONVERGENCE-", "REVIEW-CONVERGENCE-"))
+                      ][:6]
+                      advisor_summary_text = advisor_summary.read_text(encoding="utf-8")
+                  first_line = (
+                      advisor_summary_text.splitlines()[0]
+                      if advisor_summary_text.splitlines() else ""
                   )
-                  exit_code = str(completed.returncode)
-                  advisor_error_lines = [
-                      line[:500]
-                      for line in completed.stderr.splitlines()
-                      if line.startswith(("CONVERGENCE-", "REVIEW-CONVERGENCE-"))
-                  ][:6]
-                  advisor_summary_text = advisor_summary.read_text(encoding="utf-8")
-              first_line = (
-                  advisor_summary_text.splitlines()[0]
-                  if advisor_summary_text.splitlines() else ""
-              )
-              match = re.fullmatch(
-                  r"CONVERGENCE-VERDICT (converging|patch_chasing|uncertain)", first_line
-              )
-              if match is None:
-                  raise ValueError("review_convergence_advisor_summary_invalid")
-              verdict = match.group(1)
+                  match = re.fullmatch(
+                      r"CONVERGENCE-VERDICT (converging|patch_chasing|uncertain)", first_line
+                  )
+                  if match is None:
+                      raise ValueError("review_convergence_advisor_summary_invalid")
+                  verdict = match.group(1)
+                  head_after = pr_head_sha(repository, pr_number)
           except Exception as exc:
               verdict = "error"
               error_reasons.append(f"advisor_failed type={type(exc).__name__}")
+          if head_before != expected_head:
+              verdict = "error"
+              error_reasons.append(f"head_moved stage=before actual={head_before} expected={expected_head}")
+          elif head_after and head_after != expected_head:
+              verdict = "error"
+              error_reasons.append(f"head_moved stage=after actual={head_after} expected={expected_head}")
           if verdict not in ("error", "converging"):
               error_reasons.append(f"verdict_not_converging verdict={verdict}")
-          if exit_code != "0":
+          if entry_ran and exit_code != "0":
               error_reasons.append(f"entry_exit_nonzero exit={exit_code}")
           # Mirror the reasons into the job log: the step summary is not
           # readable via the REST API (agent-config#7717, gate-hub#2468).

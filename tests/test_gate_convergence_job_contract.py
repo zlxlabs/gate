@@ -48,6 +48,32 @@ sys.stderr.write(os.environ.get("FAKE_ERROR_TEXT", ""))
 sys.exit(int(os.environ.get("FAKE_ENTRY_EXIT", "0")))
 '''
 
+# The step binds its verdict to the head this run reviewed by reading the PR
+# head through `gh api --jq .head.sha` before AND after the entry. The stub
+# serves the first read from FAKE_GH_HEAD_FIRST and every later read from
+# FAKE_GH_HEAD_LATER so a mid-flight push is reproducible.
+GH_STUB_SOURCE = '''#!/usr/bin/env python3
+import os
+import sys
+
+counter_path = os.environ["FAKE_GH_COUNTER"]
+try:
+    with open(counter_path, encoding="utf-8") as counter:
+        calls = int(counter.read() or "0")
+except FileNotFoundError:
+    calls = 0
+calls += 1
+with open(counter_path, "w", encoding="utf-8") as counter:
+    counter.write(str(calls))
+with open(os.environ["FAKE_GH_ENDPOINTS"], "a", encoding="utf-8") as endpoints:
+    endpoints.write(" ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("FAKE_GH_FAIL") == "1":
+    sys.stderr.write("gh: api boom\\n")
+    sys.exit(1)
+key = "FAKE_GH_HEAD_FIRST" if calls == 1 else "FAKE_GH_HEAD_LATER"
+print(os.environ.get(key, os.environ.get("FAKE_GH_HEAD_LATER", "")))
+'''
+
 
 def _jobs():
     return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
@@ -96,7 +122,12 @@ def test_convergence_job_runs_only_after_a_failed_primary():
 
 def test_convergence_is_advisory_and_never_reddens_the_required_gate():
     jobs = _jobs()
-    assert jobs["convergence"]["continue-on-error"] is True
+    # No continue-on-error (feedback correctness-convergence-failure-masked): a
+    # job-level mask can hide a non-converging verdict from the check-run, and
+    # the sibling `advisor` job does not mask either. Isolation comes from the
+    # aggregator's needs, not from hiding this job's conclusion.
+    assert jobs["convergence"].get("continue-on-error") is None
+    assert "continue-on-error" not in str(jobs["convergence"])
     assert jobs["gate"]["needs"] == [
         "quality", "primary", "classify_pr_paths", "reply_arbiter_enforce",
     ]
@@ -104,6 +135,21 @@ def test_convergence_is_advisory_and_never_reddens_the_required_gate():
         if name == "convergence":
             continue
         assert "convergence" not in set(job.get("needs", [])), name
+
+
+def test_convergence_binds_the_verdict_to_the_reviewed_head():
+    run = _step()["run"]
+    # both reads come from the PR object's live head, never from the event
+    assert '["gh", "api", f"repos/{repository}/pulls/{pr_number}", "--jq", ".head.sha"]' in run
+    assert run.count("= pr_head_sha(repository, pr_number)") == 2
+    before = run.index("head_before = pr_head_sha")
+    entry = run.index('"scripts/review/review-convergence-advisor"')
+    after = run.index("head_after = pr_head_sha")
+    assert before < entry < after
+    assert "head_before != expected_head" in run
+    assert "head_after and head_after != expected_head" in run
+    assert 'error_reasons.append(f"head_moved stage=before' in run
+    assert 'error_reasons.append(f"head_moved stage=after' in run
 
 
 def test_convergence_runs_on_the_same_review_lane_as_advisor():
@@ -126,6 +172,8 @@ def test_convergence_step_invokes_the_published_hub_entry():
     assert "except Exception" in run
     assert step["env"]["GATE_HUB_DIR"] == "/opt/gate-hub"
     assert step["env"]["GH_REPO"] == "${{ github.repository }}"
+    assert step["env"]["REPOSITORY"] == "${{ github.repository }}"
+    assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
 
 
 # ── execution-level contracts (stub hub snapshot) ────────────────────────
@@ -140,6 +188,15 @@ def _make_hub(tmp_path):
     return tmp_path
 
 
+def _make_gh(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(parents=True)
+    gh = bin_dir / "gh"
+    gh.write_text(GH_STUB_SOURCE, encoding="utf-8")
+    gh.chmod(0o755)
+    return bin_dir
+
+
 def _run_step(tmp_path, *, extra_env, summary, cwd=REPO_ROOT, hub=None,
               github_expressions=None):
     env = dict(os.environ)
@@ -151,6 +208,12 @@ def _run_step(tmp_path, *, extra_env, summary, cwd=REPO_ROOT, hub=None,
         env[key] = rendered
     env["GATE_HUB_DIR"] = str(hub if hub is not None else _make_hub(tmp_path / "hub"))
     env["GITHUB_STEP_SUMMARY"] = str(summary)
+    env["FAKE_GH_COUNTER"] = str(tmp_path / "gh-calls.txt")
+    env["FAKE_GH_ENDPOINTS"] = str(tmp_path / "gh-endpoints.txt")
+    env["PATH"] = f"{_make_gh(tmp_path)}:{os.environ['PATH']}"
+    # stable-head default: a test must opt in to a moved head
+    env.setdefault("FAKE_GH_HEAD_FIRST", HEAD_SHA)
+    env.setdefault("FAKE_GH_HEAD_LATER", HEAD_SHA)
     env.update(extra_env)
     return subprocess.run(
         ["bash", "-c", _step()["run"]], cwd=cwd, env=env,
@@ -159,7 +222,8 @@ def _run_step(tmp_path, *, extra_env, summary, cwd=REPO_ROOT, hub=None,
 
 
 def _run_convergence(tmp_path, *, summary_text=None, exit_code=0, error_text="",
-                     cwd=REPO_ROOT, hub=None):
+                     cwd=REPO_ROOT, hub=None, head_first=HEAD_SHA,
+                     head_later=HEAD_SHA, gh_fail=False):
     summary = tmp_path / "summary.md"
     proc = _run_step(
         tmp_path,
@@ -167,6 +231,9 @@ def _run_convergence(tmp_path, *, summary_text=None, exit_code=0, error_text="",
             "FAKE_SUMMARY_TEXT": summary_text or "",
             "FAKE_ENTRY_EXIT": str(exit_code),
             "FAKE_ERROR_TEXT": error_text,
+            "FAKE_GH_HEAD_FIRST": head_first,
+            "FAKE_GH_HEAD_LATER": head_later,
+            "FAKE_GH_FAIL": "1" if gh_fail else "0",
             "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
             "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
         },
@@ -308,3 +375,80 @@ def test_convergence_job_never_lets_error_lines_inject_workflow_commands(tmp_pat
     assert "ordinary stderr line" not in proc.stdout + proc.stderr
     # the summary keeps the raw entry-derived line; only the log is sanitized
     assert "REVIEW-CONVERGENCE-ERROR: pwned%0A::error::annotation" in summary
+
+
+def _run_with_argv_record(tmp_path, **kwargs):
+    argv_record = tmp_path / "argv.txt"
+    summary = tmp_path / "summary.md"
+    proc = _run_step(
+        tmp_path,
+        extra_env={
+            "FAKE_SUMMARY_TEXT": kwargs.get("summary_text") or "",
+            "FAKE_ENTRY_EXIT": "0",
+            "FAKE_ERROR_TEXT": "",
+            "FAKE_ENTRY_ARGV_RECORD": str(argv_record),
+            "FAKE_GH_HEAD_FIRST": kwargs.get("head_first", HEAD_SHA),
+            "FAKE_GH_HEAD_LATER": kwargs.get("head_later", HEAD_SHA),
+            "FAKE_GH_FAIL": "1" if kwargs.get("gh_fail") else "0",
+            "REPOSITORY": "zlxlabs/caller", "PR_NUMBER": "42",
+            "HEAD_SHA": HEAD_SHA, "GH_TOKEN": "stub-token",
+        },
+        summary=summary,
+    )
+    return (
+        proc,
+        summary.read_text(encoding="utf-8"),
+        argv_record,
+        tmp_path / "gh-endpoints.txt",
+    )
+
+
+def test_convergence_job_refuses_to_run_when_the_head_already_moved(tmp_path):
+    proc, summary, argv_record, endpoints = _run_with_argv_record(
+        tmp_path,
+        summary_text="CONVERGENCE-VERDICT converging\n",
+        head_first="f" * 40,
+    )
+    assert proc.returncode != 0
+    # the entry is never invoked for a head this run did not review
+    assert not argv_record.exists()
+    assert (
+        f"CONVERGENCE-JOB-ERROR: reason=head_moved stage=before actual={'f' * 40} "
+        f"expected={HEAD_SHA}" in summary
+    )
+    last_line = summary.strip().splitlines()[-1]
+    assert last_line == f"CONVERGENCE-RESULT verdict=error exit=1 head={HEAD_SHA}"
+    assert "CONVERGENCE-RESULT verdict=converging" not in summary
+    # exactly one PR read: the pre-flight bind, then abort
+    assert endpoints.read_text(encoding="utf-8").strip().splitlines() == [
+        f"api repos/zlxlabs/caller/pulls/42 --jq .head.sha"
+    ]
+
+
+def test_convergence_job_fails_when_the_head_moves_while_the_entry_runs(tmp_path):
+    proc, summary, argv_record, endpoints = _run_with_argv_record(
+        tmp_path,
+        summary_text="CONVERGENCE-VERDICT converging\n",
+        head_later="f" * 40,
+    )
+    assert proc.returncode != 0
+    assert argv_record.read_text(encoding="utf-8") == "42"
+    # converging was observed, but it belongs to a head this run did not get
+    # the check for: the published result must not be converging
+    assert "CONVERGENCE-VERDICT converging" in summary
+    assert (
+        f"CONVERGENCE-JOB-ERROR: reason=head_moved stage=after actual={'f' * 40} "
+        f"expected={HEAD_SHA}" in summary
+    )
+    last_line = summary.strip().splitlines()[-1]
+    assert last_line == f"CONVERGENCE-RESULT verdict=error exit=0 head={HEAD_SHA}"
+    assert len(endpoints.read_text(encoding="utf-8").strip().splitlines()) == 2
+
+
+def test_convergence_job_fails_when_the_head_read_fails(tmp_path):
+    proc, summary, argv_record, _ = _run_with_argv_record(tmp_path, gh_fail=True)
+    assert proc.returncode != 0
+    assert not argv_record.exists()
+    assert (
+        "CONVERGENCE-JOB-ERROR: reason=advisor_failed type=CalledProcessError"
+    ) in summary
