@@ -2592,20 +2592,24 @@ jobs:
 
   convergence:
     # 续修停机闸的解锁信号（agent-config#9572）：本轮 primary 结论为 failure 时，
-    # 直接执行 runner 上已发布的 gate-hub 收敛顾问入口，入口退出码即本 job 结论
-    # （入口契约：仅判 converging 时 exit 0，其余一律 exit 1，且自己写
-    # GITHUB_STEP_SUMMARY）。check 名 gate / convergence；无 continue-on-error，
-    # 也不进 gate 聚合 job 的 needs——它只是给 agent-config 续修闸的一个信号，
-    # 不是本仓的放行条件。
+    # 直接执行 runner 上已发布的 gate-hub 收敛顾问入口。check 名 gate / convergence；
+    # 无 continue-on-error，也不进 gate 聚合 job 的 needs——它只是给 agent-config
+    # 续修闸的一个信号，不是本仓的放行条件。
+    #
+    # 成功口径照同文件 advisor 的既有口径：入口退出 0 且它自己写的 summary 首两行
+    # 与入参一致才成功。入口契约（gate-hub 入口收口卡锁定决策 8）：仅判 converging
+    # 时 exit 0，并在 summary 首两行写 `CONVERGENCE-VERDICT converging` 与
+    # `CONVERGENCE-HEAD <HEAD_SHA>`。job 侧只做这两行双重核对：退出码与 summary
+    # 不一致、或没把结论绑到本次 run 的 head，一律 fail closed。
     #
     # 为何没有包装层：gate#547、#548 两轮主审的四条 finding 全落在 job 自写包装
-    # 上（head 采样、输出上限、进程组管理、summary 解析），包装每加固一次就冒出
-    # 新攻击面；删掉包装层后这些 finding 失去对象。因此这里不解析 summary、不
-    # 捕获/截断输出、不做进程组管理、不读 PR 当前 head、不校验入口自报字段。
+    # 上（head 采样、输出上限、进程组管理、summary 解析）；再套一层 Python 包装只会
+    # 把同一批攻击面再长回来。所以这里只有四条 bash：一行调用 + 一行取 summary 头 +
+    # 两行逐行比对；不捕获/截断入口输出、不做进程组管理、不读 PR 当前 head（head
+    # 由入参 HEAD_SHA 给定，summary 对不上就 fail）。
     #
     # 信任边界：入口来自 runner 上已发布的 gate-hub 快照，与 primary、advisor 同
-    # 一信任级；其退出码与 summary 由入口负责。挂死由 timeout-minutes 兜底（超时
-    # = failure = 不放行）。job 侧不加任何加固逻辑。
+    # 一信任级。挂死由 timeout-minutes 兜底（超时 = failure = 不放行）。
     needs: [primary]
     if: ${{ always() && needs.primary.result == 'failure' && github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
     runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
@@ -2620,6 +2624,9 @@ jobs:
           GATE_HUB_DIR: /opt/gate-hub
         run: |
           python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-convergence-advisor" "$PR_NUMBER"
+          summary_head=$(head -n 2 "$GITHUB_STEP_SUMMARY" | head -c 4096)
+          [ "$(printf '%s\n' "$summary_head" | sed -n 1p)" = "CONVERGENCE-VERDICT converging" ] || { echo "::error::CONVERGENCE-SUMMARY-MISMATCH: first line"; exit 1; }
+          [ "$(printf '%s\n' "$summary_head" | sed -n 2p)" = "CONVERGENCE-HEAD ${HEAD_SHA}" ] || { echo "::error::CONVERGENCE-SUMMARY-MISMATCH: head line"; exit 1; }
 
   # ── gate (final aggregator — required check) ────────────────────────────
   gate:
