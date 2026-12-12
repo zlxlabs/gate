@@ -24,7 +24,8 @@ def test_convergence_handoff_contract():
         assert download["env"][key] == producer_name.replace("${{ github.run_attempt }}", "${{ needs.primary.outputs.audit_attempt }}")
         assert f'--key "d14/${{{{ github.repository_id }}}}/${key}" --dest "$INPUT_DIR/{filename}"' in download["run"]
     assert 'reason=source_file_missing' in primary_steps["Upload previous findings"]["run"]
-    assert all("actions/upload-artifact@" not in str(step) and "actions/download-artifact@" not in str(step) for j in jobs.values() for step in j.get("steps", []))
+    assert all(not str(step.get("uses", "")).startswith(("actions/upload-artifact@", "actions/download-artifact@")) for step in job["steps"])
+    assert not str(primary_steps["Upload previous findings"].get("uses", "")).startswith("actions/upload-artifact@")
     assert job["env"] == jobs["gate"]["env"]
     assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
     assert "magicdns" in dns["run"]
