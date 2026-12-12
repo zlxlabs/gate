@@ -10,7 +10,8 @@ def test_convergence_handoff_contract():
     jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
     primary_steps = {step["name"]: step for step in jobs["primary"]["steps"] if "name" in step}
     job = jobs["convergence"]
-    checkout, dns, download, run = job["steps"]
+    checkout, dns, download, run, diagnostic = job["steps"]
+    assert diagnostic["if"] == "failure()"
     for primary_name, key, filename in (
         ("Upload canonical primary audit", "AUDIT_NAME", "primary-review-audit.json"),
         ("Upload previous findings", "FINDINGS_NAME", "previous-findings.json"),

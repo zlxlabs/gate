@@ -204,7 +204,9 @@ def test_primary_uploads_review_diagnostics_after_canonical_audit():
     diagnostics_index = next(
         i for i, step in enumerate(steps) if step.get("name") == "Upload primary review diagnostics"
     )
-    assert diagnostics_index == audit_index + 1
+    findings_index = next(i for i, step in enumerate(steps) if step.get("name") == "Upload previous findings")
+    assert findings_index == audit_index + 1
+    assert diagnostics_index == findings_index + 1
     diagnostics = steps[diagnostics_index]
     assert diagnostics["name"] == "Upload primary review diagnostics"
     assert diagnostics["if"] == "always()"
