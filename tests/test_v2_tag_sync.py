@@ -75,7 +75,10 @@ def test_sync_workflow_has_migration_switch_and_contract_before_push():
     )
     assert "sync" in raw["jobs"]["publish"]["needs"]
     assert "refs/tags/v2" in move_step["run"]
-    assert '"${intended_sha}:refs/tags/v2" "--force-with-lease=refs/tags/v2:${CURRENT_SHA}"' in move_step["run"]
+    assert '"${intended_sha}:refs/tags/v2"' in move_step["run"]
+    assert '"--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}"' in move_step["run"]
+    assert '"--force-with-lease=refs/heads/main:${main_sha}"' in move_step["run"]
+    assert "git push --atomic origin" in move_step["run"]
     assert "--force\n" not in move_step["run"] and " --force" not in move_step["run"].replace(
         "--force-with-lease", ""
     )
@@ -118,8 +121,11 @@ def test_evidence_selection_is_before_contract_and_move():
     )
     assert "TARGET_SHA" in move["env"]
     assert move["env"]["CURRENT_SHA"] == "${{ needs.sync.outputs.current_sha }}"
+    assert move["env"]["CURRENT_TAG_OID"] == "${{ needs.sync.outputs.current_tag_oid }}"
     monotonicity_run = monotonicity["run"]
     assert 'echo "current_sha=${current_sha}" >> "$GITHUB_OUTPUT"' in monotonicity_run
+    assert 'echo "current_tag_oid=${current_tag_oid}" >> "$GITHUB_OUTPUT"' in monotonicity_run
+    assert 'current_tag_oid="$(git rev-parse --verify refs/tags/v2)"' in monotonicity_run
     lag = next(step for step in publish_steps if step.get("id") == "lag")
     assert publish_steps.index(move) < publish_steps.index(lag)
     assert "move == 'true'" not in lag.get("if", "")
@@ -197,6 +203,7 @@ def test_failure_probe_runs_the_candidate_fragment_on_the_self_hosted_client():
     assert probe["if"] == "needs.sync.outputs.move == 'true'"
     assert raw["jobs"]["sync"]["outputs"]["target_sha"] == "${{ steps.evidence.outputs.target_sha }}"
     assert raw["jobs"]["sync"]["outputs"]["current_sha"] == "${{ steps.monotonicity.outputs.current_sha }}"
+    assert raw["jobs"]["sync"]["outputs"]["current_tag_oid"] == "${{ steps.monotonicity.outputs.current_tag_oid }}"
     checkout = probe["steps"][0]
     assert checkout["uses"].startswith("actions/checkout@")
     assert checkout["with"]["ref"] == "${{ needs.sync.outputs.target_sha }}"

@@ -32,6 +32,7 @@ jobs:
       target_sha: ${{ steps.evidence.outputs.target_sha }}
       move: ${{ steps.monotonicity.outputs.move }}
       current_sha: ${{ steps.monotonicity.outputs.current_sha }}
+      current_tag_oid: ${{ steps.monotonicity.outputs.current_tag_oid }}
       guard_outcome: ${{ steps.collect.outputs.guard_outcome }}
       evidence_outcome: ${{ steps.collect.outputs.evidence_outcome }}
       monotonicity_outcome: ${{ steps.collect.outputs.monotonicity_outcome }}
@@ -54,14 +55,21 @@ jobs:
           # workflow_dispatch) scans the same current_v2..origin/main range
           # and the hold file on origin/main, not the checkout of GITHUB_SHA.
           if [ "${V2_TAG_SYNC_ENABLED:-}" != "true" ]; then
-            if python3 scripts/v2_tag_guard.py \
+            set +e
+            guard_out="$(python3 scripts/v2_tag_guard.py \
               --enabled "${V2_TAG_SYNC_ENABLED:-}" \
               --commit-message "" \
-              --hold-file ".github/v2-tag-sync.hold"
-            then
+              --hold-file ".github/v2-tag-sync.hold")"
+            guard_status=$?
+            set -e
+            printf '%s\n' "${guard_out}"
+            if [ "${guard_status}" -eq 0 ]; then
               echo "advance=true" >> "$GITHUB_OUTPUT"
-            else
+            elif [ "${guard_status}" -eq 1 ] && [[ "${guard_out}" != *"query failed"* ]]; then
               echo "advance=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::v2 tag guard query failed (status ${guard_status})"
+              exit 1
             fi
             exit 0
           fi
@@ -75,17 +83,36 @@ jobs:
           hold_copy="${RUNNER_TEMP:-/tmp}/v2-tag-sync.hold"
           rm -f "${messages_file}" "${hold_copy}"
           git log --reverse -z --format=%B "refs/tags/v2^{commit}..refs/remotes/origin/main" > "${messages_file}"
-          if git cat-file -e "refs/remotes/origin/main:.github/v2-tag-sync.hold" 2>/dev/null; then
-            git show "refs/remotes/origin/main:.github/v2-tag-sync.hold" > "${hold_copy}"
+          hold_spec="refs/remotes/origin/main:.github/v2-tag-sync.hold"
+          if ! tree_type="$(git cat-file -t "refs/remotes/origin/main^{tree}")" || [ "${tree_type}" != "tree" ]; then
+            echo "::error::could not read origin/main tree before checking breaker file"
+            exit 1
           fi
-          if python3 scripts/v2_tag_guard.py \
+          if ! hold_entry="$(git ls-tree --full-tree refs/remotes/origin/main -- .github/v2-tag-sync.hold)"; then
+            echo "::error::could not query .github/v2-tag-sync.hold in origin/main tree"
+            exit 1
+          fi
+          if [ -n "${hold_entry}" ]; then
+            if ! git cat-file -e "${hold_spec}" || ! git show "${hold_spec}" > "${hold_copy}"; then
+              echo "::error::breaker file entry exists on origin/main but could not be read"
+              exit 1
+            fi
+          fi
+          set +e
+          guard_out="$(python3 scripts/v2_tag_guard.py \
             --enabled "${V2_TAG_SYNC_ENABLED:-}" \
             --messages-file "${messages_file}" \
-            --hold-file "${hold_copy}"
-          then
+            --hold-file "${hold_copy}")"
+          guard_status=$?
+          set -e
+          printf '%s\n' "${guard_out}"
+          if [ "${guard_status}" -eq 0 ]; then
             advance_decision=true
-          else
+          elif [ "${guard_status}" -eq 1 ] && [[ "${guard_out}" != *"query failed"* ]]; then
             advance_decision=false
+          else
+            echo "::error::v2 tag guard query failed (status ${guard_status})"
+            exit 1
           fi
           echo "advance=${advance_decision}" >> "$GITHUB_OUTPUT"
 
@@ -125,8 +152,10 @@ jobs:
         run: |
           set -euo pipefail
           current_sha="$(git rev-parse --verify 'refs/tags/v2^{commit}')"
+          current_tag_oid="$(git rev-parse --verify refs/tags/v2)"
           python3 scripts/v2_tag_promotion_evidence.py --check-ancestor "${current_sha}" "${TARGET_SHA}"
           echo "current_sha=${current_sha}" >> "$GITHUB_OUTPUT"
+          echo "current_tag_oid=${current_tag_oid}" >> "$GITHUB_OUTPUT"
           if [ "${current_sha}" = "${TARGET_SHA}" ]; then
             echo "move=false" >> "$GITHUB_OUTPUT"
           else
@@ -242,40 +271,83 @@ jobs:
         env:
           TARGET_SHA: ${{ needs.sync.outputs.target_sha }}
           CURRENT_SHA: ${{ needs.sync.outputs.current_sha }}
+          CURRENT_TAG_OID: ${{ needs.sync.outputs.current_tag_oid }}
           V2_TAG_SYNC_ENABLED: ${{ vars.V2_TAG_SYNC_ENABLED }}
         run: |
           set -euo pipefail
           intended_sha="${TARGET_SHA}"
-          # Re-read origin/main before the lease push. A hold that landed
-          # after sync, or a fetch that fails, must not move the tag.
-          if ! git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
-            echo "::error::publish could not fetch origin/main before moving v2"
-            exit 1
-          fi
+          # Re-read origin/main inside a bounded CAS loop. The tag lease is the
+          # unpeeled tag object id, and the main lease rejects a hold that
+          # landed between fetch and push without moving v2.
           messages_file="${RUNNER_TEMP:-/tmp}/v2-tag-sync-publish-messages"
           hold_copy="${RUNNER_TEMP:-/tmp}/v2-tag-sync-publish.hold"
-          rm -f "${messages_file}" "${hold_copy}"
-          git log --reverse -z --format=%B "${CURRENT_SHA}..refs/remotes/origin/main" > "${messages_file}"
-          if git cat-file -e "refs/remotes/origin/main:.github/v2-tag-sync.hold" 2>/dev/null; then
-            git show "refs/remotes/origin/main:.github/v2-tag-sync.hold" > "${hold_copy}"
-          fi
-          set +e
-          python3 scripts/v2_tag_guard.py \
-            --enabled "${V2_TAG_SYNC_ENABLED:-}" \
-            --messages-file "${messages_file}" \
-            --hold-file "${hold_copy}"
-          guard_status=$?
-          set -e
-          if [ "${guard_status}" -ne 0 ]; then
-            echo "publish_held=true" >> "$GITHUB_OUTPUT"
-            echo "::warning::publish held: origin/main breaker is active; not pushing v2"
-            exit 0
-          fi
+          push_status=1
+          for attempt in 1 2 3; do
+            if ! git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; then
+              echo "::error::publish could not fetch origin/main before moving v2"
+              exit 1
+            fi
+            main_sha="$(git rev-parse --verify refs/remotes/origin/main)"
+            rm -f "${messages_file}" "${hold_copy}"
+            git log --reverse -z --format=%B "${CURRENT_SHA}..refs/remotes/origin/main" > "${messages_file}"
+            hold_spec="refs/remotes/origin/main:.github/v2-tag-sync.hold"
+            if ! tree_type="$(git cat-file -t "refs/remotes/origin/main^{tree}")" || [ "${tree_type}" != "tree" ]; then
+              echo "::error::could not read origin/main tree before checking breaker file"
+              exit 1
+            fi
+            if ! hold_entry="$(git ls-tree --full-tree refs/remotes/origin/main -- .github/v2-tag-sync.hold)"; then
+              echo "::error::could not query .github/v2-tag-sync.hold in origin/main tree"
+              exit 1
+            fi
+            if [ -n "${hold_entry}" ]; then
+              if ! git cat-file -e "${hold_spec}" || ! git show "${hold_spec}" > "${hold_copy}"; then
+                echo "::error::breaker file entry exists on origin/main but could not be read"
+                exit 1
+              fi
+            fi
+            set +e
+            guard_out="$(python3 scripts/v2_tag_guard.py \
+              --enabled "${V2_TAG_SYNC_ENABLED:-}" \
+              --messages-file "${messages_file}" \
+              --hold-file "${hold_copy}")"
+            guard_status=$?
+            set -e
+            printf '%s\n' "${guard_out}"
+            if [ "${guard_status}" -eq 1 ] && [[ "${guard_out}" != *"query failed"* ]]; then
+              echo "publish_held=true" >> "$GITHUB_OUTPUT"
+              echo "::warning::publish held: origin/main breaker is active; not pushing v2"
+              exit 0
+            fi
+            if [ "${guard_status}" -ne 0 ]; then
+              echo "::error::v2 tag guard query failed (status ${guard_status})"
+              exit 1
+            fi
+            set +e
+            git push --atomic origin \
+              "${main_sha}:refs/heads/main" \
+              "${intended_sha}:refs/tags/v2" \
+              "--force-with-lease=refs/tags/v2:${CURRENT_TAG_OID}" \
+              "--force-with-lease=refs/heads/main:${main_sha}"
+            push_status=$?
+            set -e
+            if [ "${push_status}" -eq 0 ]; then
+              break
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              if ! remote_v2="$(git ls-remote --refs origin refs/tags/v2)" \
+                || ! remote_main="$(git ls-remote --refs origin refs/heads/main)"; then
+                echo "::error::could not re-read origin refs after a rejected v2 push"
+                exit 1
+              fi
+              remote_v2_oid="${remote_v2%%[[:space:]]*}"
+              remote_main_oid="${remote_main%%[[:space:]]*}"
+              if [ "${remote_v2_oid}" = "${CURRENT_TAG_OID}" ] && [ "${remote_main_oid}" != "${main_sha}" ]; then
+                continue
+              fi
+            fi
+            break
+          done
           echo "publish_held=false" >> "$GITHUB_OUTPUT"
-          set +e
-          git push origin "${intended_sha}:refs/tags/v2" "--force-with-lease=refs/tags/v2:${CURRENT_SHA}"
-          push_status=$?
-          set -e
           if remote_result="$(git ls-remote origin refs/tags/v2)"; then
             :
           else

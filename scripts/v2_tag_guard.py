@@ -151,7 +151,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     commit_messages = None
     if args.messages_file:
-        raw = Path(args.messages_file).read_bytes()
+        try:
+            raw = Path(args.messages_file).read_bytes()
+        except OSError as err:
+            print(
+                "v2 tag guard query failed: could not read messages file "
+                f"{args.messages_file} ({type(err).__name__}: {err})"
+            )
+            return 2
         commit_messages = commit_messages_from_log(raw)
     allowed, message = evaluate_advance(
         args.enabled, args.commit_message, args.hold_file, commit_messages
