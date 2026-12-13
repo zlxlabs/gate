@@ -700,7 +700,10 @@ def test_mixed_legacy_and_new_terminal_history_prefers_explicit_eligibility(monk
 def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_reuses_cache(monkeypatch, tmp_path):
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir()
-    (audit_dir / "primary-review-audit.json").write_text(json.dumps(_valid_scoped_primary_record()))
+    audit = _valid_scoped_primary_record()
+    audit["finding_relation"] = AGG.build_finding_relation([], {"available": True, "findings": []})
+    audit["finding_relation"]["history_status"] = "available"
+    (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit))
     terminal_path = tmp_path / "gate-terminal.json"
     summary_path = tmp_path / "summary.md"
     monkeypatch.setenv("SILO_ENDPOINT", "https://silo.example.test:9000")

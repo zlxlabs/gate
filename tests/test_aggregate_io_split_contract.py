@@ -94,7 +94,7 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
         target = Path(argv[argv.index("--dest") + 1])
         target.write_text(
             '{"pr_number":7,"run_id":1,"run_attempt":1,"head_sha":"abc",'
-            '"review":{"result":{"findings":[]}}}\n',
+            '"primary_identity":{"repository_id":12,"pr":7,"head_sha":"abc","run_id":1,"run_attempt":1},"review":{"verdict":"pass","result":{"findings":[]}}}\n',
             encoding="utf-8",
         )
         return subprocess.CompletedProcess(argv, 0, "", "")
@@ -233,7 +233,7 @@ object_calls = []
 def silo_cli(argv, timeout_s):
     silo_calls.append(argv)
     target = Path(argv[argv.index("--dest") + 1])
-    target.write_text('{"pr_number":5,"run_id":1,"run_attempt":1,"head_sha":"abc","review":{"result":{"findings":[]}}}\n', encoding="utf-8")
+    target.write_text('{"pr_number":5,"run_id":1,"run_attempt":1,"head_sha":"abc","primary_identity":{"repository_id":12,"pr":5,"head_sha":"abc","run_id":1,"run_attempt":1},"review":{"verdict":"pass","result":{"findings":[]}}}\n', encoding="utf-8")
     return subprocess.CompletedProcess(argv, 0, "", "")
 aggregate._silo_configured = lambda: True
 aggregate._silo_cli = silo_cli
