@@ -325,6 +325,7 @@ class S3Client:
         body: bytes,
         extra_headers: dict[str, str] | None = None,
         expected_statuses: tuple[int, ...] = (200,),
+        response_headers: dict[str, str] | None = None,
     ) -> tuple[int, bytes]:
         payload_hash = sha256_hex(body)
         now = datetime.now(timezone.utc)
@@ -383,6 +384,8 @@ class S3Client:
             phase = "recv_headers"
             response = connection.getresponse()
             http_status = response.status
+            if response_headers is not None:
+                response_headers.update(response.getheaders())
             phase = "recv_body"
             payload = response.read()
             phase = "status"
@@ -432,23 +435,28 @@ class S3Client:
         return S3Error(code, message, status=status)
 
     def put_object(
-        self, *, Bucket: str, Key: str, Body, IfNoneMatch: str = "",
+        self, *, Bucket: str, Key: str, Body, IfNoneMatch: str = "", IfMatch: str = "",
     ) -> dict:
         data = _body_bytes(Body)
-        conditional = {"If-None-Match": IfNoneMatch} if IfNoneMatch else None
+        conditional = {}
+        if IfNoneMatch:
+            conditional["If-None-Match"] = IfNoneMatch
+        if IfMatch:
+            conditional["If-Match"] = IfMatch
         status, payload = self._request(
             "PUT", encode_s3_path(Bucket, Key), [], data, extra_headers=conditional,
-            expected_statuses=(200, 412) if IfNoneMatch else (200,),
+            expected_statuses=(200, 412) if conditional else (200,),
         )
         if status != 200:
             raise self._raise_for_status(status, payload)
         return {}
 
     def get_object(self, *, Bucket: str, Key: str) -> dict:
-        status, payload = self._request("GET", encode_s3_path(Bucket, Key), [], b"")
+        headers: dict[str, str] = {}
+        status, payload = self._request("GET", encode_s3_path(Bucket, Key), [], b"", response_headers=headers)
         if status != 200:
             raise self._raise_for_status(status, payload)
-        return {"Body": BytesIO(payload)}
+        return {"Body": BytesIO(payload), "ETag": next((v for k, v in headers.items() if k.lower() == "etag"), None)}
 
     def list_objects_v2(self, *, Bucket: str, Prefix: str = "", ContinuationToken=None, **_: object) -> dict:
         query = [("encoding-type", "url"), ("list-type", "2"), ("prefix", Prefix)]
@@ -785,7 +793,9 @@ def cmd_put(args: argparse.Namespace) -> int:
     try:
         for path, key in keyed_files:
             payload = path.read_bytes()
-            if args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v"):
+            if args.tier == "d30" and args.name.startswith("codex-review-ledger-latest-v1-"):
+                _put_monotonic_ledger_latest(client, bucket, key, payload)
+            elif args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v"):
                 _put_immutable_receipt(client, bucket, key, payload)
             elif args.tier == ARCHIVE_TIER and args.name.startswith("gate-status-panel-delivery-v1-"):
                 _put_archive_bytes_and_verify(client, bucket, key, payload)
@@ -797,6 +807,51 @@ def cmd_put(args: argparse.Namespace) -> int:
     except Exception as err:  # noqa: BLE001
         fail(f"Silo put failed: {type(err).__name__}: {err}")
     return EXIT_OK
+
+
+def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes) -> None:
+    entry = json.loads(payload.splitlines()[0])
+    identity = entry.get("primary_identity")
+    review = entry.get("review") or {}
+    if (not isinstance(identity, dict) or not isinstance(review, dict)
+            or review.get("verdict") not in {"pass", "fail"}
+            or any(identity.get(source) != entry.get(target) or entry.get(target) is None
+                   for source, target in (("repository_id", "repository_id"), ("pr", "pr_number"),
+                                          ("head_sha", "head_sha"), ("run_id", "run_id"),
+                                          ("run_attempt", "run_attempt")))):
+        print("GATE-LEDGER-LATEST-SKIPPED reason=unreviewed")
+        return
+    relation = entry.get("finding_relation") or {}
+    if (entry.get("gate_terminal_verdict") == "unavailable"
+            or (relation.get("history_status") == "unknown" and entry.get("gate_terminal_verdict") != "pass")):
+        print("GATE-LEDGER-LATEST-SKIPPED reason=unverified_history")
+        return
+    new = (int(entry["run_id"]), int(entry["run_attempt"]))
+    for _ in range(5):
+        try:
+            existing = client.get_object(Bucket=bucket, Key=key)
+        except Exception as err:
+            response = getattr(err, "response", {})
+            code = response.get("Error", {}).get("Code")
+            if code not in {"NoSuchKey", "404"} and getattr(err, "status", None) != 404:
+                raise
+            condition = {"IfNoneMatch": "*"}
+        else:
+            old = json.loads(_body_bytes(existing["Body"]).splitlines()[0])
+            if new <= (int(old["run_id"]), int(old["run_attempt"])):
+                print("GATE-LEDGER-LATEST-SKIPPED reason=stale_run")
+                return
+            if not existing.get("ETag"):
+                raise ValueError("latest ledger missing ETag")
+            condition = {"IfMatch": existing["ETag"]}
+        try:
+            client.put_object(Bucket=bucket, Key=key, Body=payload, **condition)
+            print(key)
+            return
+        except Exception as err:
+            if not _is_precondition_failed(err):
+                raise
+    raise RuntimeError("latest ledger CAS contention")
 
 
 def _is_precondition_failed(err: Exception) -> bool:

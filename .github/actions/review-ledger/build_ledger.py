@@ -679,6 +679,7 @@ def build_entry(
         "schema_version": 2,
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "repository": repository,
+        "repository_id": expected_identity.get("repository_id") if expected_identity else None,
         "pr_number": pr_number,
         "run_id": run_id,
         "run_attempt": run_attempt,
@@ -698,6 +699,7 @@ def build_entry(
     if primary_identity is not None and audit is not None and "risk" in audit:
         entry["risk"] = audit["risk"]
     if terminal_envelope is not None:
+        entry["gate_terminal_verdict"] = terminal_envelope.get("gate_result")
         entry["disposition_receipt_consumption"] = _disposition_receipt_consumption_from_terminal(
             terminal_envelope,
             repository=repository,
