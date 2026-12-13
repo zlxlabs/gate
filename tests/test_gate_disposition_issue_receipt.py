@@ -917,7 +917,7 @@ def test_rejected_producer_rejects_empty_reason(tmp_path):
 
 def test_producer_local_immutable_keeps_original_when_triggering_actor_differs(tmp_path, monkeypatch):
     """gate#530: triggering_actor and triggering_actor_source are auth metadata, not semantics."""
-    monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "owner")
+    monkeypatch.delenv("GITHUB_TRIGGERING_ACTOR", raising=False)
     repo, sha, relpath, literal = _seed_caller_repo(tmp_path)
     counterevidence = _allowlisted_ce(sha, relpath=relpath, literal=literal)
     work = tmp_path / "shared"
