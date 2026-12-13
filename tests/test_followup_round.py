@@ -30,6 +30,13 @@ PREVIOUS_JSON_EXPR = "${RUNNER_TEMP}/previous-findings.json"
 H1, H2, H3, H4 = (f"{n:02x}" * 20 for n in range(1, 5))
 BASE = f"{0x0b:02x}" * 20
 OTHER_BASE = f"{0x0c:02x}" * 20
+POL_REGISTRY = "d" * 40
+POL_CALLER = "e" * 40
+POL_REUSABLE = "f" * 40
+POL_AUDIT_FIELDS = {
+    "registry_commit": POL_REGISTRY, "caller_sha": POL_CALLER,
+    "reusable_workflow_sha": POL_REUSABLE, "policy_version": "v2", "policy_digest": "e" * 64,
+}
 
 
 def _module(name, path):
@@ -77,15 +84,20 @@ def _carry(tmp_path, payload):
     return str(path)
 
 
-def _resolve(tmp_path, monkeypatch, *, rows, carry=None, head_sha=H4, base_sha=BASE, prev_audit=None):
+def _resolve(tmp_path, monkeypatch, *, rows, carry=None, head_sha=H4, base_sha=BASE, prev_audit=None,
+             registry_commit=POL_REGISTRY, caller_sha=POL_CALLER, reusable_workflow_sha=POL_REUSABLE):
     _patch_history(monkeypatch, rows=rows)
     eligible = [r for r in rows if r.get("_eligible_primary_round") is True]
-    default_audit = ({"run_id": eligible[-1]["run_id"], "base_sha": BASE} if eligible else None)
+    default_audit = (
+        {"run_id": eligible[-1]["run_id"], "base_sha": BASE, **POL_AUDIT_FIELDS} if eligible else None
+    )
     monkeypatch.setattr(FUP, "_previous_round_audit", lambda *a, **k: (default_audit if prev_audit is None else prev_audit))
     payload = CARRY_FORM if carry is None else carry
     return FUP.resolve_followup_round(
         repository="zlxlabs/gate", repository_id=123, pr_number=42, run_id=400,
         tier="personal", head_sha=head_sha, previous_json=_carry(tmp_path, payload), base_sha=base_sha,
+        registry_commit=registry_commit, caller_sha=caller_sha,
+        reusable_workflow_sha=reusable_workflow_sha,
     )
 
 
@@ -135,6 +147,27 @@ def test_same_head_reuse_requires_same_base(tmp_path, monkeypatch):
     rows = [_row(103, H4)]
     assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, base_sha=OTHER_BASE, prev_audit={"run_id": 103, "base_sha": BASE}) == "action=skip reason=base_changed"
     assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, prev_audit={"run_id": 999, "base_sha": BASE}) == "action=skip reason=base_changed"
+
+
+def test_same_head_reuse_requires_same_policy_fingerprint(tmp_path, monkeypatch):
+    # correctness-reuse-ignores-policy-scope: any missing/mismatched side of
+    # the policy fingerprint (gate-hub runtime sha + caller/reusable
+    # workflow shas, plus policy identity present on the previous audit)
+    # must degrade to full review, never reuse a stale-policy verdict.
+    rows = [_row(103, H4)]
+    full_audit = {"run_id": 103, "base_sha": BASE, **POL_AUDIT_FIELDS}
+    for field in ("registry_commit", "caller_sha", "reusable_workflow_sha"):
+        changed = {**full_audit, field: "9" * 40}
+        assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, prev_audit=changed) == "action=skip reason=policy_changed", field
+        absent = {k: v for k, v in full_audit.items() if k != field}
+        assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, prev_audit=absent) == "action=skip reason=policy_changed", field
+    for override in ({"registry_commit": ""}, {"caller_sha": ""}, {"reusable_workflow_sha": ""}):
+        assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, **override) == "action=skip reason=policy_changed", override
+    no_digest = {k: v for k, v in full_audit.items() if k != "policy_digest"}
+    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, prev_audit=no_digest) == "action=skip reason=policy_changed"
+    # gate-hub's REGISTRY_COMMIT file fallback accepts uppercase hex.
+    upper = {**full_audit, "registry_commit": POL_REGISTRY.upper()}
+    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, prev_audit=upper) == f"action=reuse prev_run=103 head_sha={H4}"
 
 
 def test_same_head_ineligible_previous_round_is_not_reused(tmp_path, monkeypatch):
@@ -206,14 +239,14 @@ _CONVERGENCE = _C()
 class _PC:
     @staticmethod
     def _load_previous_round_from_silo(*, repository_id, pr_number, run_id, run_attempt, _ports):
-        return {}, {"run_id": ROWS[-1]["run_id"], "base_sha": %(base)r}
+        return {}, {"run_id": ROWS[-1]["run_id"], "base_sha": %(base)r, "registry_commit": "d" * 40, "caller_sha": "e" * 40, "reusable_workflow_sha": "f" * 40, "policy_version": "v2", "policy_digest": "e" * 64}
 _PREVIOUS_CONTEXT = _PC()
 def _previous_context_ports():
     return None
 '''
 
 
-def _run_cli(tmp_path, *, rows, status="available", carry_payload=None):
+def _run_cli(tmp_path, *, rows, status="available", carry_payload=None, reusable_workflow_sha="f" * 40):
     workdir = tmp_path / "pkg"
     workdir.mkdir(exist_ok=True)
     (workdir / "aggregate.py").write_text(STUB_AGGREGATE % {"rows": rows, "status": status, "base": BASE}, encoding="utf-8")
@@ -223,7 +256,9 @@ def _run_cli(tmp_path, *, rows, status="available", carry_payload=None):
     proc = subprocess.run(
         [sys.executable, str(workdir / "followup_round.py"), "--repository", "zlxlabs/gate",
          "--repository-id", "123", "--pr-number", "42", "--run-id", "400", "--tier", "personal",
-         "--head-sha", H4, "--base-sha", BASE, "--previous-json", str(carry)],
+         "--head-sha", H4, "--base-sha", BASE, "--registry-commit", "d" * 40,
+         "--caller-sha", "e" * 40, "--reusable-workflow-sha", reusable_workflow_sha,
+         "--previous-json", str(carry)],
         capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
@@ -239,6 +274,8 @@ def test_cli_stdout_is_exactly_one_action_line(tmp_path):
     assert proc.stdout == "action=none\n"
     proc = _run_cli(tmp_path, rows=[_row(101, H1), _row(103, H4)])
     assert proc.stdout == f"action=reuse prev_run=103 head_sha={H4}\n"
+    proc = _run_cli(tmp_path, rows=[_row(101, H1), _row(103, H4)], reusable_workflow_sha="9" * 40)
+    assert proc.stdout == "action=skip reason=policy_changed\n"
     proc = _run_cli(tmp_path, rows=rows, status="history_unavailable")
     assert proc.stdout == "action=skip reason=history_unavailable\n"
 
@@ -256,6 +293,58 @@ def test_gate_job_skip_condition_is_only_converted_to_draft():
     assert "cancelled()" not in gate_if
 
 
+TEMPLATE_GATE_NAME = "gate / gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}"
+
+
+def _draft_job(name, *, conclusion="skipped", status="completed"):
+    return {"run_id": 501, "run_attempt": 1, "name": name, "status": status, "conclusion": conclusion}
+
+
+def _gate_skipped_for_draft(jobs):
+    aggregate = FUP._load_aggregate()
+    run_url = "https://api.github.com/repos/zlxlabs/agent-config/actions/runs/501"
+    routes = {
+        run_url: {"id": 501, "event": "pull_request", "status": "completed",
+                  "conclusion": "success", "run_attempt": 1},
+        f"{run_url}/attempts/1/jobs?per_page=100": {"total_count": len(jobs), "jobs": jobs},
+    }
+
+    class _Ports:
+        @staticmethod
+        def _github_json(*, token, url):
+            return routes[url]
+
+    return aggregate._TERMINAL_HISTORY._gate_skipped_for_draft(
+        token="t", repository="zlxlabs/agent-config", run_id=501, _ports=_Ports,
+    )
+
+
+def test_draft_non_producer_requires_present_skipped_primary_and_quality():
+    # correctness-draft-template-is-not-draft-proof: the template name only
+    # locates the gate job. Without a present, skipped primary (and
+    # quality) job — missing, or executed with any non-skipped conclusion —
+    # there is no positive proof the run could not produce a terminal
+    # artifact, so it must stay history_incomplete. Positive shape first:
+    # agent-config#9689 run 49153653677's real Jobs API payload (gate job
+    # with the unevaluated template name, primary and quality present and
+    # skipped) is a non-producer.
+    jobs = [
+        _draft_job("gate / classify_pr_paths", conclusion="success"),
+        _draft_job(TEMPLATE_GATE_NAME),
+        _draft_job("gate / quality"),
+        _draft_job("gate / primary"),
+    ]
+    assert _gate_skipped_for_draft(jobs) is True
+    bare = [_draft_job("gate (draft)"), _draft_job("quality"), _draft_job("primary")]
+    assert _gate_skipped_for_draft(bare) is True
+    assert _gate_skipped_for_draft([_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / quality")]) is False
+    assert _gate_skipped_for_draft([_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / primary")]) is False
+    jobs = [_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / quality"), _draft_job("gate / primary", conclusion="success")]
+    assert _gate_skipped_for_draft(jobs) is False
+    jobs = [_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / quality", conclusion="success"), _draft_job("gate / primary")]
+    assert _gate_skipped_for_draft(jobs) is False
+
+
 def _inject_step():
     raw = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     return next(
@@ -266,7 +355,7 @@ def _inject_step():
 
 def _followup_shell_lines():
     lines = _inject_step()["run"].splitlines()
-    start = next(i for i, line in enumerate(lines) if line.lstrip().startswith("followup_decision="))
+    start = next(i for i, line in enumerate(lines) if line.lstrip().startswith("gate_hub_dir="))
     end = next(i for i, line in enumerate(lines) if line.strip() == "esac")
     return lines[start:end + 1]
 
@@ -482,6 +571,11 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     assert "GATE-PRIMARY-SAME-HEAD-REUSE-FAILED reason=previous_audit_unreadable" in materialize["run"]
     assert '--base-sha "$BASE_SHA"' in run
     assert step["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    assert '--registry-commit "$registry_commit"' in run
+    assert '--caller-sha "$CALLER_SHA"' in run
+    assert '--reusable-workflow-sha "$REUSABLE_WORKFLOW_SHA"' in run
+    assert step["env"]["CALLER_SHA"] == "${{ github.workflow_sha }}"
+    assert step["env"]["REUSABLE_WORKFLOW_SHA"] == "${{ job.workflow_sha }}"
     # Exact-run prefix (trailing separator) + audit run_id revalidation.
     assert 'prefix="primary-audit-v2-${REPOSITORY_ID}-${HEAD_SHA}-${prev_run}-"' in materialize["run"]
     assert 'audit.get("run_id") != prev_run' in materialize["run"]
@@ -547,6 +641,8 @@ def _run_shell_block(tmp_path, *, fake_line, stub_exit=0, name="case"):
         "GITHUB_ENV": str(github_env), "RUNNER_TEMP": str(runner_temp),
         "REPOSITORY": "zlxlabs/gate", "REPOSITORY_ID": "123", "PR_NUMBER": "42",
         "RUN_ID": "400", "TIER": "personal", "HEAD_SHA": H4, "BASE_SHA": BASE,
+        "REVIEW_REGISTRY_COMMIT": POL_REGISTRY, "CALLER_SHA": POL_CALLER,
+        "REUSABLE_WORKFLOW_SHA": POL_REUSABLE,
         "FOLLOWUP_FAKE_LINE": fake_line,
     }
     proc = subprocess.run(["bash", str(script)], cwd=workspace, env=env, capture_output=True, text=True, timeout=60)

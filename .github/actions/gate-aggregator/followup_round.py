@@ -99,6 +99,48 @@ def _previous_round_audit(aggregate: Any, *, repository_id: int, pr_number: int,
     return audit if isinstance(audit, dict) else None
 
 
+# Policy fingerprint fields already carried by every canonical audit:
+# registry_commit is the gate-hub runtime sha (gate-hub registry_identity
+# resolution baked into the runner image), reusable_workflow_sha is
+# job.workflow_sha (the commit carrying gate-v2.yml, so its content is
+# pinned superset-wise), caller_sha is github.workflow_sha. Together they
+# bind the review policy/prompt surface that produced the previous verdict;
+# policy_version/policy_digest are additionally required to be present on
+# the previous audit (current-round values are only produced later by
+# review-primary, so they cannot be compared here). Any missing or
+# mismatched side fails closed to a full review (reason=policy_changed).
+_POLICY_FINGERPRINT_FIELDS = ("registry_commit", "caller_sha", "reusable_workflow_sha")
+
+
+def _policy_fingerprint_matches(
+    prev_audit: dict[str, Any],
+    *,
+    registry_commit: str = "",
+    caller_sha: str = "",
+    reusable_workflow_sha: str = "",
+) -> bool:
+    current = {
+        "registry_commit": registry_commit,
+        "caller_sha": caller_sha,
+        "reusable_workflow_sha": reusable_workflow_sha,
+    }
+    for field in _POLICY_FINGERPRINT_FIELDS:
+        prev = str(prev_audit.get(field) or "")
+        cur = str(current[field] or "")
+        if field == "registry_commit":
+            # gate-hub's REGISTRY_COMMIT file fallback accepts uppercase hex;
+            # compare case-insensitively, shape strictly.
+            if not re.fullmatch(r"[0-9a-fA-F]{40}", prev) or not re.fullmatch(r"[0-9a-fA-F]{40}", cur):
+                return False
+            if prev.lower() != cur.lower():
+                return False
+        elif not _SHA_RE.fullmatch(prev) or not _SHA_RE.fullmatch(cur) or prev != cur:
+            return False
+    return bool(str(prev_audit.get("policy_version") or "").strip()) and bool(
+        str(prev_audit.get("policy_digest") or "").strip()
+    )
+
+
 def resolve_followup_round(
     *,
     repository: str,
@@ -109,6 +151,9 @@ def resolve_followup_round(
     head_sha: str,
     previous_json: str,
     base_sha: str = "",
+    registry_commit: str = "",
+    caller_sha: str = "",
+    reusable_workflow_sha: str = "",
 ) -> str:
     aggregate = _load_aggregate()
 
@@ -148,6 +193,16 @@ def resolve_followup_round(
             or prev_audit.get("base_sha") != base_sha
         ):
             return "action=skip reason=base_changed"
+        # Same head + same base is still not the same review if the policy
+        # surface changed between rounds: reuse only when the previous
+        # audit's policy fingerprint matches this run's, else full review.
+        if not _policy_fingerprint_matches(
+            prev_audit,
+            registry_commit=registry_commit,
+            caller_sha=caller_sha,
+            reusable_workflow_sha=reusable_workflow_sha,
+        ):
+            return "action=skip reason=policy_changed"
         return f"action=reuse prev_run={rows[-1]['run_id']} head_sha={head_sha}"
     try:
         payload = _load_carry_payload(previous_json)
@@ -170,12 +225,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--previous-json", required=True)
     parser.add_argument("--base-sha", default="")
+    parser.add_argument("--registry-commit", default="")
+    parser.add_argument("--caller-sha", default="")
+    parser.add_argument("--reusable-workflow-sha", default="")
     args = parser.parse_args(argv)
     try:
         line = resolve_followup_round(
             repository=args.repository, repository_id=args.repository_id,
             pr_number=args.pr_number, run_id=args.run_id, tier=args.tier,
             head_sha=args.head_sha, previous_json=args.previous_json, base_sha=args.base_sha,
+            registry_commit=args.registry_commit, caller_sha=args.caller_sha,
+            reusable_workflow_sha=args.reusable_workflow_sha,
         )
     except Exception as exc:  # degrade to full review; the reason stays greppable
         line = f"action=skip reason={type(exc).__name__}"

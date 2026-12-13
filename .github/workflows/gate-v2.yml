@@ -1738,6 +1738,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CALLER_SHA: ${{ github.workflow_sha }}
+          REUSABLE_WORKFLOW_SHA: ${{ job.workflow_sha }}
           REPOSITORY: ${{ github.repository }}
           TIER: ${{ inputs.tier }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1766,9 +1768,15 @@ jobs:
             python3 _gate-silo-src/.github/actions/gate-aggregator/aggregate.py --render-previous-context \
               --repository-id "$REPOSITORY_ID" --pr-number "$PR_NUMBER" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
               --previous-json "${RUNNER_TEMP}/previous-findings.json"
+            gate_hub_dir="${GATE_HUB_DIR:-/opt/gate-hub}"
+            registry_commit="${REVIEW_REGISTRY_COMMIT:-}"
+            if [ -z "$registry_commit" ]; then registry_commit="$(git -C "$gate_hub_dir" rev-parse HEAD 2>/dev/null || true)"; fi
+            if [ -z "$registry_commit" ] && [ -r "$gate_hub_dir/REGISTRY_COMMIT" ]; then registry_commit="$(cat "$gate_hub_dir/REGISTRY_COMMIT")"; fi
+            registry_commit="$(printf '%s' "$registry_commit" | tr -d '[:space:]')"
             followup_decision="$(python3 _gate-silo-src/.github/actions/gate-aggregator/followup_round.py \
               --repository "$REPOSITORY" --repository-id "$REPOSITORY_ID" --pr-number "$PR_NUMBER" \
               --run-id "$RUN_ID" --tier "$TIER" --head-sha "$HEAD_SHA" --base-sha "$BASE_SHA" \
+              --registry-commit "$registry_commit" --caller-sha "$CALLER_SHA" --reusable-workflow-sha "$REUSABLE_WORKFLOW_SHA" \
               --previous-json "${RUNNER_TEMP}/previous-findings.json")" \
               || followup_decision="action=skip reason=decision_cli_failed"
             followup_line="${followup_decision%%$'\n'*}"

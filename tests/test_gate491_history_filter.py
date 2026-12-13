@@ -109,7 +109,13 @@ def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, n
     jobs_url = f"{run_url}/attempts/1/jobs?per_page=100"
     routes[run_url] = {"id": 501, "event": "pull_request", "status": "completed",
                        "conclusion": "success", "run_attempt": 1}
-    routes[jobs_url] = _jobs(501, name=name)
+    # Positive non-producer proof: primary and quality must also be present
+    # and skipped; the gate draft/template name alone only locates the job.
+    routes[jobs_url] = {"total_count": 3, "jobs": [
+        *_jobs(501, name=name)["jobs"],
+        *_jobs(501, name="gate / primary")["jobs"],
+        *_jobs(501, name="gate / quality")["jobs"],
+    ]}
     status, ids, history = load_history(routes)
     assert (status, ids, history.target_run_ids) == ("available", (), (CURRENT,))
 
@@ -236,7 +242,10 @@ else:
     mixed = _routes(*prior_runs, _run(CURRENT), _run(951, _association(PR + 1)), _run(952, _association(PR)))
     del mixed[f"{RUNS}/951/artifacts"]  # the other PR must not reach the artifact transport
     mixed[f"{RUNS}/952"] = {"id": 952, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1}
-    mixed[f"{RUNS}/952/attempts/1/jobs?per_page=100"] = _jobs(952)
+    mixed[f"{RUNS}/952/attempts/1/jobs?per_page=100"] = {"total_count": 3, "jobs": [
+        *_jobs(952)["jobs"], *_jobs(952, name="gate / primary")["jobs"],
+        *_jobs(952, name="gate / quality")["jobs"],
+    ]}
     gap = {**mixed, LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953))[LIST],
            f"{RUNS}/953/artifacts": {"artifacts": []},
            f"{RUNS}/953": {"id": 953, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1},

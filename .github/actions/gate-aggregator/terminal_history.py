@@ -551,30 +551,23 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
         or not _is_strict_int(run.get("run_attempt")) or run["run_attempt"] <= 0
     ):
         return False
-    # On converted_to_draft, .github/workflows/gate-v2.yml names the skipped
-    # gate "gate (draft)" and skips both quality and primary. A rerun cannot
-    # excuse a missing artifact from an earlier attempt. The Jobs API can also
-    # report the caller job name with the draft suffix expression still
-    # unevaluated (agent-config#9689 run 49153653677).
-    # Why the unevaluated template is still positive proof (locked by
-    # tests/test_followup_round.py::test_gate_job_skip_condition_is_only_converted_to_draft):
-    # the gate job's if is `always() && (event != 'pull_request' ||
-    # action != 'converted_to_draft')` — with always() the job runs despite
-    # failed/skipped needs and regardless of runner labels, so the ONLY
-    # non-cancellation path that skips it is a pull_request
-    # converted_to_draft event. A skipped job's name is never evaluated,
-    # hence the literal template; a run that would run the job shows the
-    # evaluated name instead. Cancellation is excluded by the
-    # completed/success-or-skipped run check above. The template name is a
-    # draft marker only together with the skipped gate and prerequisite
-    # checks below; it never bypasses them.
+    # Positive evidence only (agent-config#9689 run 49153653677, whose real
+    # Jobs API payload lists gate / primary and gate / quality present and
+    # skipped alongside the gate job carrying the unevaluated draft-suffix
+    # template): the judgement is "primary did not execute, so this run
+    # cannot have produced a terminal artifact", regardless of why primary
+    # was skipped. The gate job's draft template name is only the means of
+    # locating the gate job, never draft proof by itself; an unevaluated
+    # template with no primary/quality jobs present proves nothing. That
+    # is why primary and quality must each EXIST and be skipped below —
+    # the previous any(...) over present prerequisites passed vacuously
+    # when both were absent.
     draft_gate_names = {
         "gate (draft)",
         "gate / gate (draft)",
         "gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
         "gate / gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
     }
-    prerequisite_names = {"quality", "gate / quality", "primary", "gate / primary"}
     for attempt in range(1, run["run_attempt"] + 1):
         payload = _ports._github_json(token=token, url=f"{url}/attempts/{attempt}/jobs?per_page=100")
         jobs = payload.get("jobs") if isinstance(payload, dict) else None
@@ -591,11 +584,16 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
         gate = [job for job in jobs if job.get("name") in draft_gate_names]
         if len(gate) != 1 or gate[0].get("status") != "completed" or gate[0].get("conclusion") != "skipped":
             return False
-        if any(
-            job.get("status") != "completed" or job.get("conclusion") != "skipped"
-            for job in jobs if job.get("name") in prerequisite_names
-        ):
-            return False
+        # Positive evidence: primary and quality must both be present and
+        # skipped in this attempt. Their absence (or any non-skipped
+        # conclusion) means the run may have produced a terminal artifact
+        # and must stay history_incomplete. A rerun cannot excuse a
+        # missing artifact from an earlier attempt either: every attempt
+        # is checked in this loop.
+        for required in ({"primary", "gate / primary"}, {"quality", "gate / quality"}):
+            matched = [job for job in jobs if job.get("name") in required]
+            if len(matched) != 1 or matched[0].get("status") != "completed" or matched[0].get("conclusion") != "skipped":
+                return False
     return True
 
 
