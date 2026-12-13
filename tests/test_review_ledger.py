@@ -1766,7 +1766,15 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
         preflight=_preflight(), audit=json.loads(audit_path.read_bytes()), terminal_envelope=terminal,
     )
     module.write_ledger(ledger_path, ledger)
-    latest_body[0] = ledger_path.read_bytes()
+    from scripts import silo_store
+    from test_ledger_latest_and_history_failclosed import MemoryS3
+    client = MemoryS3()
+    client.data, client.version = latest_body[0], 1
+    silo_store._put_monotonic_ledger_latest(
+        client, "bucket", "key", ledger_path.read_bytes(), "123", str(terminal_path),
+        artifact_name="codex-review-ledger-latest-v1-123-pr42",
+    )
+    latest_body[0] = client.data
     recorded = json.loads(latest_body[0])
     assert latest_body[0] == (json.dumps(recorded, ensure_ascii=False, sort_keys=True) + "\n").encode()
     assert render(1000) == 0

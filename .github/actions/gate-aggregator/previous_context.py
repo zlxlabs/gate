@@ -161,8 +161,11 @@ def _read_previous_round_from_silo(
         # The ledger keeps the original result and primary identity verbatim.
         # Never hash the carried findings: they can come from older audits.
         audit = {**primary_identity, "verdict": review.get("verdict"), "result": result}
+    if (audit is None or review.get("verdict") not in {"pass", "fail"}
+            or not 1 <= primary_identity["run_attempt"] <= parsed[1]):
+        raise RuntimeError("silo-ledger-latest-unreviewed")
     return {
-        "available": True, "detail": "", "head_sha": head_sha,
+        "available": True, "detail": "", "head_sha": head_sha, "previous_run_id": parsed[0],
         "findings": [item for item in carried if isinstance(item, dict)],
     }, audit
 
@@ -179,7 +182,7 @@ def _load_previous_round_from_silo(
         )
     except Exception as exc:
         detail = str(exc)
-        if detail in _LATEST_LEDGER_DEGRADE: return _degrade_previous_round(detail), None
+        if detail in _LATEST_LEDGER_DEGRADE or detail == "silo-ledger-latest-unreviewed": return _degrade_previous_round(detail), None
         return _degrade_previous_round(f"silo-ledger-unreadable:{type(exc).__name__}"), None
 
 def load_previous_round_findings(
@@ -207,6 +210,7 @@ def load_previous_round_findings(
                 "head_sha": head_sha if isinstance(head_sha, str) and head_sha else None,
                 "findings": payload["findings"],
                 "open_findings": open_findings,
+                **({"previous_run_id": payload["previous_run_id"]} if type(payload.get("previous_run_id")) is int else {}),
             }
         return _degrade_previous_round("previous-findings-file-invalid")
     previous, _ = _load_previous_round_from_silo(
@@ -487,6 +491,9 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                                 print(f"GATE-CARRY-VERDICT-FLIP id={metadata['id']}")
                             verdict_flipped = True
         relation["history_status"] = "available" if previous["available"] else "unknown"
+        relation["history_detail"] = previous.get("detail", "")
+        if previous["available"] and type(previous.get("previous_run_id")) is int:
+            relation["previous_run_id"] = previous["previous_run_id"]
         relation["previous_head_sha"] = previous.get("head_sha")
         audit["finding_relation"] = relation
         audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

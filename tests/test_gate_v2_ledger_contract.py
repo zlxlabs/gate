@@ -120,6 +120,8 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     )
     assert latest["env"]["LEDGER_PATH"] == upload["env"]["LEDGER_PATH"]
     assert "--tier d30" in latest["run"]
+    assert "--monotonic-ledger-latest" in latest["run"]
+    assert '--terminal-path "${{ runner.temp }}/gate-terminal/gate-terminal.json"' in latest["run"]
     assert "--name \"$ARTIFACT_NAME\"" in latest["run"]
     assert "--file \"$LEDGER_PATH\"" in latest["run"]
     assert "$SILO_EXEC" in latest["run"]

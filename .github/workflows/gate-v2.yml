@@ -1785,6 +1785,8 @@ jobs:
           echo "DESIGN_DOC=${DESIGN_DOC_INPUT}" >> "$GITHUB_ENV"
           if [ "$inject_status" -ne 0 ]; then
             echo "GATE-FINDING-RELATION-DEGRADED: source=previous-ledger detail=inject-step-failed"
+            printf '%s\n' '{"available": false, "detail": "inject-step-failed"}' > "${RUNNER_TEMP}/previous-findings.json"
+            echo "REVIEW_PREVIOUS_ROUND_PATH=${RUNNER_TEMP}/previous-findings.json" >> "$GITHUB_ENV"
           else
             if [ -s "${RUNNER_TEMP}/previous-findings.json" ]; then
               echo "REVIEW_PREVIOUS_ROUND_PATH=${RUNNER_TEMP}/previous-findings.json" >> "$GITHUB_ENV"
@@ -3607,6 +3609,8 @@ jobs:
             --tier d30 \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
+            --monotonic-ledger-latest \
+            --terminal-path "${{ runner.temp }}/gate-terminal/gate-terminal.json" \
             --file "$LEDGER_PATH" 2>&1)"; then
             reason=$(printf '%s' "$out" | python3 "${SILO_STORE%/*}/archive_failure_reason.py" || true)
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=review-ledger-latest key=d30/${{ github.repository_id }}/$ARTIFACT_NAME reason=${reason:-unclassified}"

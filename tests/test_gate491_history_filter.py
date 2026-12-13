@@ -197,6 +197,12 @@ else:
 
     def produce(identity, quality_result, expected_exit):
         audit = _valid_scoped_primary_record(head_sha=identity.head_sha, run_id=identity.run_id)
+        prior_ids = [run["id"] for run in prior_runs if run["id"] < identity.run_id]
+        audit["finding_relation"] = AGG.build_finding_relation([], {"available": bool(prior_ids), "findings": []})
+        if prior_ids:
+            audit["finding_relation"].update(history_status="available", previous_run_id=max(prior_ids))
+        else:
+            audit["finding_relation"].update(history_status="unknown", history_detail="silo-ledger-latest-absent")
         (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit))
         proc = subprocess.run(
             [sys.executable, str(MODULE_PATH), *_cli_args(

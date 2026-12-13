@@ -4,6 +4,7 @@ from dataclasses import replace
 import hashlib
 import io
 import json
+from pathlib import Path
 import subprocess
 import sys
 import urllib.request
@@ -151,6 +152,11 @@ def test_gate_workflow_history_controls_terminal_and_followup(monkeypatch, tmp_p
     prior_scope = replace(SCOPE, head_sha=carry_head)
     prior = {run: _produce(tmp_path, run, scope=prior_scope)[1] for run in (100, 101, 102)}
     argv, terminal, _ = _produce(tmp_path, 103)
+    audit_path = Path(argv[argv.index("--audit-dir") + 1]) / "primary-review-audit.json"
+    audit = json.loads(audit_path.read_bytes())
+    audit["finding_relation"] = AGG.build_finding_relation([], {"available": True, "findings": []})
+    audit["finding_relation"].update(history_status="available", previous_run_id=102)
+    audit_path.write_text(json.dumps(audit))
     artifact = f"gate-terminal-v1-123-{carry_head}"
     store = tmp_path / "silo.py"
     store.write_text('''from pathlib import Path

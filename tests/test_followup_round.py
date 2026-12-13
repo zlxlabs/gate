@@ -407,8 +407,10 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     # Cross-boundary: every consumer reads the same single temp path — the
     # [ -s ] check, the REVIEW_PREVIOUS_ROUND_PATH export, the producer call
     # and the decision call — so review-primary reads exactly the bytes the
-    # decision validated (gate-hub contract section 9).
-    assert run.count(PREVIOUS_JSON_EXPR) == 4
+    # decision validated (gate-hub contract section 9). The failure branch
+    # writes and exports the same path to report an unavailable history.
+    assert run.count(PREVIOUS_JSON_EXPR) == 6
+    assert f'{{"available": false, "detail": "inject-step-failed"}}\' > "{PREVIOUS_JSON_EXPR}"' in run
     export = f'echo "REVIEW_PREVIOUS_ROUND_PATH={PREVIOUS_JSON_EXPR}" >> "$GITHUB_ENV"'
     assert export in run
     assert 'echo "REVIEW_FOLLOWUP_MODE=treatment" >> "$GITHUB_ENV"' in run

@@ -489,6 +489,8 @@ def test_cli_evidence_reaches_the_verdict(tmp_path):
 def test_cli_disposition_scan_incomplete_terminal(tmp_path, scan_s3, case, primary, gate, classification, reason):
     server, endpoint = scan_s3
     audit = _failing_scoped_audit() if primary == "failure" else _valid_scoped_primary_record()
+    audit["finding_relation"] = AGG.build_finding_relation(audit["result"]["findings"], {"available": True, "findings": []})
+    audit["finding_relation"]["history_status"] = "available"
     receipt = _false_positive_receipt(_scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit))
     name = CONV.disposition_receipt_artifact_name(receipt)
     key = f"d30/{IDENTITY.repository_id}/{name}/{name}.json"
