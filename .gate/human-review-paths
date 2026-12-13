@@ -6,3 +6,7 @@
 .github/workflows/v2-tag-sync.yml
 .github/actions/gate-disposition/*
 .github/actions/gate-aggregator/*
+scripts/v2_tag_promotion_evidence.py
+scripts/v2_tag_guard.py
+scripts/v2_source_failure_probe.sh
+tests/test_gate_caller_contract_guard.py
