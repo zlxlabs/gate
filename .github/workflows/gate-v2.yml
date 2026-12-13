@@ -1998,8 +1998,10 @@ jobs:
             echo "::warning::primary review diagnostics manifest generation failed; diagnostics upload may have no files"
           fi
 
+      # gate-silo-region: bookkeeping
       - name: Checkout silo store at this workflow's own commit
         if: always()
+        continue-on-error: true
         env:
           GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
           GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
