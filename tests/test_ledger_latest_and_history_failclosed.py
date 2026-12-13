@@ -140,3 +140,59 @@ def test_if_match_is_signed_independently(monkeypatch):
     to_sign = f'AWS4-HMAC-SHA256\n{h["x-amz-date"]}\n{scope}\n{hashlib.sha256(request.encode()).hexdigest()}'
     signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
     assert h["Authorization"] == f'AWS4-HMAC-SHA256 Credential=access/{scope}, SignedHeaders={signed}, Signature={signature}'
+
+
+def test_history_failure_keeps_latest_then_recovery_reads_it(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+    from test_gate_aggregator import AGG, ROOT, _cli_args
+    from test_review_ledger import _module, _preflight
+
+    client = MemoryS3()
+    initial = ledger(10, verdict="fail")
+    silo_store._put_monotonic_ledger_latest(client, "bucket", "key", initial, "123")
+    original = client.data
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    monkeypatch.setattr(AGG, "_fetch_silo_disposition_receipts", lambda **_: AGG.DispositionScan())
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (10,), AGG.HistoryLoad()))
+
+    def get_object(argv, timeout):
+        if client.data is None:
+            return subprocess.CompletedProcess(argv, 2, "", "absent")
+        Path(argv[argv.index("--dest") + 1]).write_bytes(client.data)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(AGG, "_silo_cli", get_object)
+    output = tmp_path / "previous.json"
+    assert AGG.main(["--render-previous-context", "--repository-id", "123", "--pr-number", "7",
+                     "--run-id", "11", "--run-attempt", "1", "--previous-json", str(output)]) == 0
+    previous = json.loads(output.read_bytes())
+    assert previous["available"] is True and previous["findings"]
+    for detail in ("inject-step-failed", "silo-ledger-latest-absent", "silo-ledger-unreadable:RuntimeError"):
+        work = tmp_path / detail
+        work.mkdir()
+        audit_dir = work / "audit"
+        audit_dir.mkdir()
+        audit = json.loads((ROOT / "tests/data/primary_review_v2_with_tier.json").read_bytes())
+        audit.update(repository="zlxlabs/app", repository_id=123, pr=7, run_id=11, run_attempt=1, head_sha="a" * 40)
+        audit["result"]["findings"] = []
+        audit_path = audit_dir / "primary-review-audit.json"
+        audit_path.write_text(json.dumps(audit))
+        missing = work / "previous.json"
+        missing.write_text(json.dumps({"available": False, "detail": detail}))
+        assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(missing)]) == 0
+        audit = json.loads(audit_path.read_bytes())
+        identity = AGG.Identity(123, "a" * 40, 11, 1, 7)
+        summary = work / "summary.md"
+        assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app")) == 1
+        terminal_path = work / "gate-terminal.json"
+        terminal = json.loads(terminal_path.read_bytes())
+        assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+        entry = _module().build_entry(repository="zlxlabs/app", pr_number=7, run_id=11, run_attempt=1,
+                                      head_sha="a" * 40, preflight=_preflight(), audit=audit, terminal_envelope=terminal)
+        output_ledger = work / "ledger.jsonl"
+        _module().write_ledger(output_ledger, entry)
+        silo_store._put_monotonic_ledger_latest(client, "bucket", "key", output_ledger.read_bytes(), "123", str(terminal_path))
+        assert client.data == original
+    assert AGG.main(["--render-previous-context", "--repository-id", "123", "--pr-number", "7",
+                     "--run-id", "12", "--run-attempt", "1", "--previous-json", str(output)]) == 0
+    assert json.loads(output.read_bytes())["findings"] == previous["findings"]
