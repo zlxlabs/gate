@@ -3,13 +3,16 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
+from pathlib import Path
 from urllib.error import HTTPError
 
 import pytest
+import yaml
 
 from test_followup_round import PRODUCER_FIXTURE
 from test_gate_aggregator import AGG, IDENTITY, MODULE_PATH, _cli_args, _valid_scoped_primary_record
 
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "gate-v2.yml"
 REPO = "zlxlabs/gate"
 REPO_ID = IDENTITY.repository_id
 PR = IDENTITY.pr
@@ -97,14 +100,25 @@ def test_history_requires_unambiguous_same_repo_other_pr(load_history, kind):
     assert load_history(partial)[2].incomplete_reasons[0].startswith("history truncated:")
 
 
-@pytest.mark.parametrize("name", ["gate (draft)", "gate / gate (draft)"])
+@pytest.mark.parametrize("name", [
+    "gate (draft)", "gate / gate (draft)",
+    # agent-config#9689 run 49153653677: Jobs API reported the caller job
+    # name with the draft suffix expression still unevaluated.
+    "gate / gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
+])
 def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, name):
     routes = _routes(_run(CURRENT), _run(501, _association(PR)))
     run_url = f"{RUNS}/501"
     jobs_url = f"{run_url}/attempts/1/jobs?per_page=100"
     routes[run_url] = {"id": 501, "event": "pull_request", "status": "completed",
                        "conclusion": "success", "run_attempt": 1}
-    routes[jobs_url] = _jobs(501, name=name)
+    # Positive non-producer proof: primary and quality must also be present
+    # and skipped; the gate draft/template name alone only locates the job.
+    routes[jobs_url] = {"total_count": 3, "jobs": [
+        *_jobs(501, name=name)["jobs"],
+        *_jobs(501, name="gate / primary")["jobs"],
+        *_jobs(501, name="gate / quality")["jobs"],
+    ]}
     status, ids, history = load_history(routes)
     assert (status, ids, history.target_run_ids) == ("available", (), (CURRENT,))
 
@@ -153,6 +167,70 @@ def test_inconsistent_draft_jobs_keep_history_unavailable(
     result, ids, history = load_history(routes)
     assert (result, ids, history.target_run_ids) == ("history_unavailable", (), (CURRENT, 501))
     assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=github_history_incomplete" in capsys.readouterr().out
+
+
+def test_gate_job_skip_condition_is_only_converted_to_draft():
+    # Locks the reasoning in terminal_history._gate_skipped_for_draft: the
+    # gate job runs under always() for every pull_request action except
+    # converted_to_draft, so a skipped gate job (whose name is then the
+    # unevaluated template) can only mean the draft conversion. If another
+    # skip cause is ever added to this if, the template name stops being
+    # draft proof and _gate_skipped_for_draft must be revisited.
+    raw = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    gate_if = raw["jobs"]["gate"]["if"]
+    assert gate_if == "${{ always() && (github.event_name != 'pull_request' || github.event.action != 'converted_to_draft') }}"
+    assert "cancelled()" not in gate_if
+
+
+TEMPLATE_GATE_NAME = "gate / gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}"
+
+
+def _draft_job(name, *, conclusion="skipped", status="completed"):
+    return {"run_id": 501, "run_attempt": 1, "name": name, "status": status, "conclusion": conclusion}
+
+
+def _gate_skipped_for_draft(jobs):
+    run_url = "https://api.github.com/repos/zlxlabs/agent-config/actions/runs/501"
+    routes = {
+        run_url: {"id": 501, "event": "pull_request", "status": "completed",
+                  "conclusion": "success", "run_attempt": 1},
+        f"{run_url}/attempts/1/jobs?per_page=100": {"total_count": len(jobs), "jobs": jobs},
+    }
+
+    class _Ports:
+        @staticmethod
+        def _github_json(*, token, url):
+            return routes[url]
+
+    return AGG._TERMINAL_HISTORY._gate_skipped_for_draft(
+        token="t", repository="zlxlabs/agent-config", run_id=501, _ports=_Ports,
+    )
+
+
+def test_draft_non_producer_requires_present_skipped_primary_and_quality():
+    # correctness-draft-template-is-not-draft-proof: the template name only
+    # locates the gate job. Without a present, skipped primary (and
+    # quality) job — missing, or executed with any non-skipped conclusion —
+    # there is no positive proof the run could not produce a terminal
+    # artifact, so it must stay history_incomplete. Positive shape first:
+    # agent-config#9689 run 49153653677's real Jobs API payload (gate job
+    # with the unevaluated template name, primary and quality present and
+    # skipped) is a non-producer.
+    jobs = [
+        _draft_job("gate / classify_pr_paths", conclusion="success"),
+        _draft_job(TEMPLATE_GATE_NAME),
+        _draft_job("gate / quality"),
+        _draft_job("gate / primary"),
+    ]
+    assert _gate_skipped_for_draft(jobs) is True
+    bare = [_draft_job("gate (draft)"), _draft_job("quality"), _draft_job("primary")]
+    assert _gate_skipped_for_draft(bare) is True
+    assert _gate_skipped_for_draft([_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / quality")]) is False
+    assert _gate_skipped_for_draft([_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / primary")]) is False
+    jobs = [_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / quality"), _draft_job("gate / primary", conclusion="success")]
+    assert _gate_skipped_for_draft(jobs) is False
+    jobs = [_draft_job(TEMPLATE_GATE_NAME), _draft_job("gate / quality", conclusion="success"), _draft_job("gate / primary")]
+    assert _gate_skipped_for_draft(jobs) is False
 
 
 @pytest.mark.parametrize("result,quality,exit_code", [("pass", "success", 0), ("fail", "failure", 1)])
@@ -231,7 +309,10 @@ else:
     mixed = _routes(*prior_runs, _run(CURRENT), _run(951, _association(PR + 1)), _run(952, _association(PR)))
     del mixed[f"{RUNS}/951/artifacts"]  # the other PR must not reach the artifact transport
     mixed[f"{RUNS}/952"] = {"id": 952, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1}
-    mixed[f"{RUNS}/952/attempts/1/jobs?per_page=100"] = _jobs(952)
+    mixed[f"{RUNS}/952/attempts/1/jobs?per_page=100"] = {"total_count": 3, "jobs": [
+        *_jobs(952)["jobs"], *_jobs(952, name="gate / primary")["jobs"],
+        *_jobs(952, name="gate / quality")["jobs"],
+    ]}
     gap = {**mixed, LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953))[LIST],
            f"{RUNS}/953/artifacts": {"artifacts": []},
            f"{RUNS}/953": {"id": 953, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1},
