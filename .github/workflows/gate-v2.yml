@@ -762,7 +762,7 @@ jobs:
       # quality before the entry — no continue-on-error, no fallback.
       - name: Prepare mise tool manager (quality entry opt-in)
         if: ${{ steps.quality-entry.outputs.mode == 'entry' && inputs.quality_prepare_mise }}
-        uses: jdx/mise-action@v3
+        uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3.6.3
         with:
           install: false
           env: false

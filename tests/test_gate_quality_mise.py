@@ -31,6 +31,8 @@ BUSINESS_ENTRY_RUN = "./scripts/gate-quality"
 # gate-hub#1696 redo: the entry is invoked through the termination-recording
 # helper inside the run block, not as the bare run text.
 BUSINESS_ENTRY_CALL = f"gate_run_and_record {BUSINESS_ENTRY_RUN}"
+MISE_ACTION_SHA = "5228313ee0372e111a38da051671ca30fc5a96db"
+PINNED_MISE_ACTION = f"jdx/mise-action@{MISE_ACTION_SHA}"
 
 
 def _load_gate_v2():
@@ -126,9 +128,16 @@ def test_quality_mise_bootstrap_runs_only_for_entry_mode_with_explicit_opt_in(
 def test_quality_mise_bootstrap_uses_official_action_and_never_installs_project_tools():
     raw = _load_gate_v2()
     step = _mise_step(raw)
-    assert step.get("uses") == "jdx/mise-action@v3", (
-        f"{MISE_STEP_NAME} must use the official jdx/mise-action@v3, "
-        f"got: {step.get('uses')!r}"
+    uses = step.get("uses")
+    assert isinstance(uses, str) and re.fullmatch(
+        r"jdx/mise-action@[0-9a-f]{40}", uses
+    ), (
+        f"{MISE_STEP_NAME} must pin jdx/mise-action to a full 40-char hex SHA "
+        f"(floating tags such as @v3 are forbidden), got: {uses!r}"
+    )
+    assert uses == PINNED_MISE_ACTION, (
+        f"{MISE_STEP_NAME} must use the reviewed commit {PINNED_MISE_ACTION}, "
+        f"got: {uses!r}"
     )
     assert step.get("with") == {
         "install": False,
