@@ -69,3 +69,74 @@ def test_latest_cas_conflict_never_rolls_back(capsys):
     silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(11), "123")
     assert client.data == concurrent
     assert "reason=stale_run" in capsys.readouterr().out
+
+
+def test_corrupt_latest_and_input_are_never_overwritten():
+    import pytest
+
+    client = MemoryS3()
+    for malformed in (b'[]', b'{}', b'{"run_id": 1, "run_attempt": true}', b'bad'):
+        with pytest.raises((ValueError, IndexError)):
+            silo_store._put_monotonic_ledger_latest(client, "bucket", "key", malformed, "123")
+        client.data = malformed
+        with pytest.raises((ValueError, IndexError)):
+            silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(20), "123")
+        assert client.data == malformed
+        client.data = None
+
+
+def test_latest_namespace_cannot_be_bypassed(tmp_path, monkeypatch):
+    import pytest
+
+    source = tmp_path / "ledger.jsonl"
+    source.write_bytes(ledger(10))
+    client = MemoryS3()
+    monkeypatch.setattr(silo_store, "connect", lambda: client)
+    monkeypatch.setattr(silo_store, "bucket_name", lambda: "bucket")
+    parser = silo_store.build_parser()
+    for tier, name in (("d1", "codex-review-ledger-latest-v1-123-pr7"), ("d30", "other")):
+        args = parser.parse_args(["put", "--tier", tier, "--repo-id", "123", "--name", name,
+                                  "--file", str(source), "--monotonic-ledger-latest"])
+        with pytest.raises(SystemExit):
+            args.func(args)
+    args = parser.parse_args(["put-dir", "--tier", "d30", "--repo-id", "123", "--name",
+                              "codex-review-ledger-latest-v1-123-pr7", "--dir", str(tmp_path)])
+    with pytest.raises(SystemExit):
+        args.func(args)
+    assert client.data is None
+
+
+def test_if_match_is_signed_independently(monkeypatch):
+    import hashlib
+    import hmac
+
+    captured = {}
+    class Response:
+        status = 200
+        def getheaders(self):
+            return []
+        def read(self):
+            return b""
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+        def request(self, method, target, body, headers):
+            captured.update(method=method, target=target, body=body, headers=headers)
+        def getresponse(self):
+            return Response()
+        def close(self):
+            pass
+    monkeypatch.setattr(silo_store.http.client, "HTTPSConnection", Connection)
+    client = silo_store.S3Client("https://s3.example", "access", "secret")
+    client.put_object(Bucket="bucket", Key="key", Body=b"payload", IfMatch='"etag"')
+    h = captured["headers"]
+    signed = "host;if-match;x-amz-content-sha256;x-amz-date"
+    canonical_headers = f'host:{h["Host"]}\nif-match:"etag"\nx-amz-content-sha256:{h["x-amz-content-sha256"]}\nx-amz-date:{h["x-amz-date"]}\n'
+    request = f'PUT\n/bucket/key\n\n{canonical_headers}\n{signed}\n{hashlib.sha256(b"payload").hexdigest()}'
+    date = h["x-amz-date"][:8]
+    scope = f'{date}/{client.region}/s3/aws4_request'
+    sign = lambda key, msg: hmac.new(key, msg.encode(), hashlib.sha256).digest()
+    key = sign(sign(sign(sign(b"AWS4secret", date), client.region), "s3"), "aws4_request")
+    to_sign = f'AWS4-HMAC-SHA256\n{h["x-amz-date"]}\n{scope}\n{hashlib.sha256(request.encode()).hexdigest()}'
+    signature = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    assert h["Authorization"] == f'AWS4-HMAC-SHA256 Credential=access/{scope}, SignedHeaders={signed}, Signature={signature}'

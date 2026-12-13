@@ -1176,6 +1176,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
         text=True,
     )
     terminal_bytes = terminal_path.read_bytes()
+    (audit_dir / "primary-review-audit.json").write_bytes(audit_bytes)
     ledger_path = tmp_path / "ledger.jsonl"
     ledger_path.write_bytes(b'{"source":"ledger"}\n')
     ledger_artifact_name = (f"codex-review-ledger-v2-{audit['repository_id']}-{audit['head_sha']}-"
