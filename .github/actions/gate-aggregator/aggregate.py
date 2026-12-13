@@ -1142,6 +1142,18 @@ def main(argv: Optional[list[str]] = None) -> int:
         outcome.finding_relation = _close_consumed_false_positive_carry(
             relation, findings, outcome.disposition_audit,
         )
+        if (outcome.gate_result == "pass" and audit.get("verdict") == "pass"
+                and relation.get("history_status") == "unknown"
+                and not (relation.get("history_detail") == "silo-ledger-latest-absent"
+                         and convergence_history_status == "available"
+                         and not prior_eligible_run_ids)):
+            (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
+                False, "unavailable", "review_unavailable", "previous_history_unavailable",
+            )
+            outcome.problems.append(
+                f"previous history unavailable: history_detail={relation.get('history_detail', '')} "
+                f"convergence_history_status={convergence_history_status}"
+            )
         if relation["counts"]["conflict"] and outcome.gate_result == "pass":
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "fail", "code_fail", "primary_findings",
