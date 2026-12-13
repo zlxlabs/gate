@@ -793,7 +793,7 @@ def cmd_put(args: argparse.Namespace) -> int:
     try:
         for path, key in keyed_files:
             payload = path.read_bytes()
-            if args.tier == "d30" and args.name.startswith("codex-review-ledger-latest-v1-"):
+            if getattr(args, "monotonic_ledger_latest", False) or (args.tier == "d30" and args.name.startswith("codex-review-ledger-latest-v1-")):
                 _put_monotonic_ledger_latest(client, bucket, key, payload)
             elif args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v"):
                 _put_immutable_receipt(client, bucket, key, payload)
@@ -823,7 +823,9 @@ def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes) 
         return
     relation = entry.get("finding_relation") or {}
     if (entry.get("gate_terminal_verdict") == "unavailable"
-            or (relation.get("history_status") == "unknown" and entry.get("gate_terminal_verdict") != "pass")):
+            or (relation.get("history_status") == "unknown"
+                and not (relation.get("history_detail") == "silo-ledger-latest-absent"
+                         and entry.get("gate_terminal_verdict") == "pass"))):
         print("GATE-LEDGER-LATEST-SKIPPED reason=unverified_history")
         return
     new = (int(entry["run_id"]), int(entry["run_attempt"]))
@@ -1160,6 +1162,7 @@ def build_parser() -> argparse.ArgumentParser:
     put.add_argument("--name", required=True, help="artifact_name path segment")
     put.add_argument("--file", action="append", default=[], help="repeatable source file")
     put.add_argument("--object-name", default="", help="override object suffix for a single --file")
+    put.add_argument("--monotonic-ledger-latest", action="store_true", help="conditionally update an inheritable latest ledger")
     put.set_defaults(func=cmd_put)
 
     put_dir = sub.add_parser("put-dir", help="upload every file under a directory")
