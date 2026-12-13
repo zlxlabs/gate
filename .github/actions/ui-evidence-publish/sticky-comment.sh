@@ -13,7 +13,13 @@ HEAD_SHA="${HEAD_SHA:?HEAD_SHA is required (must match the evidence report title
 # `https://host:8443//reports?...` 双斜杠,证据站深链 404/重定向异常。
 EVIDENCE_BASE_URL="${EVIDENCE_BASE_URL%/}"
 MARKER="<!-- ui-evidence-bot:${SUBJECT} -->"
-EXPECTED_AUTHOR_LOGIN="${EXPECTED_AUTHOR_LOGIN:-github-actions[bot]}"
+EXPECTED_AUTHOR_LOGIN="${EXPECTED_AUTHOR_LOGIN:-}"
+if [ -z "$EXPECTED_AUTHOR_LOGIN" ]; then
+  if ! EXPECTED_AUTHOR_LOGIN="$(gh api user --jq .login)" || [ -z "$EXPECTED_AUTHOR_LOGIN" ]; then
+    echo "Unable to resolve token author; pass expected-author-login explicitly" >&2
+    exit 1
+  fi
+fi
 REPO="${GITHUB_REPOSITORY:?}"
 PR="${PR_NUMBER:?}"
 STATUS="${E2E_STATUS:-unknown}"
@@ -49,7 +55,7 @@ body="$MARKER
 #      `set -euo pipefail` 非零上抛,不会被误判成「没有旧评论」。
 existing="$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
   | jq -s -r --arg marker "$MARKER" --arg author "$EXPECTED_AUTHOR_LOGIN" \
-    '[.[][] | select(.user.login == $author and ((.body // "") | startswith($marker)))] | .[0].id // empty')"
+    '[.[][] | select(((.user.login // "") | ascii_downcase) == ($author | ascii_downcase) and ((.body // "") | startswith($marker)))] | .[0].id // empty')"
 if [ -n "$existing" ]; then
   gh api --method PATCH "repos/$REPO/issues/comments/$existing" -f body="$body" >/dev/null
   echo "updated comment #$existing"

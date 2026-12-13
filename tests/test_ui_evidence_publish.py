@@ -28,6 +28,9 @@ FAKE_GH = """#!/usr/bin/env bash
 set -u
 printf '%s\\0' "$@" >> "$FAKE_GH_DIR/argv.log"
 case " $* " in
+  *" api user --jq .login "*)
+    if [ "${FAKE_GH_FAIL:-}" = user ]; then echo "gh: fake API error" >&2; exit 1; fi
+    printf '%s\n' "${FAKE_USER_LOGIN:-}" ;;
   *" --paginate "*)
     if [ "${FAKE_GH_FAIL:-}" = get ]; then echo "gh: fake API error" >&2; exit 1; fi
     cat "$FAKE_GH_DIR/page1.json" "$FAKE_GH_DIR/page2.json" ;;
@@ -47,7 +50,7 @@ def _manifest() -> dict:
 
 
 def _run(tmp_path: Path, *, status="success", subject="UI", url=BASE_URL,
-         page1="[]", page2="[]", fail=None, sha=FULL_SHA, author=None):
+         page1="[]", page2="[]", fail=None, sha=FULL_SHA, author="github-actions[bot]", user_login="custom-bot"):
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir(exist_ok=True)
     gh = fakebin / "gh"
@@ -68,6 +71,7 @@ def _run(tmp_path: Path, *, status="success", subject="UI", url=BASE_URL,
         "SUBJECT": subject,
         "HEAD_SHA": sha,
         "FAKE_GH_DIR": str(rec),
+        "FAKE_USER_LOGIN": user_login,
     }
     if author is not None:
         env["EXPECTED_AUTHOR_LOGIN"] = author
@@ -110,7 +114,7 @@ def test_action_manifest_contract():
         assert inputs[name].get("required") is True, name
         assert "default" not in inputs[name], f"{name} 必须无默认（显式传参）"
     assert inputs["subject"].get("default") == "UI"
-    assert inputs["expected-author-login"].get("default") == "github-actions[bot]"
+    assert inputs["expected-author-login"].get("default") == ""
     assert inputs["github-token"].get("default") == "${{ github.token }}"
     for name, spec in inputs.items():
         assert "${{" not in spec.get("description", ""), f"input {name} 描述含会被 GitHub 求值的表达式"
@@ -123,7 +127,7 @@ def test_action_manifest_contract():
     assert "sticky-comment.sh" in step["run"]
     assert step["env"] == {
         "GH_TOKEN": "${{ inputs.github-token }}",
-        "EXPECTED_AUTHOR_LOGIN": "${{ inputs.expected-author-login }}",
+        "EXPECTED_AUTHOR_LOGIN": "${{ inputs.expected-author-login || (inputs.github-token == github.token && 'github-actions[bot]' || '') }}",
         "GITHUB_REPOSITORY": "${{ github.repository }}",
         "PR_NUMBER": "${{ github.event.pull_request.number }}",
         "E2E_STATUS": "${{ inputs.e2e-status }}",
@@ -185,7 +189,7 @@ def test_untrusted_or_nonprefix_comment_creates(tmp_path, login, body):
     assert len(calls) == 2 and not any(b"PATCH" in c for c in calls)
 
 
-@pytest.mark.parametrize("author", [None, "custom-bot"])
+@pytest.mark.parametrize("author", ["github-actions[bot]", "custom-bot"])
 def test_paginated_trusted_author_prefix_patches(tmp_path, author):
     marker = "<!-- ui-evidence-bot:UI -->"
     login = author or "github-actions[bot]"
@@ -197,6 +201,34 @@ def test_paginated_trusted_author_prefix_patches(tmp_path, author):
     assert calls[0][:3] == [b"api", b"--paginate", f"repos/{REPO}/issues/7/comments".encode()]
     assert calls[1][:4] == [b"api", b"--method", b"PATCH", f"repos/{REPO}/issues/comments/88".encode()]
     assert len(calls) == 2 and not any(b"POST" in c for c in calls)
+
+
+def test_case_insensitive_author_patches(tmp_path):
+    page = json.dumps([{"id": 17, "user": {"login": "My-Bot"}, "body": "<!-- ui-evidence-bot:UI --> old"}])
+    proc, rec = _run(tmp_path, page1=page, author="my-bot")
+    assert proc.returncode == 0, proc.stderr
+    calls = _calls(rec)
+    assert len(calls) == 2
+    assert calls[1][:4] == [b"api", b"--method", b"PATCH", f"repos/{REPO}/issues/comments/17".encode()]
+
+
+def test_unset_author_resolves_token_user(tmp_path):
+    page = json.dumps([{"id": 18, "user": {"login": "Custom-Bot"}, "body": "<!-- ui-evidence-bot:UI --> old"}])
+    proc, rec = _run(tmp_path, page2=page, author=None, user_login="custom-bot")
+    assert proc.returncode == 0, proc.stderr
+    calls = _calls(rec)
+    assert calls[0] == [b"api", b"user", b"--jq", b".login"]
+    assert calls[1][:3] == [b"api", b"--paginate", f"repos/{REPO}/issues/7/comments".encode()]
+    assert calls[2][:4] == [b"api", b"--method", b"PATCH", f"repos/{REPO}/issues/comments/18".encode()]
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("fail,user_login", [("user", "custom-bot"), (None, "")])
+def test_token_user_resolution_failure_is_loud(tmp_path, fail, user_login):
+    proc, rec = _run(tmp_path, author="", fail=fail, user_login=user_login)
+    assert proc.returncode != 0
+    assert "expected-author-login" in proc.stderr
+    assert _calls(rec) == [[b"api", b"user", b"--jq", b".login"]]
 
 
 def test_creates_comment_when_no_marker_on_any_page(tmp_path):
