@@ -246,3 +246,46 @@ def test_proven_first_round_advances_and_empty_review_is_available(tmp_path, mon
     assert AGG.main(args) == 0
     previous_payload = json.loads(previous.read_bytes())
     assert (previous_payload["available"], previous_payload["detail"]) == (False, "silo-ledger-latest-unreviewed")
+
+
+def test_restored_history_blocks_until_anchor_changes_and_latest_advances(tmp_path, monkeypatch):
+    import subprocess
+    from pathlib import Path
+    from test_carry_blockers import AGG, LEDGER, _annotate, _audit, _finding, _run_gate, _two_commit_repo
+
+    repo, old_head, changed_head = _two_commit_repo(tmp_path, change_file=True)
+    client = MemoryS3()
+    audit = _audit(target=old_head, current_findings=[_finding()], run_id=998)
+    old = LEDGER.build_entry(repository="zlxlabs/caller", pr_number=42, run_id=998, run_attempt=1,
+                             head_sha=old_head, preflight={"diff_lines": 1, "classification": "single", "review_plan": "single", "thresholds": {"single_turn_lines": 4000}}, audit=audit)
+    old_path = tmp_path / "old.jsonl"
+    LEDGER.write_ledger(old_path, old)
+    silo_store._put_monotonic_ledger_latest(client, "bucket", "key", old_path.read_bytes(), "123")
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    monkeypatch.setattr(AGG, "_fetch_silo_disposition_receipts", lambda **_: AGG.DispositionScan())
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (998,), AGG.HistoryLoad()))
+    def silo(argv, timeout):
+        Path(argv[argv.index("--dest") + 1]).write_bytes(client.data)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    monkeypatch.setattr(AGG, "_silo_cli", silo)
+    for run, head, blocked in ((999, old_head, True), (1000, changed_head, False)):
+        work = tmp_path / str(run)
+        work.mkdir()
+        previous = work / "previous.json"
+        assert AGG.main(["--render-previous-context", "--repository-id", "123", "--pr-number", "42",
+                         "--run-id", str(run), "--run-attempt", "1", "--previous-json", str(previous)]) == 0
+        assert json.loads(previous.read_bytes())["findings"] == [_finding()]
+        audit_path, annotation_rc = _annotate(work, monkeypatch, repo, old_head, head, previous_path=previous,
+                                               run_id=run, expect_flip=blocked, blocking_matrix=True)
+        rc, terminal_path, _ = _run_gate(work, monkeypatch, audit_path, head, annotate_rc=annotation_rc, run_id=run)
+        terminal = json.loads(terminal_path.read_bytes())
+        assert (rc, terminal["gate_result"]) == ((1, "fail") if blocked else (0, "pass"))
+        current = json.loads(audit_path.read_bytes())
+        entry = LEDGER.build_entry(repository="zlxlabs/caller", pr_number=42, run_id=run, run_attempt=1,
+                                   head_sha=head, preflight=old["preflight"], audit=current, terminal_envelope=terminal)
+        path = work / "ledger.jsonl"
+        LEDGER.write_ledger(path, entry)
+        silo_store._put_monotonic_ledger_latest(client, "bucket", "key", path.read_bytes(), "123", str(terminal_path))
+        assert client.data == path.read_bytes()
+        if not blocked:
+            assert entry["finding_relation"]["open_findings"] == []
