@@ -114,9 +114,9 @@ def test_if_match_is_signed_independently(monkeypatch):
     class Response:
         status = 200
         def getheaders(self):
-            return []
+            return [("ETag", '"etag"')]
         def read(self):
-            return b""
+            return ledger(10) if captured["method"] == "GET" else b""
     class Connection:
         def __init__(self, *args, **kwargs):
             pass
@@ -128,11 +128,12 @@ def test_if_match_is_signed_independently(monkeypatch):
             pass
     monkeypatch.setattr(silo_store.http.client, "HTTPSConnection", Connection)
     client = silo_store.S3Client("https://s3.example", "access", "secret")
-    client.put_object(Bucket="bucket", Key="key", Body=b"payload", IfMatch='"etag"')
+    payload = ledger(11)
+    silo_store._put_monotonic_ledger_latest(client, "bucket", "key", payload, "123")
     h = captured["headers"]
     signed = "host;if-match;x-amz-content-sha256;x-amz-date"
     canonical_headers = f'host:{h["Host"]}\nif-match:"etag"\nx-amz-content-sha256:{h["x-amz-content-sha256"]}\nx-amz-date:{h["x-amz-date"]}\n'
-    request = f'PUT\n/bucket/key\n\n{canonical_headers}\n{signed}\n{hashlib.sha256(b"payload").hexdigest()}'
+    request = f'PUT\n/bucket/key\n\n{canonical_headers}\n{signed}\n{hashlib.sha256(payload).hexdigest()}'
     date = h["x-amz-date"][:8]
     scope = f'{date}/{client.region}/s3/aws4_request'
     sign = lambda key, msg: hmac.new(key, msg.encode(), hashlib.sha256).digest()
