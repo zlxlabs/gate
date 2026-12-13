@@ -28,6 +28,8 @@ INJECT_STEP_NAME = "Inject previous-round findings into primary review context"
 PREVIOUS_JSON_EXPR = "${RUNNER_TEMP}/previous-findings.json"
 
 H1, H2, H3, H4 = (f"{n:02x}" * 20 for n in range(1, 5))
+BASE = f"{0x0b:02x}" * 20
+OTHER_BASE = f"{0x0c:02x}" * 20
 
 
 def _module(name, path):
@@ -75,12 +77,15 @@ def _carry(tmp_path, payload):
     return str(path)
 
 
-def _resolve(tmp_path, monkeypatch, *, rows, carry=None, head_sha=H4):
+def _resolve(tmp_path, monkeypatch, *, rows, carry=None, head_sha=H4, base_sha=BASE, prev_audit=None):
     _patch_history(monkeypatch, rows=rows)
+    eligible = [r for r in rows if r.get("_eligible_primary_round") is True]
+    default_audit = ({"run_id": eligible[-1]["run_id"], "base_sha": BASE} if eligible else None)
+    monkeypatch.setattr(FUP, "_previous_round_audit", lambda *a, **k: (default_audit if prev_audit is None else prev_audit))
     payload = CARRY_FORM if carry is None else carry
     return FUP.resolve_followup_round(
         repository="zlxlabs/gate", repository_id=123, pr_number=42, run_id=400,
-        tier="personal", head_sha=head_sha, previous_json=_carry(tmp_path, payload),
+        tier="personal", head_sha=head_sha, previous_json=_carry(tmp_path, payload), base_sha=base_sha,
     )
 
 
@@ -124,6 +129,12 @@ def test_same_head_reuse_does_not_depend_on_carry_payload(tmp_path, monkeypatch)
     assert _resolve(tmp_path, monkeypatch, rows=rows, carry=unusable, head_sha=H4) == (
         f"action=reuse prev_run=103 head_sha={H4}"
     )
+
+
+def test_same_head_reuse_requires_same_base(tmp_path, monkeypatch):
+    rows = [_row(103, H4)]
+    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, base_sha=OTHER_BASE, prev_audit={"run_id": 103, "base_sha": BASE}) == "action=skip reason=base_changed"
+    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4, prev_audit={"run_id": 999, "base_sha": BASE}) == "action=skip reason=base_changed"
 
 
 def test_same_head_ineligible_previous_round_is_not_reused(tmp_path, monkeypatch):
@@ -192,20 +203,27 @@ class _C:
     def pr_round_budget(*, prior_run_ids, current_run_id, current_eligible, tier):
         return {"eligible_rounds": len(set(prior_run_ids) | {current_run_id})}
 _CONVERGENCE = _C()
+class _PC:
+    @staticmethod
+    def _load_previous_round_from_silo(*, repository_id, pr_number, run_id, run_attempt, _ports):
+        return {}, {"run_id": ROWS[-1]["run_id"], "base_sha": %(base)r}
+_PREVIOUS_CONTEXT = _PC()
+def _previous_context_ports():
+    return None
 '''
 
 
 def _run_cli(tmp_path, *, rows, status="available", carry_payload=None):
     workdir = tmp_path / "pkg"
     workdir.mkdir(exist_ok=True)
-    (workdir / "aggregate.py").write_text(STUB_AGGREGATE % {"rows": rows, "status": status}, encoding="utf-8")
+    (workdir / "aggregate.py").write_text(STUB_AGGREGATE % {"rows": rows, "status": status, "base": BASE}, encoding="utf-8")
     (workdir / "followup_round.py").write_bytes((AGGREGATOR_DIR / "followup_round.py").read_bytes())
     carry = workdir / "carry.json"
     carry.write_text(json.dumps(carry_payload if carry_payload is not None else CARRY_FORM) + "\n", encoding="utf-8")
     proc = subprocess.run(
         [sys.executable, str(workdir / "followup_round.py"), "--repository", "zlxlabs/gate",
          "--repository-id", "123", "--pr-number", "42", "--run-id", "400", "--tier", "personal",
-         "--head-sha", H4, "--previous-json", str(carry)],
+         "--head-sha", H4, "--base-sha", BASE, "--previous-json", str(carry)],
         capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
@@ -223,6 +241,19 @@ def test_cli_stdout_is_exactly_one_action_line(tmp_path):
     assert proc.stdout == f"action=reuse prev_run=103 head_sha={H4}\n"
     proc = _run_cli(tmp_path, rows=rows, status="history_unavailable")
     assert proc.stdout == "action=skip reason=history_unavailable\n"
+
+
+def test_gate_job_skip_condition_is_only_converted_to_draft():
+    # Locks the reasoning in terminal_history._gate_skipped_for_draft: the
+    # gate job runs under always() for every pull_request action except
+    # converted_to_draft, so a skipped gate job (whose name is then the
+    # unevaluated template) can only mean the draft conversion. If another
+    # skip cause is ever added to this if, the template name stops being
+    # draft proof and _gate_skipped_for_draft must be revisited.
+    raw = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    gate_if = raw["jobs"]["gate"]["if"]
+    assert gate_if == "${{ always() && (github.event_name != 'pull_request' || github.event.action != 'converted_to_draft') }}"
+    assert "cancelled()" not in gate_if
 
 
 def _inject_step():
@@ -449,6 +480,16 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     )
     assert materialize.get("if") == "${{ env.REVIEW_SAME_HEAD_REUSE == 'true' }}"
     assert "GATE-PRIMARY-SAME-HEAD-REUSE-FAILED reason=previous_audit_unreadable" in materialize["run"]
+    assert '--base-sha "$BASE_SHA"' in run
+    assert step["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+    # Exact-run prefix (trailing separator) + audit run_id revalidation.
+    assert 'prefix="primary-audit-v2-${REPOSITORY_ID}-${HEAD_SHA}-${prev_run}-"' in materialize["run"]
+    assert 'audit.get("run_id") != prev_run' in materialize["run"]
+    fail_step = next(
+        s for s in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["primary"]["steps"]
+        if s.get("name") == "Fail primary job when reused verdict is fail"
+    )
+    assert 'sys.exit(0 if audit.get("verdict") == "pass" else 1)' in fail_step["run"]
     assert "REVIEW_FOLLOWUP_MODE" not in (step.get("env") or {})
     sparse = step["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
     assert any(
@@ -505,7 +546,7 @@ def _run_shell_block(tmp_path, *, fake_line, stub_exit=0, name="case"):
         **os.environ,
         "GITHUB_ENV": str(github_env), "RUNNER_TEMP": str(runner_temp),
         "REPOSITORY": "zlxlabs/gate", "REPOSITORY_ID": "123", "PR_NUMBER": "42",
-        "RUN_ID": "400", "TIER": "personal", "HEAD_SHA": H4,
+        "RUN_ID": "400", "TIER": "personal", "HEAD_SHA": H4, "BASE_SHA": BASE,
         "FOLLOWUP_FAKE_LINE": fake_line,
     }
     proc = subprocess.run(["bash", str(script)], cwd=workspace, env=env, capture_output=True, text=True, timeout=60)

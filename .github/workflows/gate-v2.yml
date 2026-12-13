@@ -1737,6 +1737,7 @@ jobs:
           GATE_GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           REPOSITORY: ${{ github.repository }}
           TIER: ${{ inputs.tier }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -1767,7 +1768,7 @@ jobs:
               --previous-json "${RUNNER_TEMP}/previous-findings.json"
             followup_decision="$(python3 _gate-silo-src/.github/actions/gate-aggregator/followup_round.py \
               --repository "$REPOSITORY" --repository-id "$REPOSITORY_ID" --pr-number "$PR_NUMBER" \
-              --run-id "$RUN_ID" --tier "$TIER" --head-sha "$HEAD_SHA" \
+              --run-id "$RUN_ID" --tier "$TIER" --head-sha "$HEAD_SHA" --base-sha "$BASE_SHA" \
               --previous-json "${RUNNER_TEMP}/previous-findings.json")" \
               || followup_decision="action=skip reason=decision_cli_failed"
             followup_line="${followup_decision%%$'\n'*}"
@@ -1839,15 +1840,15 @@ jobs:
         run: |
           set -euo pipefail
           prev_run="${REVIEW_SAME_HEAD_REUSE_PREV_RUN:?}"
-          prefix="primary-audit-v2-${REPOSITORY_ID}-${HEAD_SHA}-${prev_run}"
+          prefix="primary-audit-v2-${REPOSITORY_ID}-${HEAD_SHA}-${prev_run}-"
           dest="${RUNNER_TEMP}/same-head-reuse-audit"
           mkdir -p "$dest"
           "$SILO_EXEC" get --prefix "d14/${REPOSITORY_ID}/${prefix}" --dest "$dest"
-          python3 - "$dest" "${RUNNER_TEMP}/primary-review-audit.json" "$HEAD_SHA" "$RUN_ID" "$RUN_ATTEMPT" <<'PY'
+          python3 - "$dest" "${RUNNER_TEMP}/primary-review-audit.json" "$HEAD_SHA" "$prev_run" "$RUN_ID" "$RUN_ATTEMPT" <<'PY'
           import json, sys
           from pathlib import Path
           root, out, head_sha = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-          run_id, run_attempt = int(sys.argv[4]), int(sys.argv[5])
+          prev_run, run_id, run_attempt = int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
           candidates = []
           for path in root.rglob("primary-review-audit.json"):
               attempt_s = path.parent.name.rsplit("-", 1)[-1]
@@ -1855,7 +1856,7 @@ jobs:
           if not candidates:
               raise SystemExit("GATE-PRIMARY-SAME-HEAD-REUSE-FAILED reason=previous_audit_unreadable")
           audit = json.loads(max(candidates)[1].read_text(encoding="utf-8"))
-          if not isinstance(audit, dict) or audit.get("head_sha") != head_sha:
+          if not isinstance(audit, dict) or audit.get("head_sha") != head_sha or audit.get("run_id") != prev_run:
               raise SystemExit("GATE-PRIMARY-SAME-HEAD-REUSE-FAILED reason=previous_audit_unreadable")
           audit["run_id"], audit["run_attempt"] = run_id, run_attempt
           out.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1961,7 +1962,9 @@ jobs:
           from pathlib import Path
           audit = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
           print(f"GATE-PRIMARY-SAME-HEAD-REUSE verdict={audit.get('verdict')}")
-          sys.exit(1 if audit.get("verdict") in ("fail", "unavailable") else 0)
+          # Whitelist: only an explicit pass succeeds; fail, unavailable,
+          # missing or unknown verdicts all fail closed.
+          sys.exit(0 if audit.get("verdict") == "pass" else 1)
           PY
 
       - name: Annotate primary findings with cross-round relation

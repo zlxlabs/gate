@@ -80,6 +80,25 @@ def _load_carry_payload(path: str) -> dict[str, Any] | None:
     return payload
 
 
+def _previous_round_audit(aggregate: Any, *, repository_id: int, pr_number: int, run_id: int) -> dict[str, Any] | None:
+    """Authoritative previous-round audit binding from the ledger-latest GET.
+
+    Same read --render-previous-context uses; the audit carries the previous
+    round's base_sha/merge_base_sha identity, which terminal rows do not.
+    Any unavailable shape returns None (caller fails closed: no reuse).
+    """
+    ports_fn = getattr(aggregate, "_previous_context_ports", None)
+    previous_context = getattr(aggregate, "_PREVIOUS_CONTEXT", None)
+    loader = getattr(previous_context, "_load_previous_round_from_silo", None) if previous_context else None
+    if ports_fn is None or loader is None:
+        return None
+    _previous, audit = loader(
+        repository_id=repository_id, pr_number=pr_number, run_id=run_id,
+        run_attempt=1, _ports=ports_fn(),
+    )
+    return audit if isinstance(audit, dict) else None
+
+
 def resolve_followup_round(
     *,
     repository: str,
@@ -89,6 +108,7 @@ def resolve_followup_round(
     tier: str,
     head_sha: str,
     previous_json: str,
+    base_sha: str = "",
 ) -> str:
     aggregate = _load_aggregate()
 
@@ -113,6 +133,21 @@ def resolve_followup_round(
     if not _SHA_RE.fullmatch(prev_head):
         return "action=skip reason=prev_head_unavailable"
     if prev_head == head_sha:
+        # Same head is not the same diff: if the PR base advanced since the
+        # previous round, merge-base/diff changed under the same head, so the
+        # previous verdict no longer describes this diff. Reuse only when the
+        # previous audit proves the same base as this run's PR base; any
+        # missing/mismatched proof falls back to the normal full review.
+        prev_audit = _previous_round_audit(
+            aggregate, repository_id=repository_id, pr_number=pr_number, run_id=run_id,
+        )
+        if (
+            prev_audit is None
+            or prev_audit.get("run_id") != rows[-1]["run_id"]
+            or not _SHA_RE.fullmatch(str(prev_audit.get("base_sha") or ""))
+            or prev_audit.get("base_sha") != base_sha
+        ):
+            return "action=skip reason=base_changed"
         return f"action=reuse prev_run={rows[-1]['run_id']} head_sha={head_sha}"
     try:
         payload = _load_carry_payload(previous_json)
@@ -134,12 +169,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tier", required=True)
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--previous-json", required=True)
+    parser.add_argument("--base-sha", default="")
     args = parser.parse_args(argv)
     try:
         line = resolve_followup_round(
             repository=args.repository, repository_id=args.repository_id,
             pr_number=args.pr_number, run_id=args.run_id, tier=args.tier,
-            head_sha=args.head_sha, previous_json=args.previous_json,
+            head_sha=args.head_sha, previous_json=args.previous_json, base_sha=args.base_sha,
         )
     except Exception as exc:  # degrade to full review; the reason stays greppable
         line = f"action=skip reason={type(exc).__name__}"

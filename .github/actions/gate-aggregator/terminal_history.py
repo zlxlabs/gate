@@ -555,9 +555,19 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
     # gate "gate (draft)" and skips both quality and primary. A rerun cannot
     # excuse a missing artifact from an earlier attempt. The Jobs API can also
     # report the caller job name with the draft suffix expression still
-    # unevaluated (agent-config#9689 run 49153653677) — that literal template
-    # is a positive draft marker only together with the skipped gate and
-    # prerequisite checks below; it never bypasses them.
+    # unevaluated (agent-config#9689 run 49153653677).
+    # Why the unevaluated template is still positive proof (locked by
+    # tests/test_followup_round.py::test_gate_job_skip_condition_is_only_converted_to_draft):
+    # the gate job's if is `always() && (event != 'pull_request' ||
+    # action != 'converted_to_draft')` — with always() the job runs despite
+    # failed/skipped needs and regardless of runner labels, so the ONLY
+    # non-cancellation path that skips it is a pull_request
+    # converted_to_draft event. A skipped job's name is never evaluated,
+    # hence the literal template; a run that would run the job shows the
+    # evaluated name instead. Cancellation is excluded by the
+    # completed/success-or-skipped run check above. The template name is a
+    # draft marker only together with the skipped gate and prerequisite
+    # checks below; it never bypasses them.
     draft_gate_names = {
         "gate (draft)",
         "gate / gate (draft)",
