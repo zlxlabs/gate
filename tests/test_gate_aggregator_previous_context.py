@@ -89,9 +89,8 @@ def test_missing_previous_ledger_marks_new_and_job_succeeds(tmp_path, capsys):
     out = capsys.readouterr().out
     terminal = json.loads(summary.with_name("gate-terminal.json").read_text())
     item = terminal["finding_relation"]["items"][0]
-    assert rc == 1
-    assert terminal["gate_result"] == "unavailable"
-    assert terminal["reason_code"] == "previous_history_unavailable"
+    assert rc == 0
+    assert terminal["gate_result"] == "pass"
     assert terminal["finding_relation"]["history_status"] == "unknown"
     assert terminal["finding_relation"]["open_findings"] == [finding]
     assert item["relation_to_previous"] == "new"
@@ -166,7 +165,7 @@ def test_render_previous_context_keeps_legacy_digest_finding_open(tmp_path, monk
     out = capsys.readouterr().out
 
     assert rc == 0
-    assert set(payload) == {"available", "detail", "head_sha", "findings", "dispositions", "open_findings"}
+    assert set(payload) == {"available", "detail", "head_sha", "findings", "dispositions", "open_findings", "previous_run_id"}
     assert payload["available"] is True
     assert payload["head_sha"] == ledger["head_sha"]
     assert payload["findings"] == ledger["review"]["result"]["findings"]
@@ -681,7 +680,7 @@ def test_render_previous_context_writes_only_previous_findings_json(tmp_path, mo
     before = {path.name for path in tmp_path.iterdir()}
     rc, payload = _render_previous_round_fixture(tmp_path, monkeypatch, objects)
     assert rc == 0
-    assert set(payload) == {"available", "detail", "head_sha", "findings", "dispositions", "open_findings"}
+    assert set(payload) == {"available", "detail", "head_sha", "findings", "dispositions", "open_findings", "previous_run_id"}
     assert {path.name for path in tmp_path.iterdir()} - before == {"previous-findings.json"}
 
 def test_render_previous_context_rejects_output_flag(tmp_path, monkeypatch):

@@ -616,6 +616,8 @@ def _validate_finding_relation(block: Any) -> dict[str, Any]:
         raise ValueError("GATE-FINDING-RELATION-UNKNOWN: history_status")
     if "history_detail" in block and not isinstance(block["history_detail"], str):
         raise ValueError("GATE-FINDING-RELATION-UNKNOWN: history_detail")
+    if "previous_run_id" in block and type(block["previous_run_id"]) is not int:
+        raise ValueError("GATE-FINDING-RELATION-UNKNOWN: previous_run_id")
     terminal = block.get("review_terminal")
     if terminal not in {"unchanged", "manual_required"} or (counts["conflict"] > 0) != (terminal == "manual_required"):
         raise ValueError(f"GATE-FINDING-RELATION-UNKNOWN: review_terminal {terminal!r}")
