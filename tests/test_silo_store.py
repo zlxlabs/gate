@@ -1136,7 +1136,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     terminal_path = tmp_path / "gate-terminal" / "gate-terminal.json"
     terminal_path.parent.mkdir()
     previous_path = tmp_path / "previous.json"
-    previous_path.write_text(json.dumps({"available": True, "findings": []}))
+    previous_path.write_text(json.dumps({"available": False, "detail": "silo-ledger-latest-absent"}))
     subprocess.run([sys.executable, str(_REPO_ROOT / ".github/actions/gate-aggregator/aggregate.py"),
                     "--annotate-primary-audit", "--audit-path", str(audit_dir / "primary-review-audit.json"),
                     "--previous-findings-path", str(previous_path)], check=True, capture_output=True)
@@ -1148,7 +1148,10 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     )
     subprocess.run(
         [
-            sys.executable,
+            sys.executable, "-c",
+            "import runpy,sys; n=runpy.run_path(sys.argv.pop(1)); "
+            "n['main'].__globals__['_load_pr_convergence_history']=lambda **_: ('available', (), n['HistoryLoad']()); "
+            "sys.exit(n['main']())",
             str(_REPO_ROOT / ".github/actions/gate-aggregator/aggregate.py"),
             "--quality-result", "success",
             "--primary-result", "success",
