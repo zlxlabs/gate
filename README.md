@@ -55,7 +55,7 @@ quality 结果：非零即失败，gate 不重试、不替换命令，也不接�
 入口进程假定仓库自选的工具链已就绪；如果它用 [mise](https://mise.jdx.dev) 管理工具
 （如 `mise trust && mise install` 风格的入口脚本），在 caller 的 `with:` 里显式传
 `quality_prepare_mise: true`，quality job 会在真实入口检测之后、执行入口之前用官方
-[`jdx/mise-action@v3`](https://github.com/jdx/mise-action) 准备 mise 管理器本身：
+[`jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db`](https://github.com/jdx/mise-action)（`v3.6.3`）准备 mise 管理器本身：
 
 ```yaml
     with:
@@ -107,7 +107,7 @@ PR1 的 `REVIEW_RUN_MODE` 由两个 reusable 的实际 review entry step 显式�
 | `timeout_minutes` | `45` | 仅 `quality` job 的硬超时 |
 | `primary_timeout_minutes` | `25` | `primary` job 自己的超时预算，与 `timeout_minutes` 解耦——需要给 `review-primary` 留出「GitHub 硬 SIGKILL 前写完并上传 canonical audit」的收尾余量 |
 | `control_runner` | `""` | `gate` 聚合器与 `notify` 的 runner 池：留空（默认）跟随 `runner` 走自建（gate#27 起，取整税修复）；`github-hosted` 把控制面钉回 hosted，是单仓回滚逃生舱；遗留值 `self-hosted-control` 等价于留空 |
-| `quality_prepare_mise` | `false` | 仅质量 job：`true` 且仓库存在可执行的 `scripts/gate-quality` 入口时，用 `jdx/mise-action@v3` 准备 mise 管理器本身供入口使用（`install: false` 不跑 `mise install`；`env`/`add_shims_to_path: false` 不导出项目 env/shims；cwd 在项目外）；不装项目工具/依赖；上游 auto-trust 与缓存读取仍可能发生（详见质量入口段）；legacy 路径与不传该 input 的 caller 行为不变 |
+| `quality_prepare_mise` | `false` | 仅质量 job：`true` 且仓库存在可执行的 `scripts/gate-quality` 入口时，用 `jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db`（`v3.6.3`）准备 mise 管理器本身供入口使用（`install: false` 不跑 `mise install`；`env`/`add_shims_to_path: false` 不导出项目 env/shims；cwd 在项目外）；不装项目工具/依赖；上游 auto-trust 与缓存读取仍可能发生（详见质量入口段）；legacy 路径与不传该 input 的 caller 行为不变 |
 
 ### `gate-shadow-v2.yml` inputs(`workflow_call`)
 
