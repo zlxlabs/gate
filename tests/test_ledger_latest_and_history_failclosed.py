@@ -30,13 +30,14 @@ class MemoryS3:
         self.version += 1
 
 
-def ledger(run, *, verdict="pass", detail=None):
+def ledger(run, *, verdict="pass", detail=None, attempt=1):
     from test_review_ledger import _module, _preflight, _v2_audit
 
     audit = _v2_audit(verdict)
     audit["run_id"] = run
+    audit["run_attempt"] = attempt
     entry = _module().build_entry(
-        repository="zlxlabs/app", pr_number=7, run_id=run, run_attempt=1,
+        repository="zlxlabs/app", pr_number=7, run_id=run, run_attempt=attempt,
         head_sha="head", preflight=_preflight(), audit=audit,
     )
     if detail is not None:
@@ -51,10 +52,13 @@ def test_latest_conditional_create_stale_and_unreviewed(tmp_path, capsys):
     first = ledger(10, detail="silo-ledger-latest-absent")
     silo_store._put_monotonic_ledger_latest(client, "bucket", "key", first, "123", str(terminal))
     silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(9), "123")
+    newer_attempt = ledger(10, attempt=2)
+    silo_store._put_monotonic_ledger_latest(client, "bucket", "key", newer_attempt, "123")
+    silo_store._put_monotonic_ledger_latest(client, "bucket", "key", first, "123", str(terminal))
     silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(11, verdict="waived"), "123")
     terminal.write_text(json.dumps({"gate_result": "unavailable"}))
     silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(12, detail="inject-step-failed"), "123", str(terminal))
-    assert client.data == first
+    assert client.data == newer_attempt
     output = capsys.readouterr().out
     assert "reason=stale_run" in output
     assert "reason=unreviewed" in output
