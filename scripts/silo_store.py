@@ -785,7 +785,9 @@ def cmd_put(args: argparse.Namespace) -> int:
     try:
         for path, key in keyed_files:
             payload = path.read_bytes()
-            if args.tier == ARCHIVE_TIER and args.name.startswith("gate-status-panel-delivery-v1-"):
+            if args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v"):
+                _put_immutable_receipt(client, bucket, key, payload)
+            elif args.tier == ARCHIVE_TIER and args.name.startswith("gate-status-panel-delivery-v1-"):
                 _put_archive_bytes_and_verify(client, bucket, key, payload)
             else:
                 client.put_object(Bucket=bucket, Key=key, Body=payload)
@@ -836,6 +838,10 @@ def _put_immutable_receipt(client, bucket: str, key: str, payload: bytes) -> Non
     """
 
     try:
+        _receipt_payload_without_auth(payload)
+    except (ValueError, UnicodeDecodeError):
+        fail(f"invalid immutable receipt payload: {key}")
+    try:
         client.put_object(Bucket=bucket, Key=key, Body=payload, IfNoneMatch="*")
     except Exception as err:  # noqa: BLE001 — re-raised below unless it is the expected 412
         if not _is_precondition_failed(err):
@@ -852,6 +858,7 @@ def _put_immutable_receipt(client, bucket: str, key: str, payload: bytes) -> Non
                 "immutable receipt exists with the same non-auth payload; keeping the original",
                 file=sys.stderr,
             )
+        print(key)
         return
     print(key)
 
@@ -915,7 +922,7 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
         for path, relative in files:
             key = build_key(args.tier, args.repo_id, args.name, relative)
             payload = path.read_bytes()
-            if args.immutable_receipt:
+            if args.immutable_receipt or (args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v")):
                 _put_immutable_receipt(client, bucket, key, payload)
             else:
                 client.put_object(Bucket=bucket, Key=key, Body=payload)
