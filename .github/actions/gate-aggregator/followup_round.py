@@ -5,6 +5,12 @@ shell block:
 
     action=enable prev_head_sha=<40-hex>  export REVIEW_FOLLOWUP_MODE=treatment
                                           and REVIEW_PREV_HEAD_SHA
+    action=reuse prev_run=<id> head_sha=<40-hex>
+                                          same head already reviewed by an
+                                          eligible primary round: export
+                                          REVIEW_SAME_HEAD_REUSE and materialize
+                                          that round's audit instead of calling
+                                          the model again
     action=skip reason=<token>            echo GATE-FOLLOWUP-SKIPPED reason=<token>
     action=none                           round 1 only: silent, full review path
 
@@ -107,7 +113,7 @@ def resolve_followup_round(
     if not _SHA_RE.fullmatch(prev_head):
         return "action=skip reason=prev_head_unavailable"
     if prev_head == head_sha:
-        return "action=skip reason=same_head"
+        return f"action=reuse prev_run={rows[-1]['run_id']} head_sha={head_sha}"
     try:
         payload = _load_carry_payload(previous_json)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):

@@ -553,8 +553,17 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
         return False
     # On converted_to_draft, .github/workflows/gate-v2.yml names the skipped
     # gate "gate (draft)" and skips both quality and primary. A rerun cannot
-    # excuse a missing artifact from an earlier attempt.
-    draft_gate_names = {"gate (draft)", "gate / gate (draft)"}
+    # excuse a missing artifact from an earlier attempt. The Jobs API can also
+    # report the caller job name with the draft suffix expression still
+    # unevaluated (agent-config#9689 run 49153653677) — that literal template
+    # is a positive draft marker only together with the skipped gate and
+    # prerequisite checks below; it never bypasses them.
+    draft_gate_names = {
+        "gate (draft)",
+        "gate / gate (draft)",
+        "gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
+        "gate / gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
+    }
     prerequisite_names = {"quality", "gate / quality", "primary", "gate / primary"}
     for attempt in range(1, run["run_attempt"] + 1):
         payload = _ports._github_json(token=token, url=f"{url}/attempts/{attempt}/jobs?per_page=100")

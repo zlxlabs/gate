@@ -1776,6 +1776,13 @@ jobs:
                 echo "REVIEW_FOLLOWUP_MODE=treatment" >> "$GITHUB_ENV"
                 echo "REVIEW_PREV_HEAD_SHA=${followup_line#*prev_head_sha=}" >> "$GITHUB_ENV"
                 ;;
+              "action=reuse "*)
+                reuse_prev_run="${followup_line#*prev_run=}"; reuse_prev_run="${reuse_prev_run%% *}"
+                echo "GATE-PRIMARY-SAME-HEAD-REUSE prev_run=$reuse_prev_run head=$HEAD_SHA"
+                echo "REVIEW_SAME_HEAD_REUSE=true" >> "$GITHUB_ENV"
+                echo "REVIEW_SAME_HEAD_REUSE_PREV_RUN=$reuse_prev_run" >> "$GITHUB_ENV"
+                printf '%s' "$reuse_prev_run" > "${RUNNER_TEMP}/same-head-reuse-marker"
+                ;;
               "action=skip "*)
                 echo "GATE-FOLLOWUP-SKIPPED reason=${followup_line#action=skip reason=}" ;;
             esac
@@ -1784,6 +1791,11 @@ jobs:
           set -euo pipefail
           echo "DESIGN_DOC=${DESIGN_DOC_INPUT}" >> "$GITHUB_ENV"
           if [ "$inject_status" -ne 0 ]; then
+            if [ -s "${RUNNER_TEMP}/same-head-reuse-marker" ]; then
+              echo "::error::same-head primary reuse was decided but the previous audit could not be materialized - fail-closed, no full re-review"
+              echo "GATE-PRIMARY-SAME-HEAD-REUSE-FAILED prev_run=$(cat "${RUNNER_TEMP}/same-head-reuse-marker") head=$HEAD_SHA reason=previous_audit_unreadable"
+              exit 1
+            fi
             echo "GATE-FINDING-RELATION-DEGRADED: source=previous-ledger detail=inject-step-failed"
             printf '%s\n' '{"available": false, "detail": "inject-step-failed"}' > "${RUNNER_TEMP}/previous-findings.json"
             echo "REVIEW_PREVIOUS_ROUND_PATH=${RUNNER_TEMP}/previous-findings.json" >> "$GITHUB_ENV"
@@ -1792,6 +1804,42 @@ jobs:
               echo "REVIEW_PREVIOUS_ROUND_PATH=${RUNNER_TEMP}/previous-findings.json" >> "$GITHUB_ENV"
             fi
           fi
+
+      - name: Materialize previous audit for same-head reuse
+        if: ${{ env.REVIEW_SAME_HEAD_REUSE == 'true' }}
+        env:
+          REPOSITORY_ID: ${{ github.repository_id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          prev_run="${REVIEW_SAME_HEAD_REUSE_PREV_RUN:?}"
+          prefix="primary-audit-v2-${REPOSITORY_ID}-${HEAD_SHA}-${prev_run}"
+          dest="${RUNNER_TEMP}/same-head-reuse-audit"
+          mkdir -p "$dest"
+          # Direct silo_store call (silo_exec is the same invocation minus cd):
+          # the inject step above already resolved MagicDNS and /etc/hosts
+          # before followup_round could decide reuse, so this transfer is
+          # after that resolution by construction.
+          python3 "$SILO_STORE" get --prefix "d14/${REPOSITORY_ID}/${prefix}" --dest "$dest"
+          python3 - "$dest" "${RUNNER_TEMP}/primary-review-audit.json" "$HEAD_SHA" "$RUN_ID" "$RUN_ATTEMPT" <<'PY'
+          import json, sys
+          from pathlib import Path
+          root, out, head_sha = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+          run_id, run_attempt = int(sys.argv[4]), int(sys.argv[5])
+          candidates = []
+          for path in root.rglob("primary-review-audit.json"):
+              attempt_s = path.parent.name.rsplit("-", 1)[-1]
+              candidates.append((int(attempt_s) if attempt_s.isdigit() else 0, path))
+          if not candidates:
+              raise SystemExit("GATE-PRIMARY-SAME-HEAD-REUSE-FAILED reason=previous_audit_unreadable")
+          audit = json.loads(max(candidates)[1].read_text(encoding="utf-8"))
+          if not isinstance(audit, dict) or audit.get("head_sha") != head_sha:
+              raise SystemExit("GATE-PRIMARY-SAME-HEAD-REUSE-FAILED reason=previous_audit_unreadable")
+          audit["run_id"], audit["run_attempt"] = run_id, run_attempt
+          out.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
 
       - name: Prepare unique primary raw evidence directory
         env:
@@ -1832,6 +1880,7 @@ jobs:
           printf 'REVIEW_EVIDENCE_ROOT=%s\nPRIMARY_RAW_EVIDENCE_DIR=%s\n' "$raw_evidence_dir" "$raw_evidence_dir" >> "$GITHUB_ENV"
 
       - name: Run review-primary
+        if: ${{ env.REVIEW_SAME_HEAD_REUSE != 'true' }}
         env:
           GATE_TIER: ${{ inputs.tier }}
           MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}
@@ -1882,6 +1931,18 @@ jobs:
         # `git -C GATE_HUB_DIR` artifact disappear on its own, since python3 correctly
         # treats that text as an inert string literal instead of shell source.
         run: python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-primary" "${{ github.event.pull_request.number }}"
+
+      - name: Fail primary job when reused verdict is fail
+        if: ${{ env.REVIEW_SAME_HEAD_REUSE == 'true' }}
+        run: |
+          set -euo pipefail
+          python3 - "${{ runner.temp }}/primary-review-audit.json" <<'PY'
+          import json, sys
+          from pathlib import Path
+          audit = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          print(f"GATE-PRIMARY-SAME-HEAD-REUSE verdict={audit.get('verdict')}")
+          sys.exit(1 if audit.get("verdict") in ("fail", "unavailable") else 0)
+          PY
 
       - name: Annotate primary findings with cross-round relation
         if: always()

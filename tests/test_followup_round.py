@@ -110,9 +110,27 @@ def test_min_followup_round_is_two_and_round_one_stays_silent(tmp_path, monkeypa
     assert _resolve(tmp_path, monkeypatch, rows=[]) == "action=none"
 
 
-def test_round_four_on_same_head_does_not_enable(tmp_path, monkeypatch):
+def test_round_four_on_same_head_reuses_previous_round(tmp_path, monkeypatch):
     rows = [_row(101, H1), _row(102, H2), _row(103, H4)]
-    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4) == "action=skip reason=same_head"
+    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4) == f"action=reuse prev_run=103 head_sha={H4}"
+
+
+def test_same_head_reuse_does_not_depend_on_carry_payload(tmp_path, monkeypatch):
+    # The reuse decision replaces the model call, so an unusable carry (no
+    # findings to treat incrementally) must not degrade it to full review;
+    # the workflow materializes the previous audit or fails closed.
+    rows = [_row(103, H4)]
+    unusable = {**CARRY_FORM, "available": False, "head_sha": H4}
+    assert _resolve(tmp_path, monkeypatch, rows=rows, carry=unusable, head_sha=H4) == (
+        f"action=reuse prev_run=103 head_sha={H4}"
+    )
+
+
+def test_same_head_ineligible_previous_round_is_not_reused(tmp_path, monkeypatch):
+    # Only an eligible primary round can be reused: an infra-failed prior
+    # round on the same head is filtered out, leaving round 1 (silent).
+    rows = [{"run_id": 103, "run_attempt": 1, "head_sha": H4, "_eligible_primary_round": False}]
+    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4) == "action=none"
 
 
 def test_unavailable_history_skips_conservatively(tmp_path, monkeypatch):
@@ -201,6 +219,8 @@ def test_cli_stdout_is_exactly_one_action_line(tmp_path):
     assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE" in proc.stderr
     proc = _run_cli(tmp_path, rows=[])
     assert proc.stdout == "action=none\n"
+    proc = _run_cli(tmp_path, rows=[_row(101, H1), _row(103, H4)])
+    assert proc.stdout == f"action=reuse prev_run=103 head_sha={H4}\n"
     proc = _run_cli(tmp_path, rows=rows, status="history_unavailable")
     assert proc.stdout == "action=skip reason=history_unavailable\n"
 
@@ -416,6 +436,19 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     assert 'echo "REVIEW_FOLLOWUP_MODE=treatment" >> "$GITHUB_ENV"' in run
     assert 'echo "REVIEW_PREV_HEAD_SHA=${followup_line#*prev_head_sha=}" >> "$GITHUB_ENV"' in run
     assert 'echo "GATE-FOLLOWUP-SKIPPED reason=${followup_line#action=skip reason=}"' in run
+    assert 'echo "GATE-PRIMARY-SAME-HEAD-REUSE prev_run=$reuse_prev_run head=$HEAD_SHA"' in run
+    assert 'echo "REVIEW_SAME_HEAD_REUSE=true" >> "$GITHUB_ENV"' in run
+    review_step = next(
+        s for s in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["primary"]["steps"]
+        if s.get("name") == "Run review-primary"
+    )
+    assert review_step.get("if") == "${{ env.REVIEW_SAME_HEAD_REUSE != 'true' }}"
+    materialize = next(
+        s for s in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["primary"]["steps"]
+        if s.get("name") == "Materialize previous audit for same-head reuse"
+    )
+    assert materialize.get("if") == "${{ env.REVIEW_SAME_HEAD_REUSE == 'true' }}"
+    assert "GATE-PRIMARY-SAME-HEAD-REUSE-FAILED reason=previous_audit_unreadable" in materialize["run"]
     assert "REVIEW_FOLLOWUP_MODE" not in (step.get("env") or {})
     sparse = step["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
     assert any(
@@ -496,6 +529,11 @@ def test_shell_block_exports_pair_on_enable_and_skips_loudly_otherwise(tmp_path)
     stdout, exported = _run_shell_block(tmp_path, fake_line="unreachable", stub_exit=1, name="crash")
     assert stdout == "GATE-FOLLOWUP-SKIPPED reason=decision_cli_failed\n"
     assert exported == ""
+    stdout, exported = _run_shell_block(
+        tmp_path, fake_line=f"action=reuse prev_run=103 head_sha={H4}", name="reuse",
+    )
+    assert stdout == f"GATE-PRIMARY-SAME-HEAD-REUSE prev_run=103 head={H4}\n"
+    assert exported == "REVIEW_SAME_HEAD_REUSE=true\nREVIEW_SAME_HEAD_REUSE_PREV_RUN=103\n"
 
 
 # --- clean streak: coverage-incomplete rounds are not clean rounds ---

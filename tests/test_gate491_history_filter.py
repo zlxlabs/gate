@@ -97,7 +97,12 @@ def test_history_requires_unambiguous_same_repo_other_pr(load_history, kind):
     assert load_history(partial)[2].incomplete_reasons[0].startswith("history truncated:")
 
 
-@pytest.mark.parametrize("name", ["gate (draft)", "gate / gate (draft)"])
+@pytest.mark.parametrize("name", [
+    "gate (draft)", "gate / gate (draft)",
+    # agent-config#9689 run 49153653677: Jobs API reported the caller job
+    # name with the draft suffix expression still unevaluated.
+    "gate / gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
+])
 def test_history_excludes_only_proven_skipped_aggregate_attempts(load_history, name):
     routes = _routes(_run(CURRENT), _run(501, _association(PR)))
     run_url = f"{RUNS}/501"
