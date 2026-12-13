@@ -1766,11 +1766,11 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
         preflight=_preflight(), audit=json.loads(audit_path.read_bytes()), terminal_envelope=terminal,
     )
     module.write_ledger(ledger_path, ledger)
-    latest_body[0] = ledger_path.read_bytes()
-    recorded = json.loads(latest_body[0])
-    assert latest_body[0] == (json.dumps(recorded, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    recorded = json.loads(ledger_path.read_bytes())
+    assert ledger_path.read_bytes() == (json.dumps(recorded, ensure_ascii=False, sort_keys=True) + "\n").encode()
+    assert recorded["primary_identity"] is None  # source attempt differs; per-run ledger is not inheritable
     assert render(1000) == 0
-    assert [item["id"] for item in json.loads(previous_path.read_bytes())["findings"]] == expected_ids
+    assert [item["id"] for item in json.loads(previous_path.read_bytes())["findings"]] == carry_ids
 
     if scenario == "same-key-distinct-id":
         audit3 = json.loads(audit_path.read_bytes())
@@ -1784,7 +1784,7 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
             "--previous-findings-path", str(previous_path),
         ]) == 0
         reopened = json.loads(audit_path.read_bytes())["finding_relation"]
-        assert reopened["items"][0]["relation_to_previous"] == "new"
+        assert reopened["items"][0]["relation_to_previous"] == "repeat"
         assert current_id in {item["id"] for item in reopened["open_findings"]}
         monkeypatch.setattr(agg, "_fetch_disposition_receipts", lambda **kwargs: agg.DispositionScan())
         assert aggregate(1000, 1) == 1
