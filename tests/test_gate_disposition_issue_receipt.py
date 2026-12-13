@@ -913,3 +913,40 @@ def test_rejected_producer_rejects_empty_reason(tmp_path):
     assert result.returncode != 0
     assert "reason is required" in result.stderr
     assert not output_dir.exists()
+
+
+def test_producer_local_immutable_keeps_original_when_triggering_actor_differs(tmp_path):
+    """gate#530: triggering_actor and triggering_actor_source are auth metadata, not semantics."""
+    repo, sha, relpath, literal = _seed_caller_repo(tmp_path)
+    counterevidence = _allowlisted_ce(sha, relpath=relpath, literal=literal)
+    work = tmp_path / "shared"
+    first, output_dir = _issue(
+        work, disposition="false-positive", counterevidence=counterevidence,
+        head_sha=sha, repo_dir=repo,
+    )
+    assert first.returncode == 0, first.stderr
+    artifact = json.loads(first.stdout)["artifact"]
+    original = (output_dir / artifact).read_bytes()
+    assert json.loads(original)["triggering_actor"] == "owner"
+    assert json.loads(original)["triggering_actor_source"] == "cli"
+
+    scope = {**SCOPE, "head_sha": sha}
+    command = [
+        sys.executable, str(PRODUCER), "issue",
+        "--output-dir", str(output_dir), "--audit-path", str(work / "audit.json"),
+        "--repository", REPOSITORY, "--repository-id", "123", "--pr-number", "42",
+        "--head-sha", sha, "--finding-id", "finding-one",
+        "--reason", "canonical evidence reviewed", "--scope-json", json.dumps(scope),
+        "--approver", "second-owner", "--approver-id", "11",
+        "--approved-at", "2026-09-25T10:00:00Z",
+        "--disposition", "false-positive",
+        "--counterevidence-json", json.dumps(counterevidence), "--repo-dir", str(repo),
+    ]
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_TRIGGERING_ACTOR"}
+    env["GITHUB_TRIGGERING_ACTOR"] = "second-owner"
+    second = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["written"] is False
+    assert "keeping the original" in second.stderr
+    assert (output_dir / artifact).read_bytes() == original
+

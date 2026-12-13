@@ -42,6 +42,17 @@ ATTEMPT_SUFFIX = re.compile(r"[0-9]+$")
 ARCHIVE_MANIFEST_FILENAME = "archive-manifest-v1.json"
 REVIEW_RECORD_REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 REVIEW_RECORD_HEAD_SHA = re.compile(r"^[0-9a-f]{40}$")
+IMMUTABLE_RECEIPT_TIERS = frozenset({"d30"})
+PRECONDITION_FAILED = "PreconditionFailed"
+# Kept in lockstep with .github/actions/gate-disposition/issue_receipt.py:_AUTH_FIELDS
+# (enforced by test_silo_store_and_producer_share_one_auth_field_contract).
+IMMUTABLE_RECEIPT_AUTH_FIELDS = frozenset({
+    "approver",
+    "approver_id",
+    "approved_at",
+    "triggering_actor",
+    "triggering_actor_source",
+})
 
 
 def _archive_single_file_name_pattern(repo_id: str) -> tuple[tuple[str, str], ...]:
@@ -307,7 +318,13 @@ class S3Client:
             self.host_header = f"{self.host}:{self.port}"
 
     def _request(
-        self, method: str, path: str, query_params: list[tuple[str, str]], body: bytes
+        self,
+        method: str,
+        path: str,
+        query_params: list[tuple[str, str]],
+        body: bytes,
+        extra_headers: dict[str, str] | None = None,
+        expected_statuses: tuple[int, ...] = (200,),
     ) -> tuple[int, bytes]:
         payload_hash = sha256_hex(body)
         now = datetime.now(timezone.utc)
@@ -319,6 +336,9 @@ class S3Client:
             ("x-amz-content-sha256", payload_hash),
             ("x-amz-date", amz_date),
         ]
+        # SigV4 requires every x-amz-* / conditional header to be signed, or S3
+        # rejects the request with SignatureDoesNotMatch.
+        signed_headers.extend((name.lower(), value) for name, value in (extra_headers or {}).items())
         authorization = sigv4_authorization(
             method=method,
             canonical_uri=path,
@@ -338,6 +358,7 @@ class S3Client:
             "x-amz-date": amz_date,
             "x-amz-content-sha256": payload_hash,
             "Authorization": authorization,
+            **(extra_headers or {}),
         }
         if body:
             headers["Content-Length"] = str(len(body))  # explicit; MinIO closes keep-alive otherwise
@@ -372,7 +393,9 @@ class S3Client:
             raise AssertionError("unreachable")
         finally:
             connection.close()
-            if exception_type is not None or http_status != 200:
+            # A conditional write answers 412 to say "the key exists"; that is the
+            # caller's control-flow signal, not a failed request, so it is expected.
+            if exception_type is not None or http_status not in expected_statuses:
                 _emit_silo_request_failed({
                     "event": "silo_request_failed",
                     "schema": 1,
@@ -408,9 +431,15 @@ class S3Client:
             message = data[:200].decode("utf-8", "replace").strip()
         return S3Error(code, message, status=status)
 
-    def put_object(self, *, Bucket: str, Key: str, Body) -> dict:
+    def put_object(
+        self, *, Bucket: str, Key: str, Body, IfNoneMatch: str = "",
+    ) -> dict:
         data = _body_bytes(Body)
-        status, payload = self._request("PUT", encode_s3_path(Bucket, Key), [], data)
+        conditional = {"If-None-Match": IfNoneMatch} if IfNoneMatch else None
+        status, payload = self._request(
+            "PUT", encode_s3_path(Bucket, Key), [], data, extra_headers=conditional,
+            expected_statuses=(200, 412) if IfNoneMatch else (200,),
+        )
         if status != 200:
             raise self._raise_for_status(status, payload)
         return {}
@@ -768,7 +797,68 @@ def cmd_put(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _is_precondition_failed(err: Exception) -> bool:
+    response = getattr(err, "response", None)
+    if not isinstance(response, dict):
+        return False
+    error = response.get("Error")
+    code = error.get("Code") if isinstance(error, dict) else None
+    return code in {PRECONDITION_FAILED, "412"} or getattr(err, "status", None) == 412
+
+
+def _receipt_payload_without_auth(raw: bytes) -> bytes:
+    obj = json.loads(raw.decode("utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError("immutable receipt payload must be an object")
+    body = {key: value for key, value in obj.items() if key not in IMMUTABLE_RECEIPT_AUTH_FIELDS}
+    return json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _immutable_receipt_verdict(existing: bytes, incoming: bytes) -> str:
+    """Return ``identical``, ``kept``, or ``conflict`` for two receipt bodies."""
+
+    try:
+        existing_body = _receipt_payload_without_auth(existing)
+        incoming_body = _receipt_payload_without_auth(incoming)
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        return "conflict"
+    if existing == incoming:
+        return "identical"
+    return "kept" if existing_body == incoming_body else "conflict"
+
+
+def _put_immutable_receipt(client, bucket: str, key: str, payload: bytes) -> None:
+    """Publish one receipt object with an atomic create-if-absent (gate#530).
+
+    ``If-None-Match: *`` makes Silo refuse the write when the key already
+    exists; the loser of a concurrent publish then re-reads the winner's
+    bytes and applies the producer's immutability contract to them.
+    """
+
+    try:
+        client.put_object(Bucket=bucket, Key=key, Body=payload, IfNoneMatch="*")
+    except Exception as err:  # noqa: BLE001 — re-raised below unless it is the expected 412
+        if not _is_precondition_failed(err):
+            raise
+        try:
+            existing = _body_bytes(client.get_object(Bucket=bucket, Key=key)["Body"])
+        except Exception as read_err:  # noqa: BLE001 — cannot judge without the bytes
+            fail(f"Silo immutable receipt readback failed for {key}: {type(read_err).__name__}")
+        verdict = _immutable_receipt_verdict(existing, payload)
+        if verdict == "conflict":
+            fail(f"immutable artifact conflict: {key}")
+        if verdict == "kept":
+            print(
+                "immutable receipt exists with the same non-auth payload; keeping the original",
+                file=sys.stderr,
+            )
+        return
+    print(key)
+
+
 def cmd_put_dir(args: argparse.Namespace) -> int:
+    if args.immutable_receipt and args.tier not in IMMUTABLE_RECEIPT_TIERS:
+        fail(f"--immutable-receipt only publishes {sorted(IMMUTABLE_RECEIPT_TIERS)} receipts; got tier {args.tier!r}")
     if args.tier == ARCHIVE_TIER and not is_archive_directory_name(args.repo_id, args.name):
         fail("archive tier put-dir only accepts per-run primary diagnostics, raw evidence, advisory, or convergence directories")
     directory = Path(args.dir)
@@ -824,8 +914,12 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
     try:
         for path, relative in files:
             key = build_key(args.tier, args.repo_id, args.name, relative)
-            client.put_object(Bucket=bucket, Key=key, Body=path.read_bytes())
-            print(key)
+            payload = path.read_bytes()
+            if args.immutable_receipt:
+                _put_immutable_receipt(client, bucket, key, payload)
+            else:
+                client.put_object(Bucket=bucket, Key=key, Body=payload)
+                print(key)
     except Exception as err:  # noqa: BLE001
         fail(f"Silo put-dir failed: {type(err).__name__}: {err}")
     return EXIT_OK
@@ -1016,6 +1110,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("error", "skip"),
         default="error",
         help="skip: notice and exit 0 when the directory is missing or empty",
+    )
+    put_dir.add_argument(
+        "--immutable-receipt",
+        action="store_true",
+        help="d30 disposition receipts only: atomic create-if-absent, never overwrite",
     )
     put_dir.set_defaults(func=cmd_put_dir)
 
