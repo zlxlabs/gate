@@ -619,7 +619,13 @@ def _receipt_fields(args: argparse.Namespace, envelope: dict[str, Any]) -> dict[
     return fields
 
 
-_AUTH_FIELDS = frozenset({"approver", "approver_id", "approved_at"})
+_AUTH_FIELDS = frozenset({
+    "approver",
+    "approver_id",
+    "approved_at",
+    "triggering_actor",
+    "triggering_actor_source",
+})
 
 
 def _payload_without_auth(raw: bytes) -> bytes:

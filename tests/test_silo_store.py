@@ -602,6 +602,7 @@ def test_s3_client_endpoint_error_hides_userinfo(capsys):
 # Fake in-process S3 over stdlib http.server: proves path-style SigV4-signed
 # requests, real XML list parsing with ContinuationToken pagination, and the
 # 404-maps-to-miss / other-status-is-loud contract. No production Silo.
+from contextlib import contextmanager
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
@@ -618,19 +619,29 @@ class _FakeS3Handler(BaseHTTPRequestHandler):
     def _route(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
+        auth = self.headers.get("Authorization") or ""
+        signed = re.search(r"SignedHeaders=([^,]+)", auth)
         self.server.requests.append({
             "method": self.command, "path": self.path,
-            "authorization": self.headers.get("Authorization") or "",
+            "authorization": auth,
             "amz_date": self.headers.get("x-amz-date") or "",
             "payload_hash": self.headers.get("x-amz-content-sha256") or "",
+            "if_none_match": self.headers.get("If-None-Match") or "",
+            "signed_headers": signed.group(1) if signed else "",
         })
         parts = urlparse(self.path).path.strip("/").split("/", 1)
         bucket, key = (parts + [""])[:2]
         if bucket != self.server.bucket:
             self._send(404, b"<Error><Code>NoSuchBucket</Code><Message>no bucket</Message></Error>")
         elif self.command == "PUT" and key:
-            self.server.objects[unquote(key)] = body
-            self._send(200, b"", content_type="text/plain")
+            decoded_key = unquote(key)
+            if self.headers.get("If-None-Match") == "*" and decoded_key in self.server.objects:
+                self._send(412, b"<Error><Code>PreconditionFailed</Code><Message>precondition failed</Message></Error>")
+            elif getattr(self.server, "put_status", None) is not None:
+                self._send(self.server.put_status, b"<Error><Code>InternalError</Code><Message>boom</Message></Error>")
+            else:
+                self.server.objects[decoded_key] = body
+                self._send(200, b"", content_type="text/plain")
         elif self.command == "GET" and not key:
             override = getattr(self.server, "list_body_override", None)
             if override is not None:
@@ -832,6 +843,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -1770,3 +1782,224 @@ def test_list_empty_encoding_type_fails_closed_while_absent_and_url_stay_distinc
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ── gate#530 / #534: immutable receipt publish across the Silo boundary ───────
+RECEIPT_PRODUCER = _REPO_ROOT / ".github/actions/gate-disposition/issue_receipt.py"
+_RECEIPT_REPO_ID = "123"
+
+
+@contextmanager
+def _conditional_s3(objects=None):
+    server = HTTPServer(("127.0.0.1", 0), _FakeS3Handler)
+    server.bucket, server.objects = "ci-artifacts", dict(objects or {})
+    server.requests, server.list_bodies, server.put_status = [], [], None
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _issue_receipt(
+    work: Path,
+    *,
+    pr_number: str = "42",
+    reason: str = "canonical evidence reviewed",
+    approver: str = "owner",
+    approver_id: str = "10",
+    approved_at: str = "2026-09-25T09:00:00Z",
+    triggering_actor: str = "owner",
+    actor_via_env: bool = False,
+) -> Path:
+    """Run real issue_receipt.py in its own directory; pin git timestamps so SHAs match."""
+    caller = work / "caller"
+    (caller / "src").mkdir(parents=True)
+    (caller / "src" / "lock.py").write_text("locked-behavior\n", encoding="utf-8")
+    git_env = {
+        "GIT_AUTHOR_NAME": "gate-test", "GIT_AUTHOR_EMAIL": "gate-test@example.com",
+        "GIT_COMMITTER_NAME": "gate-test", "GIT_COMMITTER_EMAIL": "gate-test@example.com",
+        "GIT_AUTHOR_DATE": "2026-01-01T00:00:00+00:00",
+        "GIT_COMMITTER_DATE": "2026-01-01T00:00:00+00:00",
+    }
+    for argv in (["git", "init", "-q"], ["git", "add", "src/lock.py"], ["git", "commit", "-qm", "seed"]):
+        subprocess.run(argv, cwd=caller, check=True, capture_output=True, env=git_env)
+    head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=caller, text=True, env=git_env).strip()
+    pr_int = int(pr_number)
+    scope = {
+        "repository_id": 123, "pr_number": pr_int, "base_sha": head_sha, "head_sha": head_sha,
+        "diff_digest": "d" * 64, "policy_version": "policy-v1", "policy_digest": "p" * 64,
+        "tier": "personal", "caller_sha": "c" * 40, "reusable_workflow_sha": "w" * 40,
+    }
+    audit = {
+        **scope, "repository": "zlxlabs/gate", "pr": pr_int, "run_id": 7, "run_attempt": 1,
+        "verdict": "fail",
+        "result": {"findings": [{
+            "id": "finding-one", "severity": "major", "trigger_kind": "inferred",
+            "file": "src/guard.py", "line": 12, "category": "correctness",
+        }]},
+    }
+    (work / "audit.json").write_text(json.dumps(audit), encoding="utf-8")
+    out_dir = work / "artifact"
+    out_dir.mkdir()
+    cmd = [
+        sys.executable, str(RECEIPT_PRODUCER), "issue",
+        "--output-dir", str(out_dir), "--audit-path", str(work / "audit.json"),
+        "--repository", "zlxlabs/gate", "--repository-id", _RECEIPT_REPO_ID,
+        "--pr-number", pr_number, "--head-sha", head_sha, "--finding-id", "finding-one",
+        "--reason", reason, "--scope-json", json.dumps(scope),
+        "--approver", approver, "--approver-id", approver_id, "--approved-at", approved_at,
+        "--disposition", "false-positive",
+        "--counterevidence-json", json.dumps({
+            "command": f"git grep -n -F -e locked-behavior {head_sha} -- src/lock.py",
+            "output": "1 matched", "result": "refuted", "pointer": "src/lock.py",
+        }),
+        "--repo-dir", str(caller),
+    ]
+    env = {k: v for k, v in os.environ.items() if k != "GITHUB_TRIGGERING_ACTOR"}
+    if actor_via_env:
+        env["GITHUB_TRIGGERING_ACTOR"] = triggering_actor
+    else:
+        cmd.extend(("--triggering-actor", triggering_actor))
+    result = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+    assert result.returncode == 0, result.stderr
+    return out_dir / json.loads(result.stdout)["artifact"]
+
+
+def _publish(server, artifact_dir: Path, artifact_name: str, *, tier: str = "d30", immutable: bool = True):
+    args = [
+        "put-dir", "--tier", tier, "--repo-id", _RECEIPT_REPO_ID,
+        "--name", artifact_name, "--dir", str(artifact_dir),
+    ]
+    if immutable:
+        args.append("--immutable-receipt")
+    return _run_store(args, f"http://127.0.0.1:{server.server_port}")
+
+
+def _receipt_key(name: str) -> str:
+    return f"d30/{_RECEIPT_REPO_ID}/{name}/{name}"
+
+
+def test_immutable_receipt_if_none_match_idempotent_and_plain_put_dir_compat(tmp_path):
+    with _conditional_s3() as server:
+        first_file = _issue_receipt(tmp_path / "first")
+        key = _receipt_key(first_file.name)
+        first = _publish(server, first_file.parent, first_file.name)
+        assert first.returncode == 0, first.stderr
+        original = server.objects[key]
+        assert original == first_file.read_bytes()
+        assert server.requests[0]["if_none_match"] == "*"
+        assert "if-none-match" in server.requests[0]["signed_headers"].split(";")
+
+        # Identical bytes from a second independent producer directory -> exit 0, no overwrite.
+        second_file = _issue_receipt(tmp_path / "second")
+        assert second_file.read_bytes() == original
+        repeat = _publish(server, second_file.parent, second_file.name)
+        assert repeat.returncode == 0, repeat.stderr
+        assert server.objects[key] == original
+        assert [r["method"] for r in server.requests[1:]] == ["PUT", "GET"]
+        assert "immutable artifact conflict" not in repeat.stderr
+        assert "SILO-REQUEST-FAILED" not in repeat.stderr
+
+        # Plain put-dir (without --immutable-receipt) sends no If-None-Match and still overwrites.
+        plain_dir = tmp_path / "plain"
+        plain_dir.mkdir()
+        (plain_dir / "note.json").write_bytes(b'{"v":1}')
+        assert _publish(server, plain_dir, "plain-art", tier="d3", immutable=False).returncode == 0
+        (plain_dir / "note.json").write_bytes(b'{"v":2}')
+        assert _publish(server, plain_dir, "plain-art", tier="d3", immutable=False).returncode == 0
+        assert server.objects[f"d3/{_RECEIPT_REPO_ID}/plain-art/note.json"] == b'{"v":2}'
+        assert all(r["if_none_match"] == "" for r in server.requests[-2:])
+
+
+def test_immutable_receipt_keeps_original_when_only_auth_metadata_differs(tmp_path):
+    with _conditional_s3() as server:
+        first_file = _issue_receipt(tmp_path / "first")
+        key = _receipt_key(first_file.name)
+        assert _publish(server, first_file.parent, first_file.name).returncode == 0
+        original = server.objects[key]
+        # Vary all five auth fields: approver, approver_id, approved_at, triggering_actor, triggering_actor_source.
+        other_file = _issue_receipt(
+            tmp_path / "second", approver="another-owner", approver_id="11",
+            approved_at="2026-09-25T10:00:00Z", triggering_actor="ci-bot", actor_via_env=True,
+        )
+        assert other_file.read_bytes() != original
+        assert json.loads(other_file.read_bytes())["triggering_actor_source"] == "env"
+        assert json.loads(original)["triggering_actor_source"] == "cli"
+        result = _publish(server, other_file.parent, other_file.name)
+        assert result.returncode == 0, result.stderr
+        assert "keeping the original" in result.stderr
+        assert server.objects[key] == original
+        assert [r["method"] for r in server.requests[1:]] == ["PUT", "GET"]
+
+
+@pytest.mark.parametrize("case", ["reason", "disposition", "not_json", "json_array", "empty"])
+def test_immutable_receipt_semantic_conflict_and_corrupt_existing_fail_without_overwrite(tmp_path, case):
+    with _conditional_s3() as server:
+        first_file = _issue_receipt(tmp_path / "first")
+        key = _receipt_key(first_file.name)
+        if case in ("reason", "disposition"):
+            assert _publish(server, first_file.parent, first_file.name).returncode == 0
+            original = server.objects[key]
+            second_file = _issue_receipt(
+                tmp_path / "second",
+                reason="a different reason" if case == "reason" else "canonical evidence reviewed",
+            )
+            if case == "disposition":
+                payload = json.loads(second_file.read_bytes())
+                payload["disposition"] = "rejected"
+                payload.pop("counterevidence", None)
+                second_file.write_bytes(
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+                )
+            result = _publish(server, second_file.parent, second_file.name)
+        else:
+            corrupt = {"not_json": b"not json", "json_array": b"[1,2,3]", "empty": b""}[case]
+            server.objects[key] = original = corrupt
+            result = _publish(server, first_file.parent, first_file.name)
+        assert result.returncode == store.EXIT_ERROR
+        assert "immutable artifact conflict" in result.stderr
+        assert server.objects[key] == original
+
+
+@pytest.mark.parametrize("tier", ["d1", "d3", "d14", "archive"])
+def test_immutable_receipt_flag_rejected_outside_d30(tmp_path, tier):
+    with _conditional_s3() as server:
+        receipt = _issue_receipt(tmp_path / "first")
+        result = _publish(server, receipt.parent, receipt.name, tier=tier)
+        assert result.returncode == store.EXIT_ERROR
+        assert "--immutable-receipt only publishes" in result.stderr
+        assert server.requests == []
+
+
+def test_immutable_receipt_other_s3_errors_still_fail_loud(tmp_path):
+    with _conditional_s3() as server:
+        receipt = _issue_receipt(tmp_path / "first")
+        server.put_status = 500
+        result = _publish(server, receipt.parent, receipt.name)
+        assert result.returncode == store.EXIT_ERROR
+        assert "Silo put-dir failed: S3Error: 500 InternalError" in result.stderr
+        assert "immutable artifact conflict" not in result.stderr
+        events = _events(result.stderr)
+        assert len(events) == 1 and events[0]["http_status"] == 500
+
+
+def test_immutable_receipt_leading_zero_pr_number_shares_one_mutex_domain(tmp_path):
+    """gate#534: '01' and '1' normalize to the same artifact key and If-None-Match mutex."""
+    with _conditional_s3() as server:
+        padded = _issue_receipt(tmp_path / "padded", pr_number="01")
+        plain = _issue_receipt(tmp_path / "plain", pr_number="1")
+        conflict = _issue_receipt(tmp_path / "conflict", pr_number="1", reason="different reason")
+        assert padded.name == plain.name == conflict.name
+        assert json.loads(padded.read_bytes())["pr_number"] == 1
+        key = _receipt_key(padded.name)
+        assert _publish(server, padded.parent, padded.name).returncode == 0
+        original = server.objects[key]
+        assert _publish(server, plain.parent, plain.name).returncode == 0
+        assert server.objects[key] == original
+        rejected = _publish(server, conflict.parent, conflict.name)
+        assert rejected.returncode == store.EXIT_ERROR
+        assert "immutable artifact conflict" in rejected.stderr
+        assert server.objects[key] == original

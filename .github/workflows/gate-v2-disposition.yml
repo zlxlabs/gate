@@ -36,10 +36,11 @@ permissions:
   contents: read
   pull-requests: read
 
-concurrency:
-  group: gate-disposition-${{ github.repository_id }}-${{ inputs.pr_number }}
-  cancel-in-progress: false
-
+# gate#534: no workflow-level concurrency. The old PR-scoped group serialized
+# every finding of one PR into a single slot, so a third dispatch evicted the
+# still-pending second one and that finding never got a receipt. Runs are now
+# independent per finding; same-finding races are settled at the Silo publish
+# boundary by the atomic If-None-Match="*" write (gate#530), not by a queue.
 env:
   # Host-declared git source (gate-hub W3b-1): $GATE_HUB_GIT_MIRROR_DIR/SOURCE-MODE
   # holds exactly one line, `service` or `origin`.  Decide it once, here, so the
@@ -975,4 +976,5 @@ jobs:
             --tier d30 \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
-            --dir "$OUTPUT_DIR"
+            --dir "$OUTPUT_DIR" \
+            --immutable-receipt

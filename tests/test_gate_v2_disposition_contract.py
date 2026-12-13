@@ -504,3 +504,113 @@ def test_disposition_caller_forwards_business_inputs_without_legacy_gate_ref():
     text = DISPOSITION_CALLER_TEMPLATE.read_text()
     assert "pull-requests: write" not in text
     assert "environment:" not in text
+
+
+# ── gate#530 / #534: publish-boundary immutability and the concurrency domain ──
+
+def _simulate_dispatch_queue(raw: dict, dispatches: list[tuple[str, str]]):
+    """Replay dispatches through GitHub's concurrency-group semantics.
+
+    GitHub keeps at most one running and one pending run per group; a new run
+    entering an occupied group evicts the pending one (it is cancelled and
+    never starts), whatever `cancel-in-progress` says. A workflow with no
+    concurrency puts every run in its own group, so nothing is ever evicted.
+    Returns the (pr_number, finding_id) pairs that actually got to run.
+    """
+    groups: dict[str, dict] = {}
+    ran: list[tuple[str, str]] = []
+    for pr_number, finding_id in dispatches:
+        group = raw.get("concurrency", {}).get("group")
+        if group is None:
+            ran.append((pr_number, finding_id))
+            continue
+        rendered = group.replace("${{ inputs.pr_number }}", pr_number)
+        slot = groups.setdefault(rendered, {"running": None, "pending": None})
+        if slot["running"] is None:
+            slot["running"] = (pr_number, finding_id)
+            ran.append((pr_number, finding_id))
+        else:
+            slot["pending"] = (pr_number, finding_id)  # evicts any earlier pending
+    for slot in groups.values():
+        if slot["pending"] is not None:
+            ran.append(slot["pending"])
+    return ran
+
+
+def test_disposition_workflow_has_no_pr_scoped_concurrency_so_findings_do_not_evict_each_other():
+    """gate#534: three findings of one PR dispatched back to back all issue receipts.
+
+    This is the event-sequence regression for the old workflow: with the
+    PR-scoped group, the third dispatch evicted the still-pending second one.
+    """
+    raw, _ = _load_disposition_workflow()
+    assert "concurrency" not in raw
+    for job in raw["jobs"].values():
+        assert "concurrency" not in job, "no job may reintroduce a per-PR lock"
+
+    # One run is in flight, a second is pending, then a third is dispatched.
+    sequence = [("42", "finding-a"), ("42", "finding-b"), ("42", "finding-c")]
+    assert _simulate_dispatch_queue(raw, sequence) == sequence
+
+    # The old workflow, replayed over the same sequence, drops the middle finding.
+    old = {**raw, "concurrency": {
+        "group": "gate-disposition-${{ github.repository_id }}-${{ inputs.pr_number }}",
+        "cancel-in-progress": False,
+    }}
+    assert _simulate_dispatch_queue(old, sequence) == [
+        ("42", "finding-a"), ("42", "finding-c"),
+    ]
+
+
+def test_disposition_upload_step_publishes_through_the_atomic_conditional_write():
+    """gate#530: the receipt reaches Silo only via `put-dir --immutable-receipt`."""
+    raw, _ = _load_disposition_workflow()
+    control = raw["jobs"]["control"]
+    upload = next(step for step in control["steps"] if step.get("name") == "Upload immutable disposition artifact")
+    assert "uses" not in upload
+    assert "--immutable-receipt" in upload["run"]
+    assert "--tier d30" in upload["run"]
+    # The flag belongs to the put-dir invocation itself, not to some other token.
+    invocation = upload["run"][upload["run"].index('"$SILO_EXEC" put-dir'):]
+    assert invocation.count("--immutable-receipt") == 1
+    # It is the only Silo write in this job: every other Silo call is a read.
+    writes = [
+        step for step in control["steps"]
+        if re.search(r'\$SILO_EXEC"?\s+(put|put-dir|put-review-record)\b', str(step.get("run", "")))
+    ]
+    assert [step["name"] for step in writes] == ["Upload immutable disposition artifact"]
+
+
+def test_silo_store_and_producer_share_one_immutability_contract():
+    """gate#530: silo_store and issue_receipt must never drift on auth metadata fields."""
+    import importlib.util
+    from scripts import silo_store as store
+
+    producer_path = REPO_ROOT / ".github/actions/gate-disposition/issue_receipt.py"
+    spec = importlib.util.spec_from_file_location("gate_issue_receipt_contract_check", producer_path)
+    producer = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = producer
+    spec.loader.exec_module(producer)
+
+    expected = frozenset({
+        "approver",
+        "approver_id",
+        "approved_at",
+        "triggering_actor",
+        "triggering_actor_source",
+    })
+    assert store.IMMUTABLE_RECEIPT_AUTH_FIELDS == producer._AUTH_FIELDS == expected
+    sample = json.dumps({
+        "disposition": "false-positive",
+        "finding_id": "finding-one",
+        "reason": "canonical evidence reviewed",
+        "approver": "alice",
+        "approver_id": 1,
+        "approved_at": "2026-09-25T09:00:00Z",
+        "triggering_actor": "alice",
+        "triggering_actor_source": "env",
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert store._receipt_payload_without_auth(sample) == producer._payload_without_auth(sample)
+    assert store._receipt_payload_without_auth(sample) == (
+        b'{"disposition":"false-positive","finding_id":"finding-one","reason":"canonical evidence reviewed"}'
+    )
