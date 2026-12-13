@@ -1135,6 +1135,8 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     (audit_dir / "primary-review-audit.json").write_bytes(audit_bytes)
     terminal_path = tmp_path / "gate-terminal" / "gate-terminal.json"
     terminal_path.parent.mkdir()
+    previous_path = tmp_path / "previous.json"
+    previous_path.write_text(json.dumps({"available": True, "findings": []}))
     source_audit_name = (
         f"primary-audit-v2-{audit['repository_id']}-{audit['head_sha']}-{audit['run_id']}-{audit_source_attempt}"
     )
@@ -1163,6 +1165,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
             "--audit-source-attempt", str(audit_source_attempt),
             "--audit-artifact-name", source_audit_name,
             "--audit-dir", str(audit_dir),
+            "--previous-findings-path", str(previous_path),
             "--terminal-path", str(terminal_path),
             "--summary-path", str(tmp_path / "summary.md"),
         ],

@@ -589,7 +589,7 @@ def ledger_round(tmp_path, monkeypatch):
     monkeypatch.setattr(AGG, "_silo_cli", silo_get)
     monkeypatch.setattr(AGG, "_fetch_silo_disposition_receipts", lambda **_: AGG.DispositionScan())
     monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: (
-        "history_unavailable", (), AGG.HistoryLoad(),
+        "available", (), AGG.HistoryLoad(),
     ))
 
     def run(repo, head, run_id, attempt=1, *, current=(), expect_flip=False, receipt_audit=None):

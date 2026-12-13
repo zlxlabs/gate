@@ -31,13 +31,13 @@ class MemoryS3:
 
 
 def ledger(run, *, verdict="pass", detail=None):
-    from test_review_ledger import _module, _v2_audit
+    from test_review_ledger import _module, _preflight, _v2_audit
 
     audit = _v2_audit(verdict)
     audit["run_id"] = run
     entry = _module().build_entry(
         repository="zlxlabs/app", pr_number=7, run_id=run, run_attempt=1,
-        head_sha="head", preflight={}, audit=audit,
+        head_sha="head", preflight=_preflight(), audit=audit,
     )
     if detail is not None:
         entry["finding_relation"] = {"history_status": "unknown", "history_detail": detail}

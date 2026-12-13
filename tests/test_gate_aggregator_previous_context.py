@@ -89,8 +89,9 @@ def test_missing_previous_ledger_marks_new_and_job_succeeds(tmp_path, capsys):
     out = capsys.readouterr().out
     terminal = json.loads(summary.with_name("gate-terminal.json").read_text())
     item = terminal["finding_relation"]["items"][0]
-    assert rc == 0
-    assert terminal["gate_result"] == "pass"
+    assert rc == 1
+    assert terminal["gate_result"] == "unavailable"
+    assert terminal["reason_code"] == "previous_history_unavailable"
     assert terminal["finding_relation"]["history_status"] == "unknown"
     assert terminal["finding_relation"]["open_findings"] == [finding]
     assert item["relation_to_previous"] == "new"
@@ -546,8 +547,11 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     ], cwd=ROOT, env=loader_env, capture_output=True, text=True, check=False)
     assert loader.returncode == 0, loader.stderr
     previous_bytes = previous_round_path.read_bytes()
-    assert json.loads(previous_bytes)["findings"] == expected_open_findings
-    assert [item["id"] for item in json.loads(previous_bytes)["findings"]] == expected_ids
+    if anchor_case == "review-unavailable":
+        assert json.loads(previous_bytes)["detail"] == "silo-ledger-latest-unreviewed"
+    else:
+        assert json.loads(previous_bytes)["findings"] == expected_open_findings
+        assert [item["id"] for item in json.loads(previous_bytes)["findings"]] == expected_ids
     if anchor_case == "shift-delete":
         third_audit = json.loads(audit_path.read_bytes())
         third_audit.pop("finding_relation")
@@ -647,7 +651,9 @@ def test_render_previous_context_keeps_missing_prior_head_unknown(tmp_path, monk
     assert payload["head_sha"] is None
     assert "head_sha" in loaded
     assert loaded["head_sha"] is None
-    assert loaded["findings"] == ledger["review"]["result"]["findings"]
+    assert loaded["available"] is False
+    assert loaded["detail"] == "silo-ledger-latest-unreviewed"
+    assert loaded["findings"] == []
 
 def test_render_previous_context_drops_invalid_dispositions_and_reports_count(tmp_path, monkeypatch, capsys):
     ledger, valid, objects = _previous_round_fixture_objects()
