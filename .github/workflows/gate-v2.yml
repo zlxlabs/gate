@@ -1785,6 +1785,8 @@ jobs:
           echo "DESIGN_DOC=${DESIGN_DOC_INPUT}" >> "$GITHUB_ENV"
           if [ "$inject_status" -ne 0 ]; then
             echo "GATE-FINDING-RELATION-DEGRADED: source=previous-ledger detail=inject-step-failed"
+            printf '%s\n' '{"available": false, "detail": "inject-step-failed"}' > "${RUNNER_TEMP}/previous-findings.json"
+            echo "REVIEW_PREVIOUS_ROUND_PATH=${RUNNER_TEMP}/previous-findings.json" >> "$GITHUB_ENV"
           else
             if [ -s "${RUNNER_TEMP}/previous-findings.json" ]; then
               echo "REVIEW_PREVIOUS_ROUND_PATH=${RUNNER_TEMP}/previous-findings.json" >> "$GITHUB_ENV"
