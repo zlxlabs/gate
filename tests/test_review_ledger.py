@@ -1768,7 +1768,7 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
     module.write_ledger(ledger_path, ledger)
     recorded = json.loads(ledger_path.read_bytes())
     assert ledger_path.read_bytes() == (json.dumps(recorded, ensure_ascii=False, sort_keys=True) + "\n").encode()
-    assert recorded["primary_identity"] is None  # source attempt differs; per-run ledger is not inheritable
+    assert recorded["primary_identity"]["run_attempt"] == 1  # source attempt differs; latest must not advance
     assert render(1000) == 0
     assert [item["id"] for item in json.loads(previous_path.read_bytes())["findings"]] == carry_ids
 
