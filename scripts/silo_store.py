@@ -759,6 +759,8 @@ def cmd_magicdns(args: argparse.Namespace) -> int:
 
 
 def cmd_put(args: argparse.Namespace) -> int:
+    if getattr(args, "monotonic_ledger_latest", False) and (args.tier != "d30" or not args.name.startswith("codex-review-ledger-latest-v1-")):
+        fail("monotonic ledger latest requires the d30 latest ledger namespace")
     raw_files = list(args.file or [])
     if not raw_files:
         fail("put requires at least one --file")
@@ -794,7 +796,7 @@ def cmd_put(args: argparse.Namespace) -> int:
         for path, key in keyed_files:
             payload = path.read_bytes()
             if getattr(args, "monotonic_ledger_latest", False) or (args.tier == "d30" and args.name.startswith("codex-review-ledger-latest-v1-")):
-                _put_monotonic_ledger_latest(client, bucket, key, payload)
+                _put_monotonic_ledger_latest(client, bucket, key, payload, args.repo_id, getattr(args, "terminal_path", ""))
             elif args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v"):
                 _put_immutable_receipt(client, bucket, key, payload)
             elif args.tier == ARCHIVE_TIER and args.name.startswith("gate-status-panel-delivery-v1-"):
@@ -809,23 +811,27 @@ def cmd_put(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes) -> None:
+def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes, repo_id: str, terminal_path: str = "") -> None:
     entry = json.loads(payload.splitlines()[0])
+    if not isinstance(entry, dict) or any(type(entry.get(field)) is not int for field in ("run_id", "run_attempt")):
+        raise ValueError("latest ledger requires integer run_id and run_attempt")
+    terminal = json.loads(Path(terminal_path).read_bytes()) if terminal_path and Path(terminal_path).exists() else {}
     identity = entry.get("primary_identity")
     review = entry.get("review") or {}
     if (not isinstance(identity, dict) or not isinstance(review, dict)
             or review.get("verdict") not in {"pass", "fail"}
+            or str(identity.get("repository_id")) != str(repo_id)
             or any(identity.get(source) != entry.get(target) or entry.get(target) is None
-                   for source, target in (("repository_id", "repository_id"), ("pr", "pr_number"),
+                   for source, target in (("pr", "pr_number"),
                                           ("head_sha", "head_sha"), ("run_id", "run_id"),
                                           ("run_attempt", "run_attempt")))):
         print("GATE-LEDGER-LATEST-SKIPPED reason=unreviewed")
         return
     relation = entry.get("finding_relation") or {}
-    if (entry.get("gate_terminal_verdict") == "unavailable"
+    if (terminal.get("gate_result") == "unavailable"
             or (relation.get("history_status") == "unknown"
                 and not (relation.get("history_detail") == "silo-ledger-latest-absent"
-                         and entry.get("gate_terminal_verdict") == "pass"))):
+                         and terminal.get("gate_result") == "pass"))):
         print("GATE-LEDGER-LATEST-SKIPPED reason=unverified_history")
         return
     new = (int(entry["run_id"]), int(entry["run_attempt"]))
@@ -840,7 +846,9 @@ def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes) 
             condition = {"IfNoneMatch": "*"}
         else:
             old = json.loads(_body_bytes(existing["Body"]).splitlines()[0])
-            if new <= (int(old["run_id"]), int(old["run_attempt"])):
+            if not isinstance(old, dict) or any(type(old.get(field)) is not int for field in ("run_id", "run_attempt")):
+                raise ValueError("existing latest ledger requires integer run_id and run_attempt")
+            if new <= (old["run_id"], old["run_attempt"]):
                 print("GATE-LEDGER-LATEST-SKIPPED reason=stale_run")
                 return
             if not existing.get("ETag"):
@@ -921,6 +929,8 @@ def _put_immutable_receipt(client, bucket: str, key: str, payload: bytes) -> Non
 
 
 def cmd_put_dir(args: argparse.Namespace) -> int:
+    if args.tier == "d30" and args.name.startswith("codex-review-ledger-latest-v1-"):
+        fail("put-dir cannot write the latest ledger namespace")
     if args.immutable_receipt and args.tier not in IMMUTABLE_RECEIPT_TIERS:
         fail(f"--immutable-receipt only publishes {sorted(IMMUTABLE_RECEIPT_TIERS)} receipts; got tier {args.tier!r}")
     if args.tier == ARCHIVE_TIER and not is_archive_directory_name(args.repo_id, args.name):
@@ -1162,6 +1172,7 @@ def build_parser() -> argparse.ArgumentParser:
     put.add_argument("--name", required=True, help="artifact_name path segment")
     put.add_argument("--file", action="append", default=[], help="repeatable source file")
     put.add_argument("--object-name", default="", help="override object suffix for a single --file")
+    put.add_argument("--terminal-path", default="", help="gate terminal JSON for latest ledger eligibility")
     put.add_argument("--monotonic-ledger-latest", action="store_true", help="conditionally update an inheritable latest ledger")
     put.set_defaults(func=cmd_put)
 

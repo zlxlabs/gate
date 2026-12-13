@@ -3610,6 +3610,7 @@ jobs:
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
             --monotonic-ledger-latest \
+            --terminal-path "${{ runner.temp }}/gate-terminal/gate-terminal.json" \
             --file "$LEDGER_PATH" 2>&1)"; then
             reason=$(printf '%s' "$out" | python3 "${SILO_STORE%/*}/archive_failure_reason.py" || true)
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=review-ledger-latest key=d30/${{ github.repository_id }}/$ARTIFACT_NAME reason=${reason:-unclassified}"
