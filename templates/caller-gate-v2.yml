@@ -102,10 +102,6 @@ jobs:
       # review_exempt_paths is an optional multiline string (docs/**, memory/**).
       # Do not default any exempt paths here; undeclared callers stay identical.
     secrets:
-      # Public repos MUST pass this as a repo SECRET (fork PR runs cannot read
-      # secrets); private repos may omit it and rely on the same-name repo
-      # VARIABLE fallback inside gate-v2.yml's notify job instead.
-      FEISHU_CI_WEBHOOK: ${{ secrets.FEISHU_CI_WEBHOOK }}
       # Silo 对象存储凭据。公开仓应配置专属仓级密钥；私有仓可按同名映射
       # 组织现有密钥。漏配会使 artifact 传输失败（SILO_ACCESS_KEY 未传入）。
       SILO_ACCESS_KEY: ${{ secrets.SILO_ACCESS_KEY }}

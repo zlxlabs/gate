@@ -31,7 +31,6 @@ jobs:
     secrets:
       SILO_ACCESS_KEY: ${{ secrets.SILO_ACCESS_KEY }}
       SILO_SECRET_KEY: ${{ secrets.SILO_SECRET_KEY }}
-      FEISHU_CI_WEBHOOK: ${{ secrets.FEISHU_CI_WEBHOOK }}   # 公开仓必须 secret;私有仓可用同名 variable 兜底
 ```
 
 ### 仓库自有质量入口（推荐）
@@ -151,7 +150,7 @@ caller 模板，分别调用 Required Gate 与 Shadow Calibration。两个 workf
 advisory-event / convergence-receipt / gate-terminal / status-panel-delivery /
 codex-review-ledger）改走 Silo bucket `ci-artifacts`，不再上传 GitHub Actions
 artifact。Caller 必须透传两个 org 级 secret（`workflow_call.secrets` 声明为
-`required: false`，与 `FEISHU_CI_WEBHOOK` 同模式）：
+`required: false`）：
 
 - `SILO_ACCESS_KEY`
 - `SILO_SECRET_KEY`

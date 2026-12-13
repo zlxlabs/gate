@@ -33,9 +33,7 @@ self-hosted-runner:
 
 # null (not an empty array) leaves configuration-variable ("vars.*") checking
 # disabled — this repo does not maintain an explicit `vars.*` allowlist anywhere, and an
-# empty array here would make actionlint reject EVERY `vars.*` reference (e.g.
-# gate-v2.yml's `vars.FEISHU_CI_WEBHOOK`/`vars.FEISHU_CI_TITLE_PREFIX` fallback) as
-# undefined.
+# empty array here would make actionlint reject EVERY `vars.*` reference as undefined.
 config-variables: null
 
 # Precise, path-scoped, per-message ignores — NOT a blanket rule relaxation anywhere
