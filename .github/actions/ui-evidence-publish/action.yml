@@ -22,6 +22,9 @@ inputs:
   evidence-base-url:
     description: "证据服务器 base URL(如 https://host:8443),无默认值,由 caller 显式传入;缺省时评论步骤会在任何 API 请求前失败。"
     required: true
+  expected-author-login:
+    description: "粘性评论预期作者的登录名;使用自定义 token 时应与其身份一致。"
+    default: "github-actions[bot]"
   github-token:
     description: "发 PR 评论用的 token,默认 github.token(需 caller 授予 pull-requests: write)。"
     default: ${{ github.token }}
@@ -35,6 +38,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        EXPECTED_AUTHOR_LOGIN: ${{ inputs.expected-author-login }}
         GITHUB_REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         E2E_STATUS: ${{ inputs.e2e-status }}

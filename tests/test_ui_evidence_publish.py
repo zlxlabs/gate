@@ -47,7 +47,7 @@ def _manifest() -> dict:
 
 
 def _run(tmp_path: Path, *, status="success", subject="UI", url=BASE_URL,
-         page1="[]", page2="[]", fail=None, sha=FULL_SHA):
+         page1="[]", page2="[]", fail=None, sha=FULL_SHA, author=None):
     fakebin = tmp_path / "fakebin"
     fakebin.mkdir(exist_ok=True)
     gh = fakebin / "gh"
@@ -69,6 +69,8 @@ def _run(tmp_path: Path, *, status="success", subject="UI", url=BASE_URL,
         "HEAD_SHA": sha,
         "FAKE_GH_DIR": str(rec),
     }
+    if author is not None:
+        env["EXPECTED_AUTHOR_LOGIN"] = author
     if url is not None:
         env["EVIDENCE_BASE_URL"] = url
     if fail:
@@ -108,6 +110,7 @@ def test_action_manifest_contract():
         assert inputs[name].get("required") is True, name
         assert "default" not in inputs[name], f"{name} 必须无默认（显式传参）"
     assert inputs["subject"].get("default") == "UI"
+    assert inputs["expected-author-login"].get("default") == "github-actions[bot]"
     assert inputs["github-token"].get("default") == "${{ github.token }}"
     for name, spec in inputs.items():
         assert "${{" not in spec.get("description", ""), f"input {name} 描述含会被 GitHub 求值的表达式"
@@ -120,6 +123,7 @@ def test_action_manifest_contract():
     assert "sticky-comment.sh" in step["run"]
     assert step["env"] == {
         "GH_TOKEN": "${{ inputs.github-token }}",
+        "EXPECTED_AUTHOR_LOGIN": "${{ inputs.expected-author-login }}",
         "GITHUB_REPOSITORY": "${{ github.repository }}",
         "PR_NUMBER": "${{ github.event.pull_request.number }}",
         "E2E_STATUS": "${{ inputs.e2e-status }}",
@@ -144,12 +148,12 @@ def test_paginated_merge_patches_first_matching_id(tmp_path):
     """不变量 2：两页流合并，重复 marker 只取首个 id 单值 PATCH，不 POST。"""
     marker = "<!-- ui-evidence-bot:UI -->"
     page1 = json.dumps([
-        {"id": 11, "body": "<!-- ui-evidence-bot:Reader --> 其他界面"},
-        {"id": 42, "body": f"{marker}\n### 旧版本评论"},
+        {"id": 11, "user": {"login": "github-actions[bot]"}, "body": "<!-- ui-evidence-bot:Reader --> 其他界面"},
+        {"id": 42, "user": {"login": "github-actions[bot]"}, "body": f"{marker}\n### 旧版本评论"},
     ], ensure_ascii=False)
     page2 = json.dumps([
-        {"id": 87, "body": f"{marker} 第二页重复 marker"},
-        {"id": 99, "body": "普通评论"},
+        {"id": 87, "user": {"login": "github-actions[bot]"}, "body": f"{marker} 第二页重复 marker"},
+        {"id": 99, "user": {"login": "human"}, "body": "普通评论"},
     ], ensure_ascii=False)
     proc, rec = _run(tmp_path, page1=page1, page2=page2)
     assert proc.returncode == 0, proc.stderr
@@ -166,8 +170,37 @@ def test_paginated_merge_patches_first_matching_id(tmp_path):
     assert not any(b"POST" in c for c in calls), "已有评论不应 POST"
 
 
+@pytest.mark.parametrize("login,body", [
+    ("human", "<!-- ui-evidence-bot:UI --> human"),
+    ("human", "引用 <!-- ui-evidence-bot:UI -->"),
+    ("github-actions[bot]", "引用 <!-- ui-evidence-bot:UI -->"),
+])
+def test_untrusted_or_nonprefix_comment_creates(tmp_path, login, body):
+    page = json.dumps([{"id": 12, "user": {"login": login}, "body": body}])
+    proc, rec = _run(tmp_path, page1=page)
+    assert proc.returncode == 0, proc.stderr
+    calls = _calls(rec)
+    assert calls[0][:3] == [b"api", b"--paginate", f"repos/{REPO}/issues/7/comments".encode()]
+    assert calls[1][:4] == [b"api", b"--method", b"POST", f"repos/{REPO}/issues/7/comments".encode()]
+    assert len(calls) == 2 and not any(b"PATCH" in c for c in calls)
+
+
+@pytest.mark.parametrize("author", [None, "custom-bot"])
+def test_paginated_trusted_author_prefix_patches(tmp_path, author):
+    marker = "<!-- ui-evidence-bot:UI -->"
+    login = author or "github-actions[bot]"
+    page1 = json.dumps([{"id": 12, "user": {"login": "human"}, "body": marker}])
+    page2 = json.dumps([{"id": 88, "user": {"login": login}, "body": marker + " old"}])
+    proc, rec = _run(tmp_path, page1=page1, page2=page2, author=author)
+    assert proc.returncode == 0, proc.stderr
+    calls = _calls(rec)
+    assert calls[0][:3] == [b"api", b"--paginate", f"repos/{REPO}/issues/7/comments".encode()]
+    assert calls[1][:4] == [b"api", b"--method", b"PATCH", f"repos/{REPO}/issues/comments/88".encode()]
+    assert len(calls) == 2 and not any(b"POST" in c for c in calls)
+
+
 def test_creates_comment_when_no_marker_on_any_page(tmp_path):
-    proc, rec = _run(tmp_path, page1=json.dumps([{"id": 11, "body": "普通评论"}]),
+    proc, rec = _run(tmp_path, page1=json.dumps([{"id": 11, "user": {"login": "human"}, "body": "普通评论"}]),
                      page2=json.dumps([]))
     assert proc.returncode == 0, proc.stderr
     posts = [c for c in _calls(rec) if b"POST" in c]
@@ -200,7 +233,7 @@ def test_subject_with_quotes_and_backslash_reaches_marker(tmp_path):
     subject = 'He said "hi" \\ back'
     marker = f"<!-- ui-evidence-bot:{subject} -->"
     proc, rec = _run(tmp_path, subject=subject,
-                     page1=json.dumps([{"id": 5, "body": f"{marker} 旧"}]), page2="[]")
+                     page1=json.dumps([{"id": 5, "user": {"login": "github-actions[bot]"}, "body": f"{marker} 旧"}]), page2="[]")
     assert proc.returncode == 0, proc.stderr
     patches = [c for c in _calls(rec) if b"PATCH" in c]
     assert len(patches) == 1
@@ -219,7 +252,7 @@ def test_trailing_slash_in_base_url_does_not_double_slash(tmp_path):
 @pytest.mark.parametrize("fail", ["get", "patch", "post"])
 def test_api_error_exits_nonzero_without_success_output(tmp_path, fail):
     """不变量 2 后半：API 错误非零上抛，且不输出成功字样。"""
-    page1 = json.dumps([{"id": 42, "body": "<!-- ui-evidence-bot:UI --> 旧"}])
+    page1 = json.dumps([{"id": 42, "user": {"login": "github-actions[bot]"}, "body": "<!-- ui-evidence-bot:UI --> 旧"}])
     proc, rec = _run(tmp_path, page1=page1, page2="[]", fail=fail)
     assert proc.returncode != 0, f"fail={fail} 却退出 0"
     assert "updated comment" not in proc.stdout and "created comment" not in proc.stdout
@@ -229,7 +262,7 @@ def test_post_api_error_without_marker_exits_nonzero(tmp_path):
     """无 marker 夹具时实际走 GET→POST；POST 失败须非零上抛且错误可见，不得误走 PATCH。"""
     proc, rec = _run(
         tmp_path,
-        page1=json.dumps([{"id": 11, "body": "普通评论"}]),
+        page1=json.dumps([{"id": 11, "user": {"login": "human"}, "body": "普通评论"}]),
         page2="[]",
         fail="post",
     )
