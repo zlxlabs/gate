@@ -1805,6 +1805,30 @@ jobs:
             fi
           fi
 
+      # gate-silo-region: bookkeeping
+      - name: Resolve Silo hostname via MagicDNS
+        # DNS preparation for the bookkeeping uploads below; the verdict channel
+        # (job outputs) does not depend on Silo reachability, so a failure here
+        # must not fail the primary job — the uploads degrade to deferred rows.
+        if: always()
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          }
+          SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
+          if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          fi
+          if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
+          elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
+          else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
+          fi
+
+      # gate-silo-region: verdict
       - name: Materialize previous audit for same-head reuse
         if: ${{ env.REVIEW_SAME_HEAD_REUSE == 'true' }}
         env:
@@ -1818,11 +1842,7 @@ jobs:
           prefix="primary-audit-v2-${REPOSITORY_ID}-${HEAD_SHA}-${prev_run}"
           dest="${RUNNER_TEMP}/same-head-reuse-audit"
           mkdir -p "$dest"
-          # Direct silo_store call (silo_exec is the same invocation minus cd):
-          # the inject step above already resolved MagicDNS and /etc/hosts
-          # before followup_round could decide reuse, so this transfer is
-          # after that resolution by construction.
-          python3 "$SILO_STORE" get --prefix "d14/${REPOSITORY_ID}/${prefix}" --dest "$dest"
+          "$SILO_EXEC" get --prefix "d14/${REPOSITORY_ID}/${prefix}" --dest "$dest"
           python3 - "$dest" "${RUNNER_TEMP}/primary-review-audit.json" "$HEAD_SHA" "$RUN_ID" "$RUN_ATTEMPT" <<'PY'
           import json, sys
           from pathlib import Path
@@ -2077,29 +2097,6 @@ jobs:
           set -euo pipefail
           bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
           python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
-
-      # gate-silo-region: bookkeeping
-      - name: Resolve Silo hostname via MagicDNS
-        # DNS preparation for the bookkeeping uploads below; the verdict channel
-        # (job outputs) does not depend on Silo reachability, so a failure here
-        # must not fail the primary job — the uploads degrade to deferred rows.
-        if: always()
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
-            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
-            exit 1
-          }
-          SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
-          if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
-            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
-            exit 1
-          fi
-          if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
-          elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
-          else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
-          fi
 
       # gate-silo-region: verdict
       - name: Publish canonical primary audit to job output
