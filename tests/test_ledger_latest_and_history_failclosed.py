@@ -167,6 +167,11 @@ def test_history_failure_keeps_latest_then_recovery_reads_it(tmp_path, monkeypat
                      "--run-id", "11", "--run-attempt", "1", "--previous-json", str(output)]) == 0
     previous = json.loads(output.read_bytes())
     assert previous["available"] is True and previous["findings"]
+    monkeypatch.setattr(AGG, "_silo_cli", lambda argv, timeout: subprocess.CompletedProcess(argv, 1, "", "read failed"))
+    assert AGG.main(["--render-previous-context", "--repository-id", "123", "--pr-number", "7",
+                     "--run-id", "11", "--run-attempt", "1", "--previous-json", str(output)]) == 0
+    assert json.loads(output.read_bytes())["detail"] == "silo-ledger-unreadable:RuntimeError"
+    monkeypatch.setattr(AGG, "_silo_cli", get_object)
     for detail in ("inject-step-failed", "silo-ledger-latest-absent", "silo-ledger-unreadable:RuntimeError"):
         work = tmp_path / detail
         work.mkdir()
@@ -289,3 +294,20 @@ def test_restored_history_blocks_until_anchor_changes_and_latest_advances(tmp_pa
         assert client.data == path.read_bytes()
         if not blocked:
             assert entry["finding_relation"]["open_findings"] == []
+
+
+def test_unreviewed_rounds_keep_per_run_ledger_without_replacing_latest(tmp_path):
+    from test_review_ledger import _module
+
+    client = MemoryS3()
+    first = ledger(10)
+    silo_store._put_monotonic_ledger_latest(client, "bucket", "key", first, "123")
+    draft = _module().build_entry(repository="zlxlabs/app", pr_number=7, run_id=13, run_attempt=1,
+                                  head_sha="head", preflight={}, audit=None)
+    for run, raw in ((11, ledger(11, verdict="waived")), (12, ledger(12, verdict="not_expected")),
+                     (13, (json.dumps(draft) + "\n").encode())):
+        path = tmp_path / f"round-{run}.jsonl"
+        path.write_bytes(raw)
+        assert json.loads(path.read_bytes())["run_id"] == run
+        silo_store._put_monotonic_ledger_latest(client, "bucket", "key", path.read_bytes(), "123")
+        assert client.data == first
