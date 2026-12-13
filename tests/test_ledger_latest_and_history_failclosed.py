@@ -70,9 +70,10 @@ def test_latest_cas_conflict_never_rolls_back(capsys):
     silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(10), "123")
     concurrent = ledger(12)
     client.conflict = concurrent
-    silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(11), "123")
+    import pytest
+    with pytest.raises(S3Error):
+        silo_store._put_monotonic_ledger_latest(client, "bucket", "key", ledger(11), "123")
     assert client.data == concurrent
-    assert "reason=stale_run" in capsys.readouterr().out
 
 
 def test_corrupt_latest_and_input_are_never_overwritten():

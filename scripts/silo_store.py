@@ -835,33 +835,26 @@ def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes, 
         print("GATE-LEDGER-LATEST-SKIPPED reason=unverified_history")
         return
     new = (int(entry["run_id"]), int(entry["run_attempt"]))
-    for _ in range(5):
-        try:
-            existing = client.get_object(Bucket=bucket, Key=key)
-        except Exception as err:
-            response = getattr(err, "response", {})
-            code = response.get("Error", {}).get("Code")
-            if code not in {"NoSuchKey", "404"} and getattr(err, "status", None) != 404:
-                raise
-            condition = {"IfNoneMatch": "*"}
-        else:
-            old = json.loads(_body_bytes(existing["Body"]).splitlines()[0])
-            if not isinstance(old, dict) or any(type(old.get(field)) is not int for field in ("run_id", "run_attempt")):
-                raise ValueError("existing latest ledger requires integer run_id and run_attempt")
-            if new <= (old["run_id"], old["run_attempt"]):
-                print("GATE-LEDGER-LATEST-SKIPPED reason=stale_run")
-                return
-            if not existing.get("ETag"):
-                raise ValueError("latest ledger missing ETag")
-            condition = {"IfMatch": existing["ETag"]}
-        try:
-            client.put_object(Bucket=bucket, Key=key, Body=payload, **condition)
-            print(key)
+    try:
+        existing = client.get_object(Bucket=bucket, Key=key)
+    except Exception as err:
+        response = getattr(err, "response", {})
+        code = response.get("Error", {}).get("Code")
+        if code not in {"NoSuchKey", "404"} and getattr(err, "status", None) != 404:
+            raise
+        condition = {"IfNoneMatch": "*"}
+    else:
+        old = json.loads(_body_bytes(existing["Body"]).splitlines()[0])
+        if not isinstance(old, dict) or any(type(old.get(field)) is not int for field in ("run_id", "run_attempt")):
+            raise ValueError("existing latest ledger requires integer run_id and run_attempt")
+        if new <= (old["run_id"], old["run_attempt"]):
+            print("GATE-LEDGER-LATEST-SKIPPED reason=stale_run")
             return
-        except Exception as err:
-            if not _is_precondition_failed(err):
-                raise
-    raise RuntimeError("latest ledger CAS contention")
+        if not existing.get("ETag"):
+            raise ValueError("latest ledger missing ETag")
+        condition = {"IfMatch": existing["ETag"]}
+    client.put_object(Bucket=bucket, Key=key, Body=payload, **condition)
+    print(key)
 
 
 def _is_precondition_failed(err: Exception) -> bool:
