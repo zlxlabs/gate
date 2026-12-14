@@ -264,6 +264,10 @@ def consume_arbiter_release(
             continue
         finding_id = decision.get("finding_id")
         matches = index.get(finding_id) if isinstance(finding_id, str) else None
+        # The audit payload is untrusted shape: a non-string category (e.g. a
+        # list/dict) is unhashable and would crash the frozenset lookup, so
+        # the isinstance guard must run first and fail closed.
+        category = matches[0].get("category") if matches else None
         reason = None
         if not isinstance(finding_id, str) or not finding_id:
             reason = "finding_id_invalid"
@@ -273,7 +277,7 @@ def consume_arbiter_release(
             reason = "finding_not_in_audit"
         elif len(matches) != 1:
             reason = "finding_id_not_unique"
-        elif matches[0].get("category") in _OWNER_PROTECTED_CATEGORIES:
+        elif not isinstance(category, str) or category in _OWNER_PROTECTED_CATEGORIES:
             reason = "owner_protected_category"
         elif matches[0].get("gate_action") not in _releasable_gate_actions(tier):
             reason = "not_must_respond"

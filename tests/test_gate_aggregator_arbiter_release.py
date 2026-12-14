@@ -285,6 +285,15 @@ def test_owner_protected_categories_never_release_on_any_tier(tier, category, ga
     assert "p1" in outcome.disposition_audit.remaining_p1_ids
 
 
+def test_non_string_category_rejects_instead_of_crashing():
+    """An unhashable (list) category must fail closed, not raise TypeError
+    out of consume_arbiter_release; the companion finding still releases."""
+    audit = _audit(_finding("p1", gate_action="block", category=["security"]), _finding("p2"))
+    consumed = _release(audit, _bound_record(audit, _overturn("p1"), _overturn("p2")), tier="saas")
+    assert [item["finding_id"] for item in consumed["released"]] == ["p2"]
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "owner_protected_category"}]
+
+
 def test_block_release_still_demands_the_full_evidence_gate():
     """Widening the gate_action set must not loosen any other binding check."""
     audit = _audit(_finding("p1", gate_action="block"))
