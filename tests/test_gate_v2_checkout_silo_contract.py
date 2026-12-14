@@ -194,7 +194,10 @@ def test_every_workflow_sha_checkout_names_a_workspace_subdirectory():
     assert helper_sites, "no workflow_sha checkout call sites found"
     assert len(helper_sites) + len(mirror_sites) >= 10, f"call sites disappeared: {helper_sites}"
     disposition = [site for site in helper_sites if site[0] == "gate-v2-disposition.yml"]
-    assert [site[1:] for site in disposition] == [("control", "Checkout disposition producer")]
+    assert [site[1:] for site in disposition] == [
+        ("rebut-arbitrate", "Checkout rebut producer tools"),
+        ("control", "Checkout disposition producer"),
+    ]
 def test_classify_listing_failure_does_not_output_false(tmp_path):
     raw, _ = _load_workflow()
     step = next(s for s in raw["jobs"][CLASSIFY_JOB_ID]["steps"] if s.get("id") == "classify")
