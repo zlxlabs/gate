@@ -285,6 +285,8 @@ def rebut_eligibility_reason(audit: Any, finding: Any) -> str | None:
         return "owner_protected_category"
     if _is_security_redline(finding):
         return "security_redline"
+    if finding.get("trigger_kind") != "inferred":
+        return "trigger_kind_not_inferred"
     return None
 
 
@@ -358,10 +360,17 @@ def rebut_evidence_reason(evidence: Any) -> str | None:
         or any(char not in "0123456789abcdef" for char in digest)
     ):
         return "rebut_evidence_digest_invalid"
-    for field in ("producer_family", "arbiter_family"):
-        value = evidence.get(field)
-        if not isinstance(value, str) or not value.strip():
-            return "rebut_evidence_family_invalid"
+    producer_family = evidence.get("producer_family")
+    arbiter_family = evidence.get("arbiter_family")
+    if (
+        not isinstance(producer_family, str)
+        or not producer_family.strip()
+        or not isinstance(arbiter_family, str)
+        or not arbiter_family.strip()
+    ):
+        return "rebut_evidence_family_invalid"
+    if producer_family.strip().casefold() == arbiter_family.strip().casefold():
+        return "rebut_evidence_same_family"
     check_ids = evidence.get("evidence_check_ids")
     if (
         not isinstance(check_ids, list)

@@ -1007,6 +1007,8 @@ def test_rebut_receipt_turns_evaluate_green_for_matrix_audit():
         ({"arbiter_audit_digest": "A" * 64}, "rebut_evidence_digest_invalid"),
         ({"producer_family": ""}, "rebut_evidence_family_invalid"),
         ({"arbiter_family": "  "}, "rebut_evidence_family_invalid"),
+        ({"producer_family": "family-same", "arbiter_family": "family-same"}, "rebut_evidence_same_family"),
+        ({"producer_family": " OpenAI ", "arbiter_family": "openai"}, "rebut_evidence_same_family"),
         ({"decision": "uphold"}, "rebut_evidence_not_overturn"),
         ({"kind": "literal_grep"}, "rebut_evidence_kind_invalid"),
         ({"citations": []}, "rebut_citations_invalid"),
@@ -1062,3 +1064,20 @@ def test_rebut_receipt_rejected_for_measured_trigger():
     assert (status.valid, status.active, status.reason_code) == (
         False, False, "finding_trigger_not_inferred",
     )
+
+
+def test_rebut_same_family_receipt_keeps_evaluate_red():
+    finding = _finding("p1", line=12, gate_action="must_respond")
+    audit = _matrix_audit([finding])
+    receipt = _rebut_receipt(
+        _scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit),
+        finding_id="p1", finding=finding,
+        evidence=_rebut_evidence(producer_family=" OpenAI ", arbiter_family="openai"),
+    )
+    outcome = _evaluate_failing_primary(
+        audit,
+        audit_digest=CONV.canonical_audit_digest(audit),
+        waiver_receipts=(receipt,),
+    )
+    assert outcome.disposition_audit.remaining_p1_ids == ("p1",)
+    assert outcome.gate_result == "fail"

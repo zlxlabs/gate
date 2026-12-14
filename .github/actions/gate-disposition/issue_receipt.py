@@ -551,8 +551,6 @@ def _receipt_fields(args: argparse.Namespace, envelope: dict[str, Any]) -> dict[
             shape_reason = _GATE_ACTION.rebuttal_shape_reason(rebuttal, finding_id)
             if shape_reason is not None:
                 raise ValueError(f"REBUT_INPUT_INVALID:{shape_reason}")
-        if matching.get("trigger_kind") != "inferred":
-            raise ValueError("rebut_requires_inferred_trigger")
         eligibility_reason = _GATE_ACTION.rebut_eligibility_reason(audit, matching)
         if eligibility_reason is not None:
             raise ValueError(f"REBUT_NOT_ELIGIBLE:{eligibility_reason}")

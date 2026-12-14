@@ -505,11 +505,11 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
-  # rebut 仲裁: 独立 job(无 environment)先做形状/资格前置与防重掷检查, 再在
-  # review 槽调跨家族 review-arbiter --author-replies。overturn 且证据门通过才把
-  # rebut_arbiter 证据以 Silo d30 工件交给 control_job签发 v3 回执; 非 overturn
-  # 以 REBUT_NOT_OVERTURNED typed 失败终态, 不签发。防重掷记录
-  # gate-rebut-attempt-v1 与回执同 tier(d30)、immutable put, 检查在调模型之前。
+  # rebut 仲裁: 独立 job(无 environment)先做形状/资格前置与防重掷检查, 调模型前以
+  # Silo d30 immutable put 原子占位(rebut-attempt.json), 再在 review 槽调跨家族
+  # review-arbiter --author-replies 并将裁决回写为独立不可变结果(rebut-result.json)。
+  # 仅跨家族 overturn 且证据门通过才把 rebut_arbiter 证据以 Silo d30 工件交给
+  # control job 签发 v3 回执; 非 overturn 以 REBUT_NOT_OVERTURNED typed 失败终态, 不签发。
   rebut-arbitrate:
     needs: replay-plan
     if: ${{ !cancelled() && needs.replay-plan.result == 'success' && needs.replay-plan.outputs.rebut == 'true' }}
@@ -748,7 +748,17 @@ jobs:
           tombstone_rc=$?
           set -e
           if [ "$tombstone_rc" -eq 0 ]; then
-            prior_decision="$(jq -r '.decision // "unknown"' "$dest" 2>/dev/null || echo unknown)"
+            result_dest="$RUNNER_TEMP/rebut-result-existing.json"
+            rm -f "$result_dest"
+            set +e
+            "$SILO_EXEC" get --key "d30/${GITHUB_REPOSITORY_ID}/${attempt_name}/rebut-result.json" --dest "$result_dest"
+            result_rc=$?
+            set -e
+            if [ "$result_rc" -eq 0 ]; then
+              prior_decision="$(jq -r '.decision // "reserved"' "$result_dest" 2>/dev/null || echo reserved)"
+            else
+              prior_decision="$(jq -r '.decision // .status // "reserved"' "$dest" 2>/dev/null || echo reserved)"
+            fi
             echo "::error::REBUT_ALREADY_ATTEMPTED:${prior_decision}" >&2
             exit 1
           fi
@@ -770,14 +780,17 @@ jobs:
         working-directory: rebut-worktree
         env:
           GATE_SOURCE_PATH: ${{ github.workspace }}/_gate-rebut-src/scripts/gate_source.py
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cat > "${RUNNER_TEMP}/rebut_scope.py" <<'PY'
+          import base64
           import importlib.util
           import json
           import os
           import subprocess
           import sys
+          import urllib.parse
           from pathlib import Path
 
           spec = importlib.util.spec_from_file_location("gate_source_rebut", os.environ["GATE_SOURCE_PATH"])
@@ -801,11 +814,29 @@ jobs:
               gate_source.ensure_commits(repo, repository, head, merge_base_sha)
               gate_source.ensure_commits(repo, repository, base, merge_base_sha)
           else:
-              for sha in (head, base, merge_base_sha):
-                  if not present(sha):
-                      subprocess.run(
-                          ["git", "fetch", "--no-tags", "--depth=1", "origin", sha],
-                          cwd=repo, check=True)
+              missing = [sha for sha in (head, base, merge_base_sha) if not present(sha)]
+              if missing:
+                  origin_url = subprocess.run(
+                      ["git", "remote", "get-url", "origin"], cwd=repo,
+                      text=True, capture_output=True, check=True,
+                  ).stdout.strip()
+                  fetch_env = os.environ.copy()
+                  fetch_env["GIT_TERMINAL_PROMPT"] = "0"
+                  if origin_url.startswith(("https://", "http://")):
+                      token = fetch_env.get("GH_TOKEN", "")
+                      if not token:
+                          raise SystemExit("REBUT_SCOPE_PREPARE_FAILED missing_gh_token")
+                      parsed = urllib.parse.urlsplit(origin_url)
+                      origin_base = f"{parsed.scheme}://{parsed.netloc}/"
+                      auth = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
+                      fetch_env["GIT_CONFIG_COUNT"] = "1"
+                      fetch_env["GIT_CONFIG_KEY_0"] = f"http.{origin_base}.extraheader"
+                      fetch_env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
+                  for sha in missing:
+                      if not present(sha):
+                          subprocess.run(
+                              ["git", "fetch", "--no-tags", "--depth=1", "origin", sha],
+                              cwd=repo, env=fetch_env, check=True)
           for sha in (head, base, merge_base_sha):
               if not present(sha):
                   raise SystemExit("REBUT_SCOPE_PREPARE_FAILED sha=" + sha)
@@ -819,6 +850,56 @@ jobs:
           PY
           if ! python3 "${RUNNER_TEMP}/rebut_scope.py"; then
             echo "::error::REBUT_SCOPE_PREPARE_FAILED" >&2
+            exit 1
+          fi
+
+      - name: Reserve rebut attempt tombstone
+        env:
+          ATTEMPT_NAME: ${{ steps.tombstone_check.outputs.attempt_name }}
+          FINDING_ID_INPUT: ${{ inputs.finding_id }}
+          FINDING_KEY: ${{ steps.eligibility.outputs.finding_key }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test -n "$ATTEMPT_NAME"
+          claim_dir="$RUNNER_TEMP/rebut-attempt-claim"
+          rm -rf "$claim_dir"
+          mkdir -p "$claim_dir"
+          python3 - "$claim_dir/rebut-attempt.json" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          Path(sys.argv[1]).write_text(json.dumps({
+              "schema": "gate-rebut-attempt/v1",
+              "attempt_name": os.environ["ATTEMPT_NAME"],
+              "head_sha": os.environ["CURRENT_HEAD_SHA"],
+              "finding_id": os.environ["FINDING_ID_INPUT"],
+              "finding_key": os.environ["FINDING_KEY"],
+              "run_id": os.environ["RUN_ID"],
+              "run_attempt": os.environ["RUN_ATTEMPT"],
+              "status": "reserved",
+          }, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          PY
+          reserve_err="$RUNNER_TEMP/rebut-reserve.stderr"
+          set +e
+          "$SILO_EXEC" put-dir \
+            --tier d30 \
+            --repo-id "$GITHUB_REPOSITORY_ID" \
+            --name "$ATTEMPT_NAME" \
+            --dir "$claim_dir" \
+            --immutable-receipt 2>"$reserve_err"
+          reserve_rc=$?
+          set -e
+          if [ "$reserve_rc" -ne 0 ]; then
+            cat "$reserve_err" >&2
+            if grep -q "immutable artifact conflict" "$reserve_err"; then
+              echo "::error::REBUT_ALREADY_ATTEMPTED:concurrent" >&2
+            else
+              echo "::error::REBUT_ATTEMPT_RESERVE_FAILED rc=${reserve_rc} name=${ATTEMPT_NAME}" >&2
+            fi
             exit 1
           fi
 
@@ -924,7 +1005,11 @@ jobs:
                       for check in record_entry.get("checks") or []:
                           if isinstance(check, dict) and check.get("status") == "ok" and int(check.get("output_bytes") or 0) > 0:
                               own_ok.add(check.get("id"))
-                  families_ok = bool(str(row.get("producer_family") or "").strip()) and bool(str(row.get("arbiter_family") or "").strip())
+                  producer_family = row.get("producer_family")
+                  arbiter_family = row.get("arbiter_family")
+                  producer_norm = producer_family.strip().casefold() if isinstance(producer_family, str) else ""
+                  arbiter_norm = arbiter_family.strip().casefold() if isinstance(arbiter_family, str) else ""
+                  families_ok = bool(producer_norm) and bool(arbiter_norm) and producer_norm != arbiter_norm
                   if check_ids and families_ok and any(cid in own_ok for cid in check_ids):
                       decision = "overturn"
                       rebuttal = json.loads(os.environ.get("REBUTTAL_JSON", "{}"))
@@ -932,8 +1017,8 @@ jobs:
                           "kind": "rebut_arbiter",
                           "decision": "overturn",
                           "arbiter_audit_digest": arbiter_digest,
-                          "producer_family": row.get("producer_family"),
-                          "arbiter_family": row.get("arbiter_family"),
+                          "producer_family": producer_family,
+                          "arbiter_family": arbiter_family,
                           "evidence_check_ids": list(check_ids),
                           "citations": rebuttal.get("citations") or [],
                       }
@@ -949,10 +1034,10 @@ jobs:
                   json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
                   encoding="utf-8",
               )
-          attempt_dir = temp_root / "rebut-attempt"
-          attempt_dir.mkdir(parents=True, exist_ok=True)
-          (attempt_dir / "rebut-attempt.json").write_text(json.dumps({
-              "schema": "gate-rebut-attempt/v1",
+          result_dir = temp_root / "rebut-result"
+          result_dir.mkdir(parents=True, exist_ok=True)
+          (result_dir / "rebut-result.json").write_text(json.dumps({
+              "schema": "gate-rebut-attempt-result/v1",
               "attempt_name": os.environ.get("ATTEMPT_NAME", ""),
               "head_sha": os.environ["CURRENT_HEAD_SHA"],
               "finding_id": finding_id,
@@ -961,13 +1046,13 @@ jobs:
               "arbiter_audit_digest": arbiter_digest,
           }, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
           emit("decision", decision)
-          emit("tombstone_ready", "true")
+          emit("result_ready", "true")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write("\n".join(out_lines) + "\n")
           PY
 
-      - name: Record rebut attempt tombstone
-        if: steps.extract.outputs.tombstone_ready == 'true'
+      - name: Record rebut attempt outcome
+        if: steps.extract.outputs.result_ready == 'true'
         env:
           ATTEMPT_NAME: ${{ steps.tombstone_check.outputs.attempt_name }}
         run: |
@@ -977,7 +1062,7 @@ jobs:
             --tier d30 \
             --repo-id "$GITHUB_REPOSITORY_ID" \
             --name "$ATTEMPT_NAME" \
-            --dir "$RUNNER_TEMP/rebut-attempt" \
+            --dir "$RUNNER_TEMP/rebut-result" \
             --immutable-receipt
 
       - name: Fail rebut when not overturned
