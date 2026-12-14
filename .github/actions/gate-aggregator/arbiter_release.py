@@ -151,9 +151,12 @@ def _release_item(
 
 
 # Callers that omit ``tier`` stay on the strictest policy: only must_respond
-# overturns release. personal/internal may also release a block; saas stays
-# must_respond-only (locked 2026-12-12, gate-hub#3057).
-_BLOCK_RELEASE_TIERS = frozenset({"personal", "internal"})
+# overturns release. personal/internal may also release a block (gate-hub#3057);
+# saas joins them (user ruling 2026-12-14, gate-hub#3110: the most severe tier
+# releases on replayable evidence). Security / test_integrity findings never
+# release on any tier (owner-protected categories, gate-hub#3110).
+_BLOCK_RELEASE_TIERS = frozenset({"personal", "internal", "saas"})
+_OWNER_PROTECTED_CATEGORIES = frozenset({"security", "test_integrity"})
 
 # Producer-explicit release mode (gate-hub#3110): the enforce job's
 # author_source, published as the ``release_mode`` job output. The consumer
@@ -270,6 +273,8 @@ def consume_arbiter_release(
             reason = "finding_not_in_audit"
         elif len(matches) != 1:
             reason = "finding_id_not_unique"
+        elif matches[0].get("category") in _OWNER_PROTECTED_CATEGORIES:
+            reason = "owner_protected_category"
         elif matches[0].get("gate_action") not in _releasable_gate_actions(tier):
             reason = "not_must_respond"
         elif release_mode == "agent_comment" and (
