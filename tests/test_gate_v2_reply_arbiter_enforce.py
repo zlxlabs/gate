@@ -149,6 +149,9 @@ def test_enforce_budget_locks_two_legs_plus_reserve_and_gate_reads_the_output():
     assert "arbiter_exit == '0'" in publish["if"]
     assert job["outputs"]["release_b64"].endswith("outputs.release_b64 }}")
     assert job["outputs"]["release_attempt"].endswith("outputs.release_attempt }}")
+    assert job["outputs"]["release_mode"] == "${{ steps.publish-release-output.outputs.release_mode }}"
+    assert publish["env"]["AUTHOR_SOURCE"] == "${{ steps.enforce_legs.outputs.author_source }}"
+    assert 'echo "release_mode=${AUTHOR_SOURCE:-}"' in publish["run"]
     gate = _raw()["jobs"]["gate"]
     assert gate["needs"] == ["quality", "primary", "classify_pr_paths", JOB]
     aggregate = next(
@@ -160,7 +163,12 @@ def test_enforce_budget_locks_two_legs_plus_reserve_and_gate_reads_the_output():
     assert aggregate["env"]["ARBITER_RELEASE_ATTEMPT"] == (
         "${{ needs.reply_arbiter_enforce.outputs.release_attempt }}"
     )
+    assert aggregate["env"]["ARBITER_RELEASE_MODE"] == (
+        "${{ needs.reply_arbiter_enforce.outputs.release_mode }}"
+    )
     assert "--arbiter-release-b64" in aggregate["run"]
+    assert "--arbiter-release-attempt" in aggregate["run"]
+    assert '--arbiter-release-mode "$ARBITER_RELEASE_MODE"' in aggregate["run"]
     assert "--arbiter-release-switch" in aggregate["run"]
     # A skipped enforce (draft / fork / hosted / review-exempt all skip primary,
     # which skips this job) contributes an empty output; the gate still runs.
@@ -189,6 +197,7 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     summary = tmp_path / "summary.md"
     env = {
         "ARBITER_PATH": str(artifact),
+        "AUTHOR_SOURCE": "agent_comment",
         "MAX_PAYLOAD_CHARS": "120000",
         "GITHUB_OUTPUT": str(output),
         "GITHUB_STEP_SUMMARY": str(summary),
@@ -203,6 +212,7 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     decoded = gzip.decompress(base64.b64decode(published["release_b64"]))
     assert decoded == payload
     assert published["release_attempt"] == "3"
+    assert published["release_mode"] == "agent_comment"
 
     missing = tmp_path / "absent.json"
     output.write_text("", encoding="utf-8")
@@ -211,6 +221,48 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     assert result.returncode == 0, result.stderr
     assert output.read_text(encoding="utf-8") == ""
     assert "artifact_missing" in summary.read_text(encoding="utf-8")
+
+
+def test_independent_mode_release_is_published_on_arbiter_success(tmp_path):
+    """The publish gate keys on the arbiter leg only. Independent-verify mode
+    runs no author leg (author_exit empty), so requiring author_exit == '0'
+    here would publish nothing, ever, in that mode. Retained from #570;
+    extended to lock the explicit release_mode publication alongside it."""
+    publish = _step(_job(), "Publish arbiter release to job output")
+    assert publish["if"] == (
+        "always() && steps.enforce_preflight.outputs.status == 'ok'"
+        " && steps.enforce_legs.outputs.arbiter_exit == '0'"
+    )
+    assert "author_exit" not in publish["if"]
+    # End to end at the step boundary: the miss legs produce no author exit,
+    # yet the publish step still emits the arbiter bytes as release_b64 and
+    # the producer mode as release_mode.
+    outputs, calls, _env, _received = _run_legs(tmp_path, [_comment(
+        {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]},
+        association="CONTRIBUTOR")])
+    assert outputs["author_source"] == "independent_verify"
+    assert outputs["author_exit"] == ""
+    assert outputs["arbiter_exit"] == "0"
+    artifact = Path(outputs["arbiter_path"])
+    assert artifact.is_file()
+    output = tmp_path / "release_output"
+    output.write_text("", encoding="utf-8")
+    summary = tmp_path / "release_summary.md"
+    run = publish["run"].replace("${{ github.run_attempt }}", "3")
+    result = _bash(run, {
+        "ARBITER_PATH": str(artifact),
+        "AUTHOR_SOURCE": outputs["author_source"],
+        "MAX_PAYLOAD_CHARS": "120000",
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }, tmp_path)
+    assert result.returncode == 0, result.stderr
+    published = dict(
+        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
+    )
+    assert published["release_attempt"] == "3"
+    assert published["release_mode"] == "independent_verify"
+    assert gzip.decompress(base64.b64decode(published["release_b64"])) == artifact.read_bytes()
 
 
 def test_entry_failure_record_keeps_the_job_green(tmp_path):

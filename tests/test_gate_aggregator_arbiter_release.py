@@ -117,11 +117,12 @@ def _b64(record) -> str:
     return base64.b64encode(gzip.compress(raw)).decode("ascii")
 
 
-def _release(audit, record, *, switch="1", attempt="1", tier=None):
+def _release(audit, record, *, switch="1", attempt="1", tier=None, release_mode="agent_comment"):
     audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
     return AGG._RELEASE.consume_arbiter_release(
         payload_b64=_b64(record),
         release_attempt=attempt,
+        release_mode=release_mode,
         switch_state=switch,
         audit=audit,
         audit_bytes=audit_bytes,
@@ -212,7 +213,7 @@ def test_qualified_overturn_releases_one_must_respond_and_flips_green():
     assert consumed is not None and consumed["released_count"] == 1
     # The published bytes round-trip through the same gzip+base64 the job uses.
     again = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=_b64(record), release_attempt="1", switch_state="1",
+        payload_b64=_b64(record), release_attempt="1", release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
@@ -275,7 +276,9 @@ def test_block_release_still_demands_the_full_evidence_gate():
     audit = _audit(_finding("p1", gate_action="block"))
     record = _bound_record(audit, _overturn("p1"))
     record["decisions"][0].update(author_reply_digest="")
-    assert _release(audit, record, tier="internal") is None
+    consumed = _release(audit, record, tier="internal")
+    assert consumed is not None and consumed["released_count"] == 0
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "author_reply_digest_missing"}]
     record = _bound_record(audit, _overturn("p1"))
     record["decisions"][0].update(producer_family="")
     assert _release(audit, record, tier="internal") is None
@@ -296,7 +299,7 @@ def test_independent_mode_overturn_without_author_reply_digest_releases():
     audit = _audit()
     record = _independent(_bound_record(audit, _overturn()))
     assert "author_reply_digest" not in record["decisions"][0]
-    consumed = _release(audit, record)
+    consumed = _release(audit, record, release_mode="independent_verify")
     assert consumed is not None and consumed["released_count"] == 1
     assert consumed["released"][0]["author_reply_digest"] is None
     outcome = _evaluate(audit, consumed)
@@ -308,8 +311,8 @@ def test_independent_mode_overturn_without_author_reply_digest_releases():
 def test_independent_mode_non_overturn_decisions_do_not_release(decision):
     audit = _audit()
     record = _independent(_bound_record(audit, _overturn(decision=decision)))
-    assert _release(audit, record) is None
-    outcome = _evaluate(audit, _release(audit, record))
+    assert _release(audit, record, release_mode="independent_verify") is None
+    outcome = _evaluate(audit, _release(audit, record, release_mode="independent_verify"))
     assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
 
 
@@ -319,15 +322,91 @@ def test_independent_mode_still_demands_the_evidence_gate_and_block_policy():
     audit = _audit()
     record = _independent(_bound_record(audit, _overturn()))
     record["premise_checks"][0]["checks"][0].update(status="fail")
-    assert _release(audit, record) is None
+    assert _release(audit, record, release_mode="independent_verify") is None
     record = _independent(_bound_record(audit, _overturn()))
     record["premise_checks"][0]["checks"][0].update(output_bytes=0)
-    assert _release(audit, record) is None
+    assert _release(audit, record, release_mode="independent_verify") is None
     block_audit = _audit(_finding("p1", gate_action="block"))
     block_record = _independent(_bound_record(block_audit, _overturn("p1")))
     # No tier (strictest) and saas still refuse a block, digest or not.
-    assert _release(block_audit, block_record) is None
-    assert _release(block_audit, block_record, tier="saas") is None
+    assert _release(block_audit, block_record, release_mode="independent_verify") is None
+    assert _release(block_audit, block_record, tier="saas", release_mode="independent_verify") is None
+
+
+def test_release_mode_four_combinations_gate_on_the_producer_mode_not_contents():
+    """Mode x digest matrix (gate-hub#3110): the producer-declared mode, not
+    the decision contents, decides whether a digest is required or forbidden."""
+    audit = _audit()
+    # agent_comment + legal digest -> release (the pre-existing shape).
+    consumed = _release(audit, _bound_record(audit, _overturn()), release_mode="agent_comment")
+    assert consumed is not None and consumed["released_count"] == 1
+    # agent_comment + no digest -> author_reply_digest_missing, nothing released.
+    consumed = _release(
+        audit, _independent(_bound_record(audit, _overturn())), release_mode="agent_comment")
+    assert consumed == {
+        "released": [], "released_count": 0,
+        "rejected": [{"finding_id": "p1", "reason": "author_reply_digest_missing"}],
+    }
+    assert _evaluate(audit, consumed).gate_result == "fail"
+    # independent_verify + no digest -> release.
+    consumed = _release(
+        audit, _independent(_bound_record(audit, _overturn())), release_mode="independent_verify")
+    assert consumed is not None and consumed["released_count"] == 1
+    # independent_verify + digest -> release_mode_mismatch, nothing released.
+    consumed = _release(audit, _bound_record(audit, _overturn()), release_mode="independent_verify")
+    assert consumed == {
+        "released": [], "released_count": 0,
+        "rejected": [{"finding_id": "p1", "reason": "release_mode_mismatch"}],
+    }
+    assert _evaluate(audit, consumed).gate_result == "fail"
+
+
+@pytest.mark.parametrize("mutator", [
+    lambda record: record["decisions"][0].pop("author_reply_digest"),
+    lambda record: record["decisions"][0].update(author_reply_digest=""),
+    lambda record: record["decisions"][0].update(author_reply_digest="not-a-sha256"),
+])
+def test_agent_comment_mode_rejects_missing_or_malformed_digest(mutator):
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    mutator(record)
+    consumed = _release(audit, record, release_mode="agent_comment")
+    assert consumed is not None and consumed["released_count"] == 0
+    assert consumed["rejected"] == [
+        {"finding_id": "p1", "reason": "author_reply_digest_missing"}]
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+    assert "arbiter_release" not in _terminal_for(outcome)
+
+
+def test_independent_verify_mode_rejects_any_digest_bearing_decision():
+    """Any decision with a digest poisons the whole payload in independent
+    mode, even a non-overturn decision beside a clean overturn."""
+    audit = _audit(_finding("p1"), _finding("p2", line=13))
+    clean = _overturn("p1")
+    clean.pop("author_reply_digest")
+    dirty_uphold = _overturn("p2", decision="uphold")
+    record = _bound_record(audit, clean, dirty_uphold)
+    consumed = _release(audit, record, release_mode="independent_verify")
+    assert consumed is not None and consumed["released_count"] == 0
+    assert consumed["rejected"] == [{"finding_id": "p2", "reason": "release_mode_mismatch"}]
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+
+
+@pytest.mark.parametrize("mode", ["", "bogus", "AGENT_COMMENT", "independent"])
+@pytest.mark.parametrize("with_digest", [True, False])
+def test_unknown_or_empty_release_mode_releases_nothing(mode, with_digest):
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    if not with_digest:
+        record = _independent(record)
+    consumed = _release(audit, record, release_mode=mode)
+    assert consumed is not None and consumed["released_count"] == 0
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "release_mode_unknown"}]
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+    assert "arbiter_release" not in _terminal_for(outcome)
 
 
 def test_same_family_overturn_is_released_with_both_families_recorded_as_is():
@@ -370,7 +449,9 @@ def test_audit_level_or_item_failure_releases_nothing(mutator, label):
     mutator(record)
     attempt = "1"
     consumed = _release(audit, record, attempt=attempt)
-    assert consumed is None, label
+    # Mode rejects return a zero-release record carrying the reason; every
+    # other failure still returns None. Either way nothing is released.
+    assert consumed is None or consumed["released_count"] == 0, label
     outcome = _evaluate(audit, consumed)
     assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
     assert "arbiter_release" not in _terminal_for(outcome)
@@ -380,7 +461,7 @@ def test_release_attempt_mismatch_releases_nothing():
     audit = _audit()
     record = _bound_record(audit, _overturn())
     consumed = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=_b64(record), release_attempt="2", switch_state="1",
+        payload_b64=_b64(record), release_attempt="2", release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
@@ -390,7 +471,7 @@ def test_release_attempt_mismatch_releases_nothing():
 def test_unreadable_payload_and_duplicate_or_unknown_ids_do_not_release():
     audit = _audit()
     assert AGG._RELEASE.consume_arbiter_release(
-        payload_b64="not-base64", release_attempt="1", switch_state="1",
+        payload_b64="not-base64", release_attempt="1", release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=b"{}", identity=IDENTITY, repository=REPO,
         audit_source_attempt=1,
     ) is None
@@ -427,7 +508,7 @@ def test_malformed_payload_is_a_reject_not_a_crash(label):
     else:
         payload = base64.b64encode(gzip.compress(b"[" * 200000 + b"]" * 200000)).decode("ascii")
     consumed = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=payload, release_attempt="1", switch_state="1",
+        payload_b64=payload, release_attempt="1", release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
@@ -452,7 +533,7 @@ def test_high_ratio_payload_over_the_cap_is_a_reject_not_a_release():
     assert len(payload) < 64 * 1024
     assert AGG._RELEASE._decode_arbiter_release(payload) == (None, "release_payload_invalid")
     consumed = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=payload, release_attempt="1", switch_state="1",
+        payload_b64=payload, release_attempt="1", release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
