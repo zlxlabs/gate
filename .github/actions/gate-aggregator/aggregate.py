@@ -1143,12 +1143,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             relation, findings, outcome.disposition_audit,
         )
         enforce_history = "finding_relation" in audit or _silo_configured()
+        _prior_ids = tuple(run_id for run_id in prior_eligible_run_ids if run_id != identity.run_id)
         unknown_history = (relation.get("history_status") == "unknown"
                            and not (relation.get("history_detail") == "silo-ledger-latest-absent"
-                                    and convergence_history_status == "available" and not prior_eligible_run_ids))
-        stale_history = (convergence_history_status == "available" and bool(prior_eligible_run_ids)
+                                    and convergence_history_status == "available" and not _prior_ids))
+        stale_history = (convergence_history_status == "available" and bool(_prior_ids)
                          and (type(relation.get("previous_run_id")) is not int
-                              or relation["previous_run_id"] != max(prior_eligible_run_ids)))
+                              or relation["previous_run_id"] != max(_prior_ids)))
         if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history):
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "unavailable", "review_unavailable", "previous_history_unavailable",

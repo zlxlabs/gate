@@ -428,6 +428,41 @@ def test_stale_previous_run_fails_closed_and_offline_legacy_remains_compatible(t
     assert json.loads(summary.with_name("gate-terminal.json").read_bytes())["reason_code"] == "previous_history_unavailable"
 
 
+def test_rerun_attempt_two_passes_when_prior_ids_include_current_run(tmp_path, monkeypatch):
+    # rerun-gate: same run_id, attempt 2, reusing attempt 1's audit. Silo
+    # already holds attempt 1's gate_terminal under this run_id, so an
+    # unfiltered loader would hand aggregate prior=(previous, current) and
+    # stale_history would compare previous_run_id (the real prior round)
+    # against max(...) == current run, misreporting
+    # previous_history_unavailable. Aggregate must drop identity.run_id.
+    from test_gate_aggregator import AGG, _cli_args, _valid_scoped_primary_record
+
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir()
+    audit_path = audit_dir / "primary-review-audit.json"
+    previous = tmp_path / "previous.json"
+    summary = tmp_path / "summary.md"
+    audit = _valid_scoped_primary_record(verdict="pass", run_id=11, run_attempt=1, pr=7)
+    identity = AGG.Identity(123, "a" * 40, 11, 2, 7)
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (10, 11), AGG.HistoryLoad()))
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": 10}))
+    audit_path.write_text(json.dumps(audit))
+    assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(previous)]) == 0
+    assert json.loads(audit_path.read_bytes())["finding_relation"]["previous_run_id"] == 10
+    assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app", audit_source_attempt="1")) == 0
+    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    assert terminal["gate_result"] == "pass"
+    # A genuinely newer other run (12 > previous 10) is still stale history:
+    # excluding the current run must not weaken that fail-closed check.
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (10, 11, 12), AGG.HistoryLoad()))
+    audit_path.write_text(json.dumps(audit))
+    assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(previous)]) == 0
+    assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app", audit_source_attempt="1")) == 1
+    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+
+
 def test_ledger_preserves_strict_integer_previous_run_id():
     import pytest
     from test_gate_aggregator import AGG

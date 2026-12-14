@@ -719,7 +719,7 @@ def _load_pr_convergence_history(
         _ACTIVE_PUBLISH_BUDGET.reset(budget_context)
     return "available", tuple(
         row["run_id"] for row in history.rows
-        if row.get("_eligible_primary_round") is True
+        if row.get("_eligible_primary_round") is True and row.get("run_id") != current_run_id
     ), history
 
 def _terminal_history_cache_path(terminal_path: str | Path, _ports: Any = None) -> Path:
