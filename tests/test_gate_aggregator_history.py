@@ -372,6 +372,28 @@ def test_convergence_history_empty_first_run_is_available_zero(monkeypatch):
         repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42, current_run_id=501,
     )
     assert (status, run_ids, history.rows, history.incomplete_reasons) == ("available", (), [], [])
+def test_convergence_history_loader_excludes_current_run_from_prior_eligible(monkeypatch):
+    # rerun-gate (attempt >= 2) reuses attempt 1's audit, and attempt 1 may
+    # already have written its gate_terminal to Silo under the same run_id.
+    # That row is the current run, not a prior round, so it must not enter
+    # prior_eligible_run_ids (otherwise aggregate compares previous_run_id
+    # against the current run itself and reports stale history). The row
+    # stays in history.rows for the shadow count / panel cache.
+    rows = [
+        {"run_id": 10, "run_attempt": 1, "_eligible_primary_round": True},
+        {"run_id": 11, "run_attempt": 1, "_eligible_primary_round": True},
+        {"run_id": 12, "run_attempt": 1, "_eligible_primary_round": False},
+    ]
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [10, 11, 12])
+    monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=list(rows)))
+    status, run_ids, history = AGG._load_pr_convergence_history(
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42, current_run_id=11,
+    )
+    assert status == "available"
+    assert run_ids == (10,)
+    assert [row["run_id"] for row in history.rows] == [10, 11, 12]
 def test_history_loader_without_token_fails_fast_before_silo_scan(monkeypatch, capsys):
     # gate#290 教训：没有 token 就无法按 PR 定向，无定向的 Silo/GitHub 全仓
     # 下载正是拖垮汇总 job 的路径，必须 fail-fast 而不是退回全仓扫描。
