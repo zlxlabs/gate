@@ -204,6 +204,15 @@ def consume_arbiter_release(
     decisions = record.get("decisions")
     if not isinstance(decisions, list):
         return None
+    # Mode signal is producer-written, never guessed per decision: gate-hub's
+    # arbiter attaches author_reply_digest to every recorded decision that
+    # came with a real author reply and to no decision in independent-verify
+    # mode (gate-hub#3110), so any digest-bearing decision marks the whole
+    # audit as reply-mode.
+    reply_mode = any(
+        isinstance(item, dict) and "author_reply_digest" in item
+        for item in decisions
+    )
     for decision in decisions:
         if not isinstance(decision, dict) or decision.get("decision") != "overturn":
             continue
@@ -224,11 +233,14 @@ def consume_arbiter_release(
             not _release_text(decision.get("author_reply_digest"))
             or _SHA256_RE.fullmatch(decision["author_reply_digest"]) is None
         ):
-            # Independent-verify mode (gate-hub#3110) omits this optional key:
-            # gate-hub's arbiter writes it only with a real author reply. An
-            # absent key is that mode's shape, not a reject; a present but
-            # malformed digest still rejects. The evidence gate below is
-            # unchanged and still decides whether an overturn may release.
+            # A present but malformed digest rejects in either mode.
+            reason = "author_reply_digest_missing"
+        elif reply_mode and "author_reply_digest" not in decision:
+            # Reply-mode audit (some producer-written decision carries a
+            # digest) but this overturn lacks one: an incomplete ruling,
+            # rejected exactly as before this mode existed. Only a wholly
+            # digest-free audit is independent-verify shape, where the
+            # absent key is allowed. The evidence gate below is unchanged.
             reason = "author_reply_digest_missing"
         elif not _release_text(decision.get("producer_family")) or not _release_text(decision.get("arbiter_family")):
             reason = "family_missing"

@@ -304,6 +304,32 @@ def test_independent_mode_overturn_without_author_reply_digest_releases():
     assert outcome.reason_code == "arbiter_release_resolved"
 
 
+def test_reply_mode_overturn_missing_digest_rejects():
+    """Reply-mode shape: the producer attaches author_reply_digest to its
+    recorded decisions (here the conceded row for p2); an overturn without
+    one in such an audit is incomplete and rejects, digest or no evidence."""
+    audit = _audit(_finding("p1"), _finding("p2", line=13))
+    target = _overturn("p1")
+    target.pop("author_reply_digest")
+    conceded = _overturn("p2", decision="undetermined", reason="author_reply_conceded")
+    assert "author_reply_digest" in conceded
+    record = _bound_record(audit, target, conceded)
+    assert _release(audit, record) is None
+    outcome = _evaluate(audit, _release(audit, record))
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+
+
+def test_reply_mode_releases_only_the_digest_bearing_overturn():
+    audit = _audit(_finding("p1"), _finding("p2", line=13))
+    bad = _overturn("p2")
+    bad.pop("author_reply_digest")
+    record = _bound_record(audit, _overturn("p1"), bad)
+    consumed = _release(audit, record)
+    assert [item["finding_id"] for item in consumed["released"]] == ["p1"]
+    assert consumed["rejected"] == [
+        {"finding_id": "p2", "reason": "author_reply_digest_missing"}]
+
+
 @pytest.mark.parametrize("decision", ["uphold", "undetermined"])
 def test_independent_mode_non_overturn_decisions_do_not_release(decision):
     audit = _audit()

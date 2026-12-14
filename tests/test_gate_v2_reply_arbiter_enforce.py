@@ -213,6 +213,44 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     assert "artifact_missing" in summary.read_text(encoding="utf-8")
 
 
+def test_independent_mode_release_is_published_on_arbiter_success(tmp_path):
+    """The publish gate keys on the arbiter leg only. Independent-verify mode
+    runs no author leg (author_exit empty), so requiring author_exit == '0'
+    here would publish nothing, ever, in that mode."""
+    publish = _step(_job(), "Publish arbiter release to job output")
+    assert publish["if"] == (
+        "always() && steps.enforce_preflight.outputs.status == 'ok'"
+        " && steps.enforce_legs.outputs.arbiter_exit == '0'"
+    )
+    assert "author_exit" not in publish["if"]
+    # End to end at the step boundary: the miss legs produce no author exit,
+    # yet the publish step still emits the arbiter bytes as release_b64.
+    outputs, calls, _env, _received = _run_legs(tmp_path, [_comment(
+        {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]},
+        association="CONTRIBUTOR")])
+    assert outputs["author_source"] == "independent_verify"
+    assert outputs["author_exit"] == ""
+    assert outputs["arbiter_exit"] == "0"
+    artifact = Path(outputs["arbiter_path"])
+    assert artifact.is_file()
+    output = tmp_path / "release_output"
+    output.write_text("", encoding="utf-8")
+    summary = tmp_path / "release_summary.md"
+    run = publish["run"].replace("${{ github.run_attempt }}", "3")
+    result = _bash(run, {
+        "ARBITER_PATH": str(artifact),
+        "MAX_PAYLOAD_CHARS": "120000",
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }, tmp_path)
+    assert result.returncode == 0, result.stderr
+    published = dict(
+        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
+    )
+    assert published["release_attempt"] == "3"
+    assert gzip.decompress(base64.b64decode(published["release_b64"])) == artifact.read_bytes()
+
+
 def test_entry_failure_record_keeps_the_job_green(tmp_path):
     """Item 1 at the job boundary: a non-zero author leg is a record, exit 0."""
     script = REPO_ROOT / "scripts" / "reply_arbiter_enforce.py"
