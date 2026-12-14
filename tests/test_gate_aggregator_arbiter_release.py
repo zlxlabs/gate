@@ -426,6 +426,41 @@ def test_omitted_release_mode_rejects_instead_of_raising():
     assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
 
 
+def _ledger_validate():
+    import importlib.util
+    path = ROOT / ".github" / "actions" / "review-ledger" / "arbiter_release_ledger.py"
+    spec = importlib.util.spec_from_file_location("gate_arbiter_release_ledger", path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader
+    spec.loader.exec_module(module)
+    return module.validate_arbiter_release
+
+
+def test_independent_consumer_output_ledgers_end_to_end():
+    """Cross-module (gate-hub#3110): the consumer's real independent-verify
+    output (no author_reply_digest key) must pass ledger validation, with
+    the projected digest None."""
+    validate = _ledger_validate()
+    audit = _audit()
+    record = _independent(_bound_record(audit, _overturn()))
+    consumed = _release(audit, record, release_mode="independent_verify")
+    assert consumed is not None and consumed["released_count"] == 1
+    assert "author_reply_digest" not in consumed["released"][0]
+    projected = validate(consumed)
+    assert projected["released"][0]["author_reply_digest"] is None
+    assert projected["released"][0]["finding_id"] == "p1"
+    # agent_comment mode still refuses a digest-less overturn at the consumer.
+    agent = _release(
+        audit, _independent(_bound_record(audit, _overturn())), release_mode="agent_comment")
+    assert agent is not None and agent["released_count"] == 0
+    assert agent["rejected"] == [{"finding_id": "p1", "reason": "author_reply_digest_missing"}]
+    # A present-but-invalid digest key still fails ledger validation.
+    bad = copy.deepcopy(consumed)
+    bad["released"][0]["author_reply_digest"] = "short"
+    with pytest.raises(ValueError, match="arbiter_release"):
+        validate(bad)
+
+
 def test_same_family_overturn_is_released_with_both_families_recorded_as_is():
     """Ruling 2026-12-08: another family is preferred, the same family is allowed.
 
