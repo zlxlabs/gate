@@ -15,9 +15,10 @@ What is locked here (all through the real CLI, no in-process shortcuts except th
 * the artifact is written atomically (tmp + ``os.replace``) and the status file
   says ``status=hit reason=ok``; the newest matching comment wins;
 * everything else is a fail-open miss (``no_matching_comment`` / ``fetch_failed``)
-  that leaves no artifact behind, so the job falls back to the builtin author leg;
+  that leaves no artifact behind, so the job runs the arbiter in
+  independent-verify mode (gate-hub#3110);
 * ``record`` carries ``author_source`` (``agent_comment`` vs the
-  ``builtin_reply_author`` default) into the record and the step summary.
+  ``independent_verify`` default) into the record and the step summary.
 """
 from __future__ import annotations
 
@@ -208,14 +209,15 @@ def test_matching_comment_on_a_later_gh_page_is_found(tmp_path):
     assert _status_values(status) == {"status": "hit", "reason": "ok", "comments": "2", "untrusted": "0"}
 
 
-def test_gh_failure_is_a_fail_open_miss(tmp_path):
-    """No gh on PATH: status=miss reason=fetch_failed, exit 0, so the job can fall back."""
+def test_gh_failure_is_an_error_not_a_miss(tmp_path):
+    """No gh on PATH: status=error reason=fetch_failed, exit 0. A fetch failure
+    proves nothing (unlike a miss), so the job must not release on it."""
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     result, out, status = _run_extract(tmp_path, None, path_override=str(empty_bin))
     assert result.returncode == 0, result.stderr
     assert not out.exists()
-    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
+    assert _status_values(status) == {"status": "error", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
 
 
 def test_unreadable_comments_file_is_a_fetch_failure(tmp_path):
@@ -229,7 +231,7 @@ def test_unreadable_comments_file_is_a_fetch_failure(tmp_path):
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
+    assert _status_values(status) == {"status": "error", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
 
 
 def _run_record(tmp_path: Path, extra: list[str]) -> tuple[dict, str]:
@@ -259,10 +261,24 @@ def test_record_marks_the_agent_comment_author_source(tmp_path):
     assert "author_source=agent_comment" in summary
 
 
-def test_record_defaults_the_author_source_to_the_builtin_leg(tmp_path):
+def test_record_marks_the_fetch_failed_author_source(tmp_path):
+    record, summary = _run_record(tmp_path, ["--author-source", "fetch_failed"])
+    assert record["author_source"] == "fetch_failed"
+    assert "author_source=fetch_failed" in summary
+
+
+def test_record_defaults_the_author_source_to_independent_verify(tmp_path):
     record, summary = _run_record(tmp_path, [])
-    assert record["author_source"] == "builtin_reply_author"
-    assert "author_source=builtin_reply_author" in summary
+    assert record["author_source"] == "independent_verify"
+    assert "author_source=independent_verify" in summary
+
+
+def test_record_marks_the_independent_verify_author_source(tmp_path):
+    record, summary = _run_record(tmp_path, ["--author-source", "independent_verify"])
+    assert record["author_source"] == "independent_verify"
+    assert "author_source=independent_verify" in summary
+    # No author leg ran, so no author entry failure is invented.
+    assert record["entry_failures"] == {}
 
 
 def test_record_refuses_an_unknown_author_source(tmp_path):

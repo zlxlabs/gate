@@ -29,15 +29,22 @@ def validate_arbiter_release(block: Any) -> dict[str, Any]:
         raise ValueError("arbiter_release.released must be a non-empty array")
     projected: list[dict[str, Any]] = []
     for item in released:
-        if not isinstance(item, dict) or set(item) != set(_RELEASE_ITEM_FIELDS):
+        # Independent-verify releases carry no author_reply_digest key at
+        # all (there was no author reply to digest); a missing key projects
+        # as None. A present key must still be a legal sha256.
+        if not isinstance(item, dict) or set(item) not in (
+            set(_RELEASE_ITEM_FIELDS),
+            set(_RELEASE_ITEM_FIELDS) - {"author_reply_digest"},
+        ):
             raise ValueError("arbiter_release.released item has unknown or missing fields")
         for key in ("finding_id", "producer_family", "arbiter_family"):
             if not isinstance(item[key], str) or not item[key]:
                 raise ValueError(f"arbiter_release.released item has invalid {key}")
-        digest = item["author_reply_digest"]
+        digest = item.get("author_reply_digest")
         audit_sha = item["audit_sha256"]
         if (
-            not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None
+            ("author_reply_digest" in item
+             and (not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None))
             or not isinstance(audit_sha, str) or _SHA256_RE.fullmatch(audit_sha) is None
         ):
             raise ValueError("arbiter_release.released item has an invalid digest")

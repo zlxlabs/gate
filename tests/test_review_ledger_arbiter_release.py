@@ -105,6 +105,23 @@ def test_same_family_release_item_is_ledgered_with_both_families_as_written():
     assert entry["arbiter_release"]["released"][0]["arbiter_family"] == "openai"
 
 
+def test_independent_shape_item_without_digest_key_ledgers_as_none():
+    """Independent-verify releases carry no author_reply_digest key; the
+    ledger accepts the missing key and projects it as None."""
+    module = _module()
+    item = _release_item()
+    item.pop("author_reply_digest")
+    entry = _entry(module, _envelope(arbiter_release=_block(item)))
+    assert entry["arbiter_release"]["released"][0]["author_reply_digest"] is None
+
+
+@pytest.mark.parametrize("bad", [None, "", "short"])
+def test_present_but_invalid_digest_key_still_fails_the_ledger_row(bad):
+    module = _module()
+    with pytest.raises(ValueError, match="arbiter_release"):
+        _entry(module, _envelope(arbiter_release=_block(_release_item(author_reply_digest=bad))))
+
+
 @pytest.mark.parametrize("block", [
     {"released": [], "released_count": 0, "rejected": []},
     {"released": [_release_item()], "released_count": 2, "rejected": []},
