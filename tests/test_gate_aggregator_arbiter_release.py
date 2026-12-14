@@ -251,9 +251,9 @@ def test_block_overturn_never_releases_without_a_tier_and_keeps_the_gate_red():
     assert "p1" in outcome.disposition_audit.remaining_p1_ids
 
 
-@pytest.mark.parametrize("tier", ["personal", "internal"])
-def test_personal_and_internal_release_a_fully_evidenced_block(tier):
-    """gate-hub#3057: personal/internal may release a block, evidence checks unchanged."""
+@pytest.mark.parametrize("tier", ["personal", "internal", "saas"])
+def test_all_block_release_tiers_release_a_fully_evidenced_block(tier):
+    """gate-hub#3057 + #3110 (2026-12-14 user ruling): saas also releases a block on replayable evidence."""
     audit = _audit(_finding("p1", gate_action="block"))
     record = _bound_record(audit, _overturn("p1"))
     consumed = _release(audit, record, tier=tier)
@@ -264,11 +264,34 @@ def test_personal_and_internal_release_a_fully_evidenced_block(tier):
     assert outcome.reason_code == "arbiter_release_resolved"
 
 
-@pytest.mark.parametrize("tier", ["saas", None, "unknown"])
-def test_saas_and_unset_tier_still_refuse_a_block(tier):
+@pytest.mark.parametrize("tier", [None, "unknown"])
+def test_unset_or_unknown_tier_still_refuses_a_block(tier):
     audit = _audit(_finding("p1", gate_action="block"))
     consumed = _release(audit, _bound_record(audit, _overturn("p1")), tier=tier)
     assert consumed is None
+
+
+@pytest.mark.parametrize("tier", ["personal", "internal", "saas"])
+@pytest.mark.parametrize("category", ["security", "test_integrity"])
+@pytest.mark.parametrize("gate_action", ["block", "must_respond"])
+def test_owner_protected_categories_never_release_on_any_tier(tier, category, gate_action):
+    """gate-hub#3110: security / test_integrity 只查不放, on every tier."""
+    audit = _audit(_finding("p1", gate_action=gate_action, category=category), _finding("p2"))
+    consumed = _release(audit, _bound_record(audit, _overturn("p1"), _overturn("p2")), tier=tier)
+    assert [item["finding_id"] for item in consumed["released"]] == ["p2"]
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "owner_protected_category"}]
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail"
+    assert "p1" in outcome.disposition_audit.remaining_p1_ids
+
+
+def test_non_string_category_rejects_instead_of_crashing():
+    """An unhashable (list) category must fail closed, not raise TypeError
+    out of consume_arbiter_release; the companion finding still releases."""
+    audit = _audit(_finding("p1", gate_action="block", category=["security"]), _finding("p2"))
+    consumed = _release(audit, _bound_record(audit, _overturn("p1"), _overturn("p2")), tier="saas")
+    assert [item["finding_id"] for item in consumed["released"]] == ["p2"]
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "owner_protected_category"}]
 
 
 def test_block_release_still_demands_the_full_evidence_gate():
@@ -329,9 +352,11 @@ def test_independent_mode_still_demands_the_evidence_gate_and_block_policy():
     assert _release(audit, record, release_mode="independent_verify") is None
     block_audit = _audit(_finding("p1", gate_action="block"))
     block_record = _independent(_bound_record(block_audit, _overturn("p1")))
-    # No tier (strictest) and saas still refuse a block, digest or not.
+    # No tier (strictest) still refuses a block, digest or not; saas releases
+    # it like personal/internal (gate-hub#3110).
     assert _release(block_audit, block_record, release_mode="independent_verify") is None
-    assert _release(block_audit, block_record, tier="saas", release_mode="independent_verify") is None
+    saas_consumed = _release(block_audit, block_record, tier="saas", release_mode="independent_verify")
+    assert [item["finding_id"] for item in saas_consumed["released"]] == ["p1"]
 
 
 def test_release_mode_four_combinations_gate_on_the_producer_mode_not_contents():
