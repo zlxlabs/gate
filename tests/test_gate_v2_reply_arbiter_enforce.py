@@ -266,14 +266,17 @@ def _fake_gate_hub(tmp_path: Path) -> tuple[Path, Path, Path]:
         f"pathlib.Path(argv[argv.index('--out') + 1]).write_text(json.dumps({BUILTIN_REPLIES!r}))\n",
         encoding="utf-8")
     prior_path = tmp_path / "prior-rounds.txt"
+    argv_path = tmp_path / "arbiter-argv.json"
     (review / "review-arbiter").write_text(
-        "import pathlib, sys\n"
+        "import json, pathlib, sys\n"
         "argv = sys.argv[1:]\n"
         f"pathlib.Path({str(calls)!r}).open('a').write('review-arbiter\\n')\n"
+        f"pathlib.Path({str(argv_path)!r}).write_text(json.dumps(argv))\n"
         f"pathlib.Path({str(prior_path)!r}).write_text("
         "argv[argv.index('--prior-rounds') + 1])\n"
-        f"pathlib.Path({str(received)!r}).write_text("
-        "pathlib.Path(argv[argv.index('--author-replies') + 1]).read_text())\n"
+        "received_text = (pathlib.Path(argv[argv.index('--author-replies') + 1]).read_text()"
+        " if '--author-replies' in argv else '')\n"
+        f"pathlib.Path({str(received)!r}).write_text(received_text)\n"
         f"pathlib.Path(argv[argv.index('--out') + 1]).write_text({arbiter_artifact!r})\n",
         encoding="utf-8")
     return tmp_path / "gate-hub", calls, received
@@ -331,6 +334,10 @@ def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0"
     return outputs, calls_made, env, received
 
 
+def _arbiter_argv(received: Path) -> list[str]:
+    return json.loads((received.parent / "arbiter-argv.json").read_text(encoding="utf-8"))
+
+
 def test_legs_step_uses_the_agent_comment_and_skips_the_builtin_author(tmp_path):
     payload = {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]}
     outputs, calls, env, received = _run_legs(tmp_path, [_comment(payload)])
@@ -338,18 +345,24 @@ def test_legs_step_uses_the_agent_comment_and_skips_the_builtin_author(tmp_path)
     assert calls == ["review-arbiter"]
     assert outputs["author_exit"] == "0"
     assert outputs["author_source"] == "agent_comment"
+    assert "--author-replies" in _arbiter_argv(received)
     assert json.loads(received.read_text(encoding="utf-8")) == payload
     assert Path(outputs["arbiter_path"]).is_file()
 
 
-def test_legs_step_falls_back_to_the_builtin_author_without_a_trusted_comment(tmp_path):
+def test_legs_step_runs_independent_verify_without_a_trusted_comment(tmp_path):
+    """No real author reply (gate-hub#3110): no simulated author leg, and the
+    arbiter runs without --author-replies (independent per-finding verify)."""
     outputs, calls, env, received = _run_legs(tmp_path, [_comment(
         {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]},
         association="CONTRIBUTOR")])
-    assert calls == ["review-reply-author", "review-arbiter"]
-    assert outputs["author_exit"] == "0"
-    assert outputs["author_source"] == "builtin_reply_author"
-    assert json.loads(received.read_text(encoding="utf-8")) == BUILTIN_REPLIES
+    assert calls == ["review-arbiter"]
+    assert "review-reply-author" not in calls
+    assert outputs["author_exit"] == ""
+    assert outputs["author_source"] == "independent_verify"
+    assert "--author-replies" not in _arbiter_argv(received)
+    assert received.read_text(encoding="utf-8") == ""
+    assert Path(outputs["arbiter_path"]).is_file()
 
 
 def test_legs_step_forwards_the_resolved_prior_rounds_not_a_literal():
@@ -359,9 +372,12 @@ def test_legs_step_forwards_the_resolved_prior_rounds_not_a_literal():
         line for line in _bash_lines(legs["run"])
         if "review-arbiter" in line and "--primary-audit" in line
     ]
-    assert len(invocations) == 1, invocations
-    value = shlex.split(invocations[0])[shlex.split(invocations[0]).index("--prior-rounds") + 1]
-    assert value == "$PRIOR_ROUNDS"
+    # One invocation per branch (reply mode and independent-verify mode);
+    # both must forward the resolved count, never a literal.
+    assert len(invocations) == 2, invocations
+    for invocation in invocations:
+        argv = shlex.split(invocation)
+        assert argv[argv.index("--prior-rounds") + 1] == "$PRIOR_ROUNDS"
     assert legs["env"]["PRIOR_ROUNDS"] == (
         "${{ steps.enforce_prior_rounds.outputs.prior_rounds }}"
     )
@@ -431,12 +447,14 @@ def test_legs_step_passes_the_nonzero_prior_rounds_to_the_arbiter(tmp_path):
     assert outputs["arbiter_exit"] == "0"
 
 
-def test_legs_step_asks_for_agent_replies_before_the_builtin_author():
+def test_legs_step_asks_for_agent_replies_before_the_arbiter_without_a_simulated_author():
     run = _step(_job(), LEGS)["run"]
     assert "extract-agent-replies" in run
     assert '--pr-author "$PR_AUTHOR"' in run
-    assert run.index("extract-agent-replies") < run.index("review-reply-author")
-    assert run.index("review-reply-author") < run.index("review-arbiter")
+    assert run.index("extract-agent-replies") < run.index("review-arbiter")
+    # gate-hub#3110: the enforce job never runs the builtin simulated author.
+    assert "review-reply-author" not in run
+    assert "independent_verify" in run
     env = _step(_job(), LEGS)["env"]
     for key, value in (
         ("REPOSITORY", "${{ github.repository }}"),
@@ -450,4 +468,4 @@ def test_legs_step_asks_for_agent_replies_before_the_builtin_author():
 def test_record_step_consumes_the_author_source_output():
     record = _step(_job(), "Build reply arbiter enforce record")
     assert record["env"]["AUTHOR_SOURCE"] == "${{ steps.enforce_legs.outputs.author_source }}"
-    assert '--author-source "${AUTHOR_SOURCE:-builtin_reply_author}"' in record["run"]
+    assert '--author-source "${AUTHOR_SOURCE:-independent_verify}"' in record["run"]

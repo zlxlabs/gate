@@ -16,7 +16,8 @@ comment. Only comments whose ``author_association`` is trusted (OWNER / MEMBER /
 COLLABORATOR) count, the payload must name the current head and carry
 ``schema=author-replies/v1`` with a non-empty ``replies`` list, and the newest matching
 comment wins. A hit skips the simulated author leg entirely; a miss is fail-open
-(status=miss, exit 0) so the job falls back to the builtin ``review-reply-author`` leg.
+(status=miss, exit 0) so the job runs the arbiter in independent-verify mode
+(no author replies; ``author_source=independent_verify``, gate-hub#3110).
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 COMMENTS_FETCH_TIMEOUT_S = 120
 AUTHOR_SOURCE_AGENT = "agent_comment"
 AUTHOR_SOURCE_BUILTIN = "builtin_reply_author"
+AUTHOR_SOURCE_INDEPENDENT = "independent_verify"
 
 STATUS_OK = "ok"
 STATUS_MISSING_AUDIT = "missing_audit"
@@ -331,7 +333,9 @@ def _entry_failures(args: argparse.Namespace, replies: dict | None, arbiter: dic
         if author_exit != 0:
             failures["author"] = _entry_failure(
                 "author_entry_failed", author_exit, _scrubbed_stderr_tail(args.author_stderr))
-        elif replies is None:
+        elif replies is None and args.author_source != AUTHOR_SOURCE_INDEPENDENT:
+            # Independent-verify mode ran no author leg, so there is no author
+            # artifact to be missing; a zero author exit there is not a failure.
             failures["author"] = _entry_failure(
                 "author_artifact_missing", author_exit, _scrubbed_stderr_tail(args.author_stderr))
     if arbiter_exit is not None:
@@ -460,8 +464,9 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--author-stderr", default="")
     record.add_argument("--arbiter-stderr", default="")
     record.add_argument("--summary-path", default="")
-    record.add_argument("--author-source", default=AUTHOR_SOURCE_BUILTIN,
-                        choices=[AUTHOR_SOURCE_AGENT, AUTHOR_SOURCE_BUILTIN])
+    record.add_argument("--author-source", default=AUTHOR_SOURCE_INDEPENDENT,
+                        choices=[AUTHOR_SOURCE_AGENT, AUTHOR_SOURCE_BUILTIN,
+                                 AUTHOR_SOURCE_INDEPENDENT])
     record.set_defaults(func=cmd_record)
 
     extract = sub.add_parser(
