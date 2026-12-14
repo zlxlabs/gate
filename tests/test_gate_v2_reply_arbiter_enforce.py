@@ -353,7 +353,7 @@ def _comment(payload: dict | None, association: str = "OWNER") -> dict:
     return {"id": 1, "author_association": association, "body": body}
 
 
-def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0"
+def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0", fail_gh: bool = False
               ) -> tuple[dict, list[str], dict, Path]:
     """Run the real legs step block against stubbed gh + gate-hub entries."""
     _sparse_scripts(tmp_path)
@@ -374,7 +374,7 @@ def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0"
         "CHECKOUT_HEAD": HEAD,
         "AGENT_REPLIES_STATUS": str(tmp_path / "agent-replies.env"),
         "GITHUB_OUTPUT": str(output),
-        "PATH": _fake_gh(tmp_path, comments),
+        "PATH": _failing_gh(tmp_path) if fail_gh else _fake_gh(tmp_path, comments),
         "PRIOR_ROUNDS": prior_rounds,
     }
     result = _bash(_step(_job(), LEGS)["run"], env, tmp_path)
@@ -384,6 +384,16 @@ def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0"
     )
     calls_made = calls.read_text(encoding="utf-8").split() if calls.exists() else []
     return outputs, calls_made, env, received
+
+
+def _failing_gh(tmp_path: Path) -> str:
+    """PATH entry whose ``gh`` fails, so extract-agent-replies gets no comments."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    gh = bin_dir / "gh"
+    gh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    gh.chmod(0o755)
+    return f"{bin_dir}:{os.environ['PATH']}"
 
 
 def _arbiter_argv(received: Path) -> list[str]:
@@ -415,6 +425,22 @@ def test_legs_step_runs_independent_verify_without_a_trusted_comment(tmp_path):
     assert "--author-replies" not in _arbiter_argv(received)
     assert received.read_text(encoding="utf-8") == ""
     assert Path(outputs["arbiter_path"]).is_file()
+
+
+def test_legs_step_fetch_failure_publishes_fetch_failed_but_still_runs_arbiter(tmp_path):
+    """Fetch failure (status=error) is not a miss: the arbiter still runs for
+    the audit trail, but author_source=fetch_failed publishes a release_mode
+    outside the aggregator's legal set, so nothing releases."""
+    outputs, calls, _env, received = _run_legs(tmp_path, [], fail_gh=True)
+    assert calls == ["review-arbiter"]
+    assert outputs["author_source"] == "fetch_failed"
+    assert outputs["author_exit"] == ""
+    assert outputs["arbiter_exit"] == "0"
+    assert "--author-replies" not in _arbiter_argv(received)
+    assert Path(outputs["arbiter_path"]).is_file()
+    run = _step(_job(), LEGS)["run"]
+    assert 'author_source=fetch_failed' in run
+    assert '"error"' in run
 
 
 def test_legs_step_forwards_the_resolved_prior_rounds_not_a_literal():

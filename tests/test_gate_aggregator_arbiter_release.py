@@ -301,7 +301,8 @@ def test_independent_mode_overturn_without_author_reply_digest_releases():
     assert "author_reply_digest" not in record["decisions"][0]
     consumed = _release(audit, record, release_mode="independent_verify")
     assert consumed is not None and consumed["released_count"] == 1
-    assert consumed["released"][0]["author_reply_digest"] is None
+    # Independent-verify items carry no digest key at all (ledger: missing = None).
+    assert "author_reply_digest" not in consumed["released"][0]
     outcome = _evaluate(audit, consumed)
     assert outcome.gate_result == "pass"
     assert outcome.reason_code == "arbiter_release_resolved"
@@ -394,7 +395,7 @@ def test_independent_verify_mode_rejects_any_digest_bearing_decision():
     assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
 
 
-@pytest.mark.parametrize("mode", ["", "bogus", "AGENT_COMMENT", "independent"])
+@pytest.mark.parametrize("mode", ["", "bogus", "AGENT_COMMENT", "independent", "fetch_failed"])
 @pytest.mark.parametrize("with_digest", [True, False])
 def test_unknown_or_empty_release_mode_releases_nothing(mode, with_digest):
     audit = _audit()
@@ -407,6 +408,22 @@ def test_unknown_or_empty_release_mode_releases_nothing(mode, with_digest):
     outcome = _evaluate(audit, consumed)
     assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
     assert "arbiter_release" not in _terminal_for(outcome)
+
+
+def test_omitted_release_mode_rejects_instead_of_raising():
+    """Pre-existing callers that pass no release_mode stay fail-closed:
+    the default "" is unknown, so the whole payload rejects, no TypeError."""
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    consumed = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=_b64(record), release_attempt="1", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+    )
+    assert consumed is not None and consumed["released_count"] == 0
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "release_mode_unknown"}]
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
 
 
 def test_same_family_overturn_is_released_with_both_families_recorded_as_is():

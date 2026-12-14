@@ -17,7 +17,10 @@ COLLABORATOR) count, the payload must name the current head and carry
 ``schema=author-replies/v1`` with a non-empty ``replies`` list, and the newest matching
 comment wins. A hit skips the simulated author leg entirely; a miss is fail-open
 (status=miss, exit 0) so the job runs the arbiter in independent-verify mode
-(no author replies; ``author_source=independent_verify``, gate-hub#3110).
+(no author replies; ``author_source=independent_verify``, gate-hub#3110), while
+a fetch failure is status=error, which still runs the arbiter for the audit
+trail but publishes ``author_source=fetch_failed`` — not a legal release mode,
+so the aggregator releases nothing.
 """
 
 from __future__ import annotations
@@ -44,6 +47,7 @@ AGENT_REPLIES_FENCE = re.compile(
     r"^```gate-author-replies-v1[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.MULTILINE | re.DOTALL)
 AGENT_REPLIES_STATUS_HIT = "hit"
 AGENT_REPLIES_STATUS_MISS = "miss"
+AGENT_REPLIES_STATUS_ERROR = "error"
 AGENT_REPLIES_OK = "ok"
 AGENT_REPLIES_NO_MATCHING_COMMENT = "no_matching_comment"
 AGENT_REPLIES_FETCH_FAILED = "fetch_failed"
@@ -52,6 +56,7 @@ COMMENTS_FETCH_TIMEOUT_S = 120
 AUTHOR_SOURCE_AGENT = "agent_comment"
 AUTHOR_SOURCE_BUILTIN = "builtin_reply_author"
 AUTHOR_SOURCE_INDEPENDENT = "independent_verify"
+AUTHOR_SOURCE_FETCH_FAILED = "fetch_failed"
 
 STATUS_OK = "ok"
 STATUS_MISSING_AUDIT = "missing_audit"
@@ -213,7 +218,9 @@ def cmd_extract_agent_replies(args: argparse.Namespace) -> int:
     """Fail-closed extraction: trusted authors only, newest match wins, a miss still exits 0."""
     out = Path(args.out)
     comments = _comment_source(args)
-    status = AGENT_REPLIES_STATUS_MISS
+    # Fetch failure is error, not miss: a miss proves there was no reply,
+    # an error proves nothing, so the job must not release on it.
+    status = AGENT_REPLIES_STATUS_MISS if comments is not None else AGENT_REPLIES_STATUS_ERROR
     reason = AGENT_REPLIES_FETCH_FAILED
     payload = None
     untrusted = 0
@@ -333,9 +340,10 @@ def _entry_failures(args: argparse.Namespace, replies: dict | None, arbiter: dic
         if author_exit != 0:
             failures["author"] = _entry_failure(
                 "author_entry_failed", author_exit, _scrubbed_stderr_tail(args.author_stderr))
-        elif replies is None and args.author_source != AUTHOR_SOURCE_INDEPENDENT:
-            # Independent-verify mode ran no author leg, so there is no author
-            # artifact to be missing; a zero author exit there is not a failure.
+        elif replies is None and args.author_source not in (
+                AUTHOR_SOURCE_INDEPENDENT, AUTHOR_SOURCE_FETCH_FAILED):
+            # Independent-verify (and fetch-failed, which also ran the arbiter
+            # without an author leg) has no author artifact to be missing.
             failures["author"] = _entry_failure(
                 "author_artifact_missing", author_exit, _scrubbed_stderr_tail(args.author_stderr))
     if arbiter_exit is not None:
@@ -466,7 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--summary-path", default="")
     record.add_argument("--author-source", default=AUTHOR_SOURCE_INDEPENDENT,
                         choices=[AUTHOR_SOURCE_AGENT, AUTHOR_SOURCE_BUILTIN,
-                                 AUTHOR_SOURCE_INDEPENDENT])
+                                 AUTHOR_SOURCE_INDEPENDENT, AUTHOR_SOURCE_FETCH_FAILED])
     record.set_defaults(func=cmd_record)
 
     extract = sub.add_parser(

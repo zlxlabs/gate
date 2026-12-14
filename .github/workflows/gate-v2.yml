@@ -4356,8 +4356,10 @@ jobs:
         # 输出，重定向进文件，不进公开日志）交给 record 步骤脱敏落盘。
         # 下游 Agent 的真实申诉通道优先（gate-hub#3034）：PR 评论里由可信作者
         # （OWNER/MEMBER/COLLABORATOR 或同仓 PR 作者）提交、head 指向本次先检出提交的
-        # gate-author-replies-v1 围栏块命中即直接使用，跳过内置作者腿；未命中或
-        # 拉取失败改走独立核实模式（author_source=independent_verify）。
+        # gate-author-replies-v1 围栏块命中即直接使用，跳过内置作者腿；未命中
+        # （status=miss）走独立核实模式（author_source=independent_verify）；拉取
+        # 失败（status=error）照常跑独立核实留审计，但 author_source=fetch_failed，
+        # 其 release_mode 不在聚合器合法集合内，整份不放行。
         id: enforce_legs
         if: steps.enforce_preflight.outputs.status == 'ok'
         env:
@@ -4408,6 +4410,7 @@ jobs:
             arb_rc=$?
           else
             author_rc=
+            if [ "$agent_status" = "error" ]; then author_source=fetch_failed; fi
             python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-arbiter" \
               --primary-audit "$AUDIT_PATH" \
               --out "$ARBITER_OUT" --prior-rounds "$PRIOR_ROUNDS" \

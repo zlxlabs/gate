@@ -209,14 +209,15 @@ def test_matching_comment_on_a_later_gh_page_is_found(tmp_path):
     assert _status_values(status) == {"status": "hit", "reason": "ok", "comments": "2", "untrusted": "0"}
 
 
-def test_gh_failure_is_a_fail_open_miss(tmp_path):
-    """No gh on PATH: status=miss reason=fetch_failed, exit 0, so the job can fall back."""
+def test_gh_failure_is_an_error_not_a_miss(tmp_path):
+    """No gh on PATH: status=error reason=fetch_failed, exit 0. A fetch failure
+    proves nothing (unlike a miss), so the job must not release on it."""
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     result, out, status = _run_extract(tmp_path, None, path_override=str(empty_bin))
     assert result.returncode == 0, result.stderr
     assert not out.exists()
-    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
+    assert _status_values(status) == {"status": "error", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
 
 
 def test_unreadable_comments_file_is_a_fetch_failure(tmp_path):
@@ -230,7 +231,7 @@ def test_unreadable_comments_file_is_a_fetch_failure(tmp_path):
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert _status_values(status) == {"status": "miss", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
+    assert _status_values(status) == {"status": "error", "reason": "fetch_failed", "comments": "0", "untrusted": "0"}
 
 
 def _run_record(tmp_path: Path, extra: list[str]) -> tuple[dict, str]:
@@ -258,6 +259,12 @@ def test_record_marks_the_agent_comment_author_source(tmp_path):
     assert record["schema"] == "reply-arbiter-enforce/v1"
     assert record["author_source"] == "agent_comment"
     assert "author_source=agent_comment" in summary
+
+
+def test_record_marks_the_fetch_failed_author_source(tmp_path):
+    record, summary = _run_record(tmp_path, ["--author-source", "fetch_failed"])
+    assert record["author_source"] == "fetch_failed"
+    assert "author_source=fetch_failed" in summary
 
 
 def test_record_defaults_the_author_source_to_independent_verify(tmp_path):

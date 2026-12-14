@@ -131,16 +131,22 @@ def _audit_unavailable(record: dict[str, Any]) -> str | None:
 
 def _release_item(
     decision: dict[str, Any], *, audit_sha256: str, source_attempt: int,
+    release_mode: str,
 ) -> dict[str, Any]:
-    return {
+    item = {
         "finding_id": decision["finding_id"],
         "producer_family": decision["producer_family"],
         "arbiter_family": decision["arbiter_family"],
-        "author_reply_digest": decision.get("author_reply_digest"),
         "evidence_check_ids": list(decision["evidence_check_ids"]),
         "audit_sha256": audit_sha256,
         "source_attempt": source_attempt,
     }
+    if release_mode == "agent_comment":
+        # Independent-verify items carry no digest key at all (there was no
+        # author reply to digest); the review ledger treats a missing key
+        # as None. Agent-comment items always carry the validated digest.
+        item["author_reply_digest"] = decision.get("author_reply_digest")
+    return item
 
 
 # Callers that omit ``tier`` stay on the strictest policy: only must_respond
@@ -168,7 +174,9 @@ def consume_arbiter_release(
     *,
     payload_b64: str,
     release_attempt: str,
-    release_mode: str,
+    # Default "" keeps pre-existing callers fail-closed instead of raising:
+    # an empty mode is unknown, so the whole payload is rejected below.
+    release_mode: str = "",
     switch_state: str,
     audit: Any,
     audit_bytes: bytes | None,
@@ -282,6 +290,7 @@ def consume_arbiter_release(
         if reason is None:
             released.append(_release_item(
                 decision, audit_sha256=digest, source_attempt=audit_source_attempt,
+                release_mode=release_mode,
             ))
         else:
             rejected.append({"finding_id": finding_id if isinstance(finding_id, str) else "", "reason": reason})
