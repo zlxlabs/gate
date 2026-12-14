@@ -924,3 +924,141 @@ def test_silo_objects_under_cli_path_contract(monkeypatch):
     with pytest.raises(ValueError) as exc:
         AGG._silo_objects_under(prefix, AGG.SILO_CLI_CALL_TIMEOUT_SECONDS)
     assert "silo key is not tier/repo_id/artifact_name/path" in str(exc.value)
+
+
+# ── rebut 回执消费: must_respond + arbiter overturn 证据才可覆盖 ──
+
+def _rebut_evidence(**changes):
+    evidence = {
+        "kind": "rebut_arbiter",
+        "decision": "overturn",
+        "arbiter_audit_digest": "a" * 64,
+        "producer_family": "family-producer",
+        "arbiter_family": "family-arbiter",
+        "evidence_check_ids": ["p1:1"],
+        "citations": [{"file": "src/lock.py", "line": 12, "quote": "locked"}],
+    }
+    evidence.update(changes)
+    return evidence
+
+
+def _rebut_receipt(scope, *, audit_digest, finding_id="p1", finding=None, evidence=None, **changes):
+    fields = dict(
+        schema_version=CONV.DISPOSITION_RECEIPT_SCHEMA_VERSION,
+        disposition="rebut",
+        repository_id=str(IDENTITY.repository_id),
+        pr_number=IDENTITY.pr,
+        epoch=CONV.derive_epoch(scope),
+        head_sha=IDENTITY.head_sha,
+        audit_digest=audit_digest,
+        finding_id=finding_id,
+        finding_key=CONV.canonical_finding_key(finding) if finding is not None else "",
+        reason="rebutted with arbiter overturn",
+        counterevidence=evidence if evidence is not None else _rebut_evidence(),
+        approver="octocat",
+        approver_id=1,
+        approved_at="2026-08-30T12:00:00Z",
+    )
+    fields.update(changes)
+    return CONV.DispositionReceipt(**fields)
+
+
+def _rebut_status(audit, receipt):
+    # _deferred_status 是 matrix 投影 + validate 的通用入口(deferred/rebut 共用)。
+    return _deferred_status(audit, receipt)
+
+
+def test_rebut_receipt_active_for_must_respond_inferred_finding():
+    finding = _finding("p1", line=12, gate_action="must_respond")
+    audit = _matrix_audit([finding])
+    # saas 档 must_respond 同样允许: 矩阵 tier 改 saas 后 receipt 仍须被消费。
+    audit["blocking_matrix"] = {"version": 1, "tier": "saas"}
+    audit["tier"] = "saas"
+    receipt = _rebut_receipt(
+        _scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit),
+        finding_id="p1", finding=finding,
+    )
+    status, _ids = _rebut_status(audit, receipt)
+    assert (status.valid, status.active, status.reason_code) == (True, True, "active_rebut")
+
+
+def test_rebut_receipt_turns_evaluate_green_for_matrix_audit():
+    finding = _finding("p1", line=12, gate_action="must_respond")
+    audit = _matrix_audit([finding])
+    receipt = _rebut_receipt(
+        _scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit),
+        finding_id="p1", finding=finding,
+    )
+    outcome = _evaluate_failing_primary(
+        audit,
+        audit_digest=CONV.canonical_audit_digest(audit),
+        waiver_receipts=(receipt,),
+    )
+    assert outcome.disposition_audit.remaining_p1_ids == ()
+    assert outcome.gate_result == "pass"
+
+
+@pytest.mark.parametrize(
+    "evidence_changes, reason",
+    [
+        ({"evidence_check_ids": []}, "rebut_evidence_check_ids_invalid"),
+        ({"evidence_check_ids": [""]}, "rebut_evidence_check_ids_invalid"),
+        ({"arbiter_audit_digest": "not-a-digest"}, "rebut_evidence_digest_invalid"),
+        ({"arbiter_audit_digest": "A" * 64}, "rebut_evidence_digest_invalid"),
+        ({"producer_family": ""}, "rebut_evidence_family_invalid"),
+        ({"arbiter_family": "  "}, "rebut_evidence_family_invalid"),
+        ({"decision": "uphold"}, "rebut_evidence_not_overturn"),
+        ({"kind": "literal_grep"}, "rebut_evidence_kind_invalid"),
+        ({"citations": []}, "rebut_citations_invalid"),
+    ],
+)
+def test_rebut_receipt_tampered_evidence_is_rejected(evidence_changes, reason):
+    finding = _finding("p1", line=12, gate_action="must_respond")
+    audit = _matrix_audit([finding])
+    receipt = _rebut_receipt(
+        _scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit),
+        finding_id="p1", finding=finding,
+        evidence=_rebut_evidence(**evidence_changes),
+    )
+    status, _ids = _rebut_status(audit, receipt)
+    assert status.active is False
+    assert status.reason_code == reason
+
+
+def test_rebut_receipt_rejected_for_block_gate_action():
+    finding = _finding("p1", line=12, gate_action="block")
+    audit = _matrix_audit([finding])
+    receipt = _rebut_receipt(
+        _scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit),
+        finding_id="p1", finding=finding,
+    )
+    status, _ids = _rebut_status(audit, receipt)
+    assert (status.valid, status.active) == (False, False)
+    assert status.reason_code == "rebut_not_allowed_for_gate_action"
+
+
+@pytest.mark.parametrize("category", ["security", "test_integrity"])
+def test_rebut_receipt_rejected_for_owner_protected_category(category):
+    finding = {**_finding("p1", line=12, gate_action="must_respond"), "category": category}
+    audit = _matrix_audit([finding])
+    receipt = _rebut_receipt(
+        _scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit),
+        finding_id="p1", finding=finding,
+    )
+    status, _ids = _rebut_status(audit, receipt)
+    assert (status.valid, status.active, status.reason_code) == (
+        False, False, "rebut_owner_protected_category",
+    )
+
+
+def test_rebut_receipt_rejected_for_measured_trigger():
+    finding = {**_finding("p1", line=12, gate_action="must_respond"), "trigger_kind": "measured"}
+    audit = _matrix_audit([finding])
+    receipt = _rebut_receipt(
+        _scope_for(audit), audit_digest=CONV.canonical_audit_digest(audit),
+        finding_id="p1", finding=finding,
+    )
+    status, _ids = _rebut_status(audit, receipt)
+    assert (status.valid, status.active, status.reason_code) == (
+        False, False, "finding_trigger_not_inferred",
+    )

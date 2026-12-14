@@ -21,7 +21,7 @@ if _CONTRACT is None:
 
 from gate_convergence_contract import (  # noqa: E402
     DISPOSITION_RECEIPT_KIND, DispositionReceipt, ReceiptValidationError,
-    _nonempty_text, counterevidence_argv_reason,
+    _nonempty_text, counterevidence_argv_reason, rebut_evidence_reason,
 )
 
 
@@ -75,6 +75,12 @@ def _behavior_gate_replay_reason(evidence: dict[str, Any]) -> str | None:
 def _counterevidence_reason(receipt: DispositionReceipt) -> str | None:
     evidence = receipt.counterevidence
     if not isinstance(evidence, dict):
+        return "counterevidence_required"
+    if receipt.disposition == "rebut":
+        return rebut_evidence_reason(evidence)
+    if evidence.get("kind") == "rebut_arbiter":
+        # Rebut evidence only ever backs a rebut receipt; any other
+        # disposition carrying it keeps the pre-rebut rejection below.
         return "counterevidence_required"
     if evidence.get("kind") == "behavior_replay":
         return _behavior_gate_replay_reason(evidence)

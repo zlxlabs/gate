@@ -8,9 +8,10 @@ on:
       primary_run_attempt: { description: "canonical primary run attempt", required: true, type: string }
       finding_id: { description: "exact current-audit finding id", required: true, type: string }
       reason: { description: "reason for the false-positive disposition", required: true, type: string }
-      disposition: { description: "false-positive, deferred or rejected (rejected: sol_verify origin only, non-empty reason); omitted legacy calls are rejected without evidence", required: false, type: string }
+      disposition: { description: "false-positive, deferred, rejected (sol_verify origin only, non-empty reason) or rebut (must_respond only; needs rebuttal_json); omitted legacy calls are rejected without evidence", required: false, type: string }
       counterevidence_json: { description: "false-positive JSON. kind omitted/literal_grep: command, output, result=refuted, pointer. kind=behavior_replay: nodeid, patch, finding_id, primary_run_id, primary_run_attempt, head_sha, runner, result=refuted, pointer", required: false, type: string }
       tracking_issue: { description: "same-repository issue number (#N) or issues URL for deferred", required: false, type: string }
+      rebuttal_json: { description: "rebut only: one author-reply object {finding_id, decision: rebut, reason, citations: [{file, line, quote}] with at least one citation}", required: false, type: string }
       gate_ref: { description: "deprecated compatibility input (ignored)", required: false, type: string }
   workflow_call:
     inputs:
@@ -19,9 +20,10 @@ on:
       primary_run_attempt: { description: "canonical primary run attempt", required: true, type: string }
       finding_id: { description: "exact current-audit finding id", required: true, type: string }
       reason: { description: "reason for the false-positive disposition", required: true, type: string }
-      disposition: { description: "false-positive, deferred or rejected (rejected: sol_verify origin only, non-empty reason); omitted legacy calls are rejected without evidence", required: false, type: string }
+      disposition: { description: "false-positive, deferred, rejected (sol_verify origin only, non-empty reason) or rebut (must_respond only; needs rebuttal_json); omitted legacy calls are rejected without evidence", required: false, type: string }
       counterevidence_json: { description: "false-positive JSON. kind omitted/literal_grep: command, output, result=refuted, pointer. kind=behavior_replay: nodeid, patch, finding_id, primary_run_id, primary_run_attempt, head_sha, runner, result=refuted, pointer", required: false, type: string }
       tracking_issue: { description: "same-repository issue number (#N) or issues URL for deferred", required: false, type: string }
+      rebuttal_json: { description: "rebut only: one author-reply object {finding_id, decision: rebut, reason, citations: [{file, line, quote}] with at least one citation}", required: false, type: string }
       gate_ref: { description: "deprecated compatibility input (ignored)", required: false, type: string }
     secrets:
       SILO_ACCESS_KEY:
@@ -188,6 +190,7 @@ jobs:
       actions: read
     outputs:
       behavior: ${{ steps.classify.outputs.behavior }}
+      rebut: ${{ steps.classify.outputs.rebut }}
       head_sha: ${{ steps.classify.outputs.head_sha }}
       nodeid: ${{ steps.classify.outputs.nodeid }}
       runs_on: ${{ steps.guard.outputs.runs_on }}
@@ -211,6 +214,7 @@ jobs:
           import sys
 
           kind = os.environ.get("DISPOSITION_KIND", "")
+          rebut = kind == "rebut"
           try:
               payload = json.loads(os.environ.get("COUNTEREVIDENCE_JSON", ""))
           except json.JSONDecodeError:
@@ -222,6 +226,7 @@ jobs:
           )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write("behavior=" + ("true" if behavior else "false") + "\n")
+              out.write("rebut=" + ("true" if rebut else "false") + "\n")
           if not behavior:
               sys.exit(0)
           head_sha = payload.get("head_sha")
@@ -500,9 +505,505 @@ jobs:
           retention-days: 1
           if-no-files-found: ignore
 
+  # rebut 仲裁: 独立 job(无 environment)先做形状/资格前置与防重掷检查, 再在
+  # review 槽调跨家族 review-arbiter --author-replies。overturn 且证据门通过才把
+  # rebut_arbiter 证据以 Silo d30 工件交给 control_job签发 v3 回执; 非 overturn
+  # 以 REBUT_NOT_OVERTURNED typed 失败终态, 不签发。防重掷记录
+  # gate-rebut-attempt-v1 与回执同 tier(d30)、immutable put, 检查在调模型之前。
+  rebut-arbitrate:
+    needs: replay-plan
+    if: ${{ !cancelled() && needs.replay-plan.result == 'success' && needs.replay-plan.outputs.rebut == 'true' }}
+    # review 槽(与 enforce job 同槽位): 宿主镜像已有 gate-hub(/opt/gate-hub)与
+    # /opt/review-auth; self-hosted 可达 tailnet Silo(enforce job 同样写 d30)。
+    runs-on: [self-hosted, linux, codex]
+    # 一次 arbiter 入口预算 REVIEW_GATE_TIMEOUT_S=900s + 收尾余量。
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      evidence_name: gate-rebut-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.SILO_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SILO_SECRET_KEY }}
+      SILO_STORE: ${{ github.workspace }}/_gate-rebut-src/scripts/silo_store.py
+      SILO_EXEC: ${{ github.workspace }}/_gate-rebut-src/scripts/silo_exec.sh
+    steps:
+      - name: Checkout rebut producer tools
+        env:
+          GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
+          GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
+          GATE_CHECKOUT_PATH: _gate-rebut-src
+          GATE_CHECKOUT_SPARSE: |
+            .github/actions/gate-aggregator/gate_action.py
+            scripts/gate_source.py
+            scripts/silo_store.py
+            scripts/silo_exec.sh
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
+          python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
+
+      - name: Validate rebuttal shape
+        env:
+          REBUTTAL_JSON: ${{ inputs.rebuttal_json }}
+          FINDING_ID_INPUT: ${{ inputs.finding_id }}
+          GATE_ACTION_PATH: ${{ github.workspace }}/_gate-rebut-src/.github/actions/gate-aggregator/gate_action.py
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import sys
+
+          spec = importlib.util.spec_from_file_location("gate_action_rebut_shape", os.environ["GATE_ACTION_PATH"])
+          gate_action = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = gate_action
+          spec.loader.exec_module(gate_action)
+          try:
+              payload = json.loads(os.environ.get("REBUTTAL_JSON", ""))
+          except json.JSONDecodeError:
+              print("::error::REBUT_INPUT_INVALID:payload_not_json", file=sys.stderr)
+              raise SystemExit(1)
+          reason = gate_action.rebuttal_shape_reason(payload, os.environ.get("FINDING_ID_INPUT", ""))
+          if reason is not None:
+              print(f"::error::REBUT_INPUT_INVALID:{reason}", file=sys.stderr)
+              raise SystemExit(1)
+          PY
+
+      - name: Resolve Silo hostname via MagicDNS
+        run: |
+          set -euo pipefail
+          SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          }
+          SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
+          if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          fi
+          if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
+          elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
+          else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
+          fi
+
+      - name: Resolve current PR head and canonical primary audit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PRIMARY_RUN_ID: ${{ inputs.primary_run_id }}
+          PRIMARY_RUN_ATTEMPT: ${{ inputs.primary_run_attempt }}
+        run: |
+          set -euo pipefail
+          test -n "$PRIMARY_RUN_ID"
+          test -n "$PRIMARY_RUN_ATTEMPT"
+          pr_json="$RUNNER_TEMP/current-pr.json"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$pr_json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" --argjson id "$GITHUB_REPOSITORY_ID" \
+            '.head.sha and .base.sha and (.head.repo.full_name == $repo) and ($id > 0)' \
+            "$pr_json" > /dev/null
+          head_sha="$(jq -r '.head.sha' "$pr_json")"
+          terminal_dir="$RUNNER_TEMP/current-gate-terminal"
+          mkdir -p "$terminal_dir"
+          terminal_name="gate-terminal-v1-${GITHUB_REPOSITORY_ID}-${head_sha}-${PRIMARY_RUN_ID}-${PRIMARY_RUN_ATTEMPT}"
+          terminal_key="d30/${GITHUB_REPOSITORY_ID}/${terminal_name}/gate-terminal.json"
+          terminal_path="$terminal_dir/gate-terminal.json"
+          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || { echo "::error::SILO_ACCESS_KEY 未传入" >&2; exit 1; }
+          set +e
+          "$SILO_EXEC" get --key "$terminal_key" --dest "$terminal_path"
+          terminal_rc=$?
+          set -e
+          if [ "$terminal_rc" -ne 0 ]; then
+            echo "::error::DISPOSITION-AUDIT-ATTEMPT-UNRESOLVED reason=terminal_fetch_failed rc=${terminal_rc} key=${terminal_key}" >&2
+            exit 1
+          fi
+          audit_attempt="$(python3 - "$terminal_path" "$PRIMARY_RUN_ATTEMPT" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          MARKER = "DISPOSITION-AUDIT-ATTEMPT-UNRESOLVED"
+
+          def fail(reason):
+              print(f"{MARKER} reason={reason}", file=sys.stderr)
+              raise SystemExit(1)
+
+          path = Path(sys.argv[1])
+          try:
+              referenced = int(sys.argv[2])
+          except ValueError:
+              fail(f"referenced_attempt_invalid value={sys.argv[2]!r}")
+          if referenced < 1:
+              fail(f"referenced_attempt_invalid value={sys.argv[2]!r}")
+          if not path.is_file():
+              fail(f"terminal_missing path={path}")
+          try:
+              envelope = json.loads(path.read_text(encoding="utf-8"))
+          except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+              fail(f"terminal_unreadable path={path}")
+          if not isinstance(envelope, dict) or envelope.get("kind") != "gate_terminal" or envelope.get("schema_version") != 1:
+              fail("terminal_not_gate_terminal")
+          if envelope.get("run_attempt") != referenced:
+              fail(f"terminal_attempt_mismatch recorded={envelope.get('run_attempt')!r} referenced={referenced}")
+          audit = envelope.get("audit")
+          if not isinstance(audit, dict) or audit.get("available") is not True:
+              fail("audit_unavailable_in_terminal")
+          source = audit.get("source_attempt")
+          if type(source) is not int or source < 1:
+              fail(f"audit_source_attempt_invalid value={source!r}")
+          print(source)
+          PY
+          )"
+          echo "DISPOSITION-AUDIT-ATTEMPT-RESOLVED audit_attempt=${audit_attempt} run_attempt=${PRIMARY_RUN_ATTEMPT}"
+          audit_dir="$RUNNER_TEMP/current-primary-audit"
+          mkdir -p "$audit_dir"
+          audit_name="primary-audit-v2-${GITHUB_REPOSITORY_ID}-${head_sha}-${PRIMARY_RUN_ID}-${audit_attempt}"
+          silo_key="d14/${GITHUB_REPOSITORY_ID}/${audit_name}/primary-review-audit.json"
+          dest="$audit_dir/primary-review-audit.json"
+          set +e
+          "$SILO_EXEC" get --key "$silo_key" --dest "$dest"
+          silo_rc=$?
+          set -e
+          if [ "$silo_rc" -eq 2 ]; then
+            gh run download -R "$GITHUB_REPOSITORY" "$PRIMARY_RUN_ID" --name "$audit_name" --dir "$audit_dir"
+          elif [ "$silo_rc" -ne 0 ]; then
+            echo "::error::Silo get failed for canonical primary audit (exit=${silo_rc})" >&2
+            exit "$silo_rc"
+          fi
+          audit_path="$(find "$audit_dir" -type f -name '*.json' -print -quit)"
+          test -n "$audit_path"
+          jq -e --arg head "$head_sha" --argjson pr "$PR_NUMBER" --argjson run "$PRIMARY_RUN_ID" --argjson attempt "$audit_attempt" \
+            '.head_sha == $head and (.pr == $pr or .pr_number == $pr) and .run_id == $run and .run_attempt == $attempt' "$audit_path" > /dev/null
+          {
+            echo "AUDIT_PATH=$audit_path"
+            echo "CURRENT_HEAD_SHA=$head_sha"
+          } >> "$GITHUB_ENV"
+
+      - name: Check rebut eligibility
+        id: eligibility
+        env:
+          FINDING_ID_INPUT: ${{ inputs.finding_id }}
+          GATE_ACTION_PATH: ${{ github.workspace }}/_gate-rebut-src/.github/actions/gate-aggregator/gate_action.py
+        run: |
+          set -euo pipefail
+          python3 - "$AUDIT_PATH" <<'PY'
+          import importlib.util
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("gate_action_rebut_eligibility", os.environ["GATE_ACTION_PATH"])
+          gate_action = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = gate_action
+          spec.loader.exec_module(gate_action)
+          audit = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          findings = (audit.get("result") or {}).get("findings") or []
+          target = os.environ["FINDING_ID_INPUT"]
+          matches = [f for f in findings if isinstance(f, dict) and f.get("id") == target]
+          if len(matches) != 1:
+              print(f"::error::REBUT_NOT_ELIGIBLE:finding_not_found count={len(matches)}", file=sys.stderr)
+              raise SystemExit(1)
+          finding = matches[0]
+          reason = gate_action.rebut_eligibility_reason(audit, finding)
+          if reason is not None:
+              print(f"::error::REBUT_NOT_ELIGIBLE:{reason}", file=sys.stderr)
+              raise SystemExit(1)
+          matrix = audit.get("blocking_matrix") or {}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("finding_key=" + gate_action.canonical_finding_key(finding) + "\n")
+              out.write("tier=" + str(matrix.get("tier")) + "\n")
+          PY
+
+      - name: Check rebut attempt tombstone
+        id: tombstone_check
+        env:
+          FINDING_KEY: ${{ steps.eligibility.outputs.finding_key }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+
+          identity = json.dumps(
+              [os.environ["CURRENT_HEAD_SHA"], os.environ["FINDING_KEY"]],
+              ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+          )
+          name = "gate-rebut-attempt-v1-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("attempt_name=" + name + "\n")
+          PY
+          attempt_name="$(grep '^attempt_name=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
+          test -n "$attempt_name"
+          dest="$RUNNER_TEMP/rebut-attempt-existing.json"
+          rm -f "$dest"
+          set +e
+          "$SILO_EXEC" get --key "d30/${GITHUB_REPOSITORY_ID}/${attempt_name}/rebut-attempt.json" --dest "$dest"
+          tombstone_rc=$?
+          set -e
+          if [ "$tombstone_rc" -eq 0 ]; then
+            prior_decision="$(jq -r '.decision // "unknown"' "$dest" 2>/dev/null || echo unknown)"
+            echo "::error::REBUT_ALREADY_ATTEMPTED:${prior_decision}" >&2
+            exit 1
+          fi
+          if [ "$tombstone_rc" -ne 2 ]; then
+            echo "::error::REBUT_ATTEMPT-LOOKUP-FAILED rc=${tombstone_rc} name=${attempt_name}" >&2
+            exit 1
+          fi
+          echo "rebut attempt tombstone absent; proceeding to arbitration"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ env.CURRENT_HEAD_SHA }}
+          path: rebut-worktree
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Materialize review scope commits
+        working-directory: rebut-worktree
+        env:
+          GATE_SOURCE_PATH: ${{ github.workspace }}/_gate-rebut-src/scripts/gate_source.py
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/rebut_scope.py" <<'PY'
+          import importlib.util
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          spec = importlib.util.spec_from_file_location("gate_source_rebut", os.environ["GATE_SOURCE_PATH"])
+          gate_source = importlib.util.module_from_spec(spec)
+          sys.modules[spec.name] = gate_source
+          spec.loader.exec_module(gate_source)
+          audit = json.loads(Path(os.environ["AUDIT_PATH"]).read_text(encoding="utf-8"))
+          repository = audit["repository"]
+          head, base = audit["head_sha"], audit["base_sha"]
+          merge_base_sha = audit.get("merge_base_sha") or base
+          repo = Path.cwd()
+
+          def present(sha):
+              probe = subprocess.run(
+                  ["git", "cat-file", "-e", sha + "^{commit}"], cwd=repo,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+              return probe.returncode == 0
+
+          mode = gate_source.declared_mode()
+          if mode == gate_source.MODE_SERVICE:
+              gate_source.ensure_commits(repo, repository, head, merge_base_sha)
+              gate_source.ensure_commits(repo, repository, base, merge_base_sha)
+          else:
+              for sha in (head, base, merge_base_sha):
+                  if not present(sha):
+                      subprocess.run(
+                          ["git", "fetch", "--no-tags", "--depth=1", "origin", sha],
+                          cwd=repo, check=True)
+          for sha in (head, base, merge_base_sha):
+              if not present(sha):
+                  raise SystemExit("REBUT_SCOPE_PREPARE_FAILED sha=" + sha)
+          gate_source.clear_false_shallow_boundaries(repo)
+          if subprocess.run(
+              ["git", "merge-base", "--is-ancestor", head, "HEAD"], cwd=repo,
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+          ).returncode != 0:
+              raise SystemExit("REBUT_SCOPE_PREPARE_FAILED lineage")
+          print("REBUT-SCOPE-READY mode=" + mode + " head=" + head + " base=" + base + " merge_base=" + merge_base_sha)
+          PY
+          if ! python3 "${RUNNER_TEMP}/rebut_scope.py"; then
+            echo "::error::REBUT_SCOPE_PREPARE_FAILED" >&2
+            exit 1
+          fi
+
+      - name: Run cross-family arbiter on rebuttal
+        id: arbitrate
+        working-directory: rebut-worktree
+        env:
+          REBUTTAL_JSON: ${{ inputs.rebuttal_json }}
+          GATE_TIER: ${{ steps.eligibility.outputs.tier }}
+          REVIEW_RUN_MODE: PAYLOAD_ONLY
+          REVIEW_GATE_TIMEOUT_S: "900"
+          GITHUB_SHA: ${{ env.CURRENT_HEAD_SHA }}
+        run: |
+          set -u
+          out_dir="$RUNNER_TEMP/rebut-arbitrate"
+          mkdir -p "$out_dir"
+          replies_out="$out_dir/author-replies.json"
+          arbiter_out="$out_dir/arbiter-audit.json"
+          arbiter_stderr="$out_dir/arbiter-stderr.log"
+          rm -f "$replies_out" "$arbiter_out"
+          if ! python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          payload = json.loads(os.environ["REBUTTAL_JSON"])
+          head = os.environ["CURRENT_HEAD_SHA"]
+          dest = Path(os.environ["RUNNER_TEMP"]) / "rebut-arbitrate" / "author-replies.json"
+          dest.write_text(json.dumps(
+              {"schema": "author-replies/v1", "head": head, "replies": [payload]},
+              ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+          ), encoding="utf-8")
+          PY
+          then
+            echo "::error::REBUT_ARBITER_FAILED:materialize_replies" >&2
+            exit 1
+          fi
+          set +e
+          python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-arbiter" \
+            --primary-audit "$AUDIT_PATH" \
+            --author-replies "$replies_out" \
+            --out "$arbiter_out" --prior-rounds 0 \
+            >"$arbiter_stderr" 2>&1
+          arb_rc=$?
+          set -e
+          if [ "$arb_rc" -ne 0 ]; then
+            rm -f "$arbiter_out"
+          fi
+          {
+            echo "arbiter_exit=$arb_rc"
+            echo "arbiter_path=$arbiter_out"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Extract rebut arbitration decision
+        id: extract
+        env:
+          ARBITER_EXIT: ${{ steps.arbitrate.outputs.arbiter_exit }}
+          ARBITER_PATH: ${{ steps.arbitrate.outputs.arbiter_path }}
+          ATTEMPT_NAME: ${{ steps.tombstone_check.outputs.attempt_name }}
+          FINDING_KEY: ${{ steps.eligibility.outputs.finding_key }}
+          FINDING_ID_INPUT: ${{ inputs.finding_id }}
+          REBUTTAL_JSON: ${{ inputs.rebuttal_json }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          out_lines = []
+          def emit(key, value):
+              out_lines.append(f"{key}={value}")
+          if os.environ.get("ARBITER_EXIT", "") != "0":
+              print(f"::error::REBUT_ARBITER_FAILED:exit={os.environ.get('ARBITER_EXIT', '')}", file=sys.stderr)
+              raise SystemExit(1)
+          arbiter_path = Path(os.environ["ARBITER_PATH"])
+          audit_path = Path(os.environ["AUDIT_PATH"])
+          arbiter_bytes = arbiter_path.read_bytes()
+          record = json.loads(arbiter_bytes.decode("utf-8"))
+          audit_bytes = audit_path.read_bytes()
+          if record.get("head_sha") != os.environ["CURRENT_HEAD_SHA"]:
+              print("::error::REBUT_ARBITER_BINDING_INVALID:head_sha", file=sys.stderr)
+              raise SystemExit(1)
+          if record.get("primary_audit_digest") != hashlib.sha256(audit_bytes).hexdigest():
+              print("::error::REBUT_ARBITER_BINDING_INVALID:primary_audit_digest", file=sys.stderr)
+              raise SystemExit(1)
+          finding_id = os.environ["FINDING_ID_INPUT"]
+          rows = [d for d in record.get("decisions") or [] if isinstance(d, dict) and d.get("finding_id") == finding_id]
+          arbiter_digest = hashlib.sha256(arbiter_bytes).hexdigest()
+          decision = "undetermined"
+          evidence = None
+          if len(rows) == 1:
+              row = rows[0]
+              raw_decision = row.get("decision")
+              if raw_decision == "overturn":
+                  check_ids = row.get("evidence_check_ids") or []
+                  own_ok = set()
+                  for record_entry in record.get("premise_checks") or []:
+                      if not isinstance(record_entry, dict) or record_entry.get("id") != finding_id:
+                          continue
+                      for check in record_entry.get("checks") or []:
+                          if isinstance(check, dict) and check.get("status") == "ok" and int(check.get("output_bytes") or 0) > 0:
+                              own_ok.add(check.get("id"))
+                  families_ok = bool(str(row.get("producer_family") or "").strip()) and bool(str(row.get("arbiter_family") or "").strip())
+                  if check_ids and families_ok and any(cid in own_ok for cid in check_ids):
+                      decision = "overturn"
+                      rebuttal = json.loads(os.environ.get("REBUTTAL_JSON", "{}"))
+                      evidence = {
+                          "kind": "rebut_arbiter",
+                          "decision": "overturn",
+                          "arbiter_audit_digest": arbiter_digest,
+                          "producer_family": row.get("producer_family"),
+                          "arbiter_family": row.get("arbiter_family"),
+                          "evidence_check_ids": list(check_ids),
+                          "citations": rebuttal.get("citations") or [],
+                      }
+                  else:
+                      decision = "undetermined"
+              elif raw_decision == "uphold":
+                  decision = "uphold"
+          temp_root = Path(os.environ["RUNNER_TEMP"])
+          if evidence is not None:
+              evidence_dir = temp_root / "rebut-evidence"
+              evidence_dir.mkdir(parents=True, exist_ok=True)
+              (evidence_dir / "rebut-evidence.json").write_text(
+                  json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
+                  encoding="utf-8",
+              )
+          attempt_dir = temp_root / "rebut-attempt"
+          attempt_dir.mkdir(parents=True, exist_ok=True)
+          (attempt_dir / "rebut-attempt.json").write_text(json.dumps({
+              "schema": "gate-rebut-attempt/v1",
+              "attempt_name": os.environ.get("ATTEMPT_NAME", ""),
+              "head_sha": os.environ["CURRENT_HEAD_SHA"],
+              "finding_id": finding_id,
+              "finding_key": os.environ.get("FINDING_KEY", ""),
+              "decision": decision,
+              "arbiter_audit_digest": arbiter_digest,
+          }, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+          emit("decision", decision)
+          emit("tombstone_ready", "true")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("\n".join(out_lines) + "\n")
+          PY
+
+      - name: Record rebut attempt tombstone
+        if: steps.extract.outputs.tombstone_ready == 'true'
+        env:
+          ATTEMPT_NAME: ${{ steps.tombstone_check.outputs.attempt_name }}
+        run: |
+          set -euo pipefail
+          test -n "$ATTEMPT_NAME"
+          "$SILO_EXEC" put-dir \
+            --tier d30 \
+            --repo-id "$GITHUB_REPOSITORY_ID" \
+            --name "$ATTEMPT_NAME" \
+            --dir "$RUNNER_TEMP/rebut-attempt" \
+            --immutable-receipt
+
+      - name: Fail rebut when not overturned
+        if: steps.extract.outputs.decision != 'overturn'
+        env:
+          DECISION: ${{ steps.extract.outputs.decision }}
+        run: |
+          set -euo pipefail
+          echo "::error::REBUT_NOT_OVERTURNED:${DECISION}" >&2
+          exit 1
+
+      - name: Publish rebut evidence to Silo
+        if: steps.extract.outputs.decision == 'overturn'
+        env:
+          EVIDENCE_NAME: gate-rebut-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          "$SILO_EXEC" put-dir \
+            --tier d30 \
+            --repo-id "$GITHUB_REPOSITORY_ID" \
+            --name "$EVIDENCE_NAME" \
+            --dir "$RUNNER_TEMP/rebut-evidence"
+
   control:
-    needs: [replay-plan, replay]
-    if: ${{ !cancelled() && needs.replay-plan.result == 'success' && (needs.replay.result == 'success' || needs.replay.result == 'skipped') }}
+    needs: [replay-plan, replay, rebut-arbitrate]
+    if: ${{ !cancelled() && needs.replay-plan.result == 'success' && (needs.replay.result == 'success' || needs.replay.result == 'skipped') && (needs.rebut-arbitrate.result == 'success' || needs.rebut-arbitrate.result == 'skipped') }}
     # Keep the environment so any future protection can be configured in GitHub.
     environment:
       name: gate-disposition
@@ -532,13 +1033,13 @@ jobs:
           DISPOSITION_TRACKING_ISSUE: ${{ inputs.tracking_issue }}
         run: |
           set -euo pipefail
-          hint="no disposition evidence arrived with this request. A false-positive needs counterevidence_json (a JSON object with non-empty command, output, result=refuted and pointer); a deferred needs tracking_issue; a rejected needs a non-empty reason and a sol_verify-origin finding. If your caller only declares the legacy five inputs (pr_number, primary_run_id, primary_run_attempt, finding_id, reason) it cannot forward any of them: expose and forward disposition, counterevidence_json and tracking_issue, then retry. An empty value here means the evidence was not sent by this request, not that the calling repository has migrated."
+          hint="no disposition evidence arrived with this request. A false-positive needs counterevidence_json (a JSON object with non-empty command, output, result=refuted and pointer); a deferred needs tracking_issue; a rejected needs a non-empty reason and a sol_verify-origin finding; a rebut needs rebuttal_json (one author-reply object, arbitrated before issuance). If your caller only declares the legacy five inputs (pr_number, primary_run_id, primary_run_attempt, finding_id, reason) it cannot forward any of them: expose and forward disposition, counterevidence_json and tracking_issue, then retry. An empty value here means the evidence was not sent by this request, not that the calling repository has migrated."
           # Same normalization as issue_receipt.py: an empty disposition is the
           # false-positive default there, so it is checked as false-positive here.
           kind="${DISPOSITION_KIND:-}"
           [ -n "$kind" ] || kind=false-positive
-          if [ "$kind" != false-positive ] && [ "$kind" != deferred ] && [ "$kind" != rejected ]; then
-            echo "::error::DISPOSITION_INPUT_PREFLIGHT_FAILED: disposition is '$kind', not false-positive, deferred or rejected. $hint" >&2
+          if [ "$kind" != false-positive ] && [ "$kind" != deferred ] && [ "$kind" != rejected ] && [ "$kind" != rebut ]; then
+            echo "::error::DISPOSITION_INPUT_PREFLIGHT_FAILED: disposition is '$kind', not false-positive, deferred, rejected or rebut. $hint" >&2
             exit 1
           fi
           if [ "$kind" = false-positive ] && [ -z "${DISPOSITION_COUNTEREVIDENCE_JSON:-}" ]; then
@@ -875,6 +1376,17 @@ jobs:
             exit 1
           }
 
+      - name: Fetch rebut arbitration evidence
+        if: ${{ inputs.disposition == 'rebut' }}
+        env:
+          EVIDENCE_NAME: ${{ needs.rebut-arbitrate.outputs.evidence_name }}
+          EVIDENCE_DIR: ${{ runner.temp }}/rebut-evidence
+        run: |
+          set -euo pipefail
+          test -n "$EVIDENCE_NAME"
+          mkdir -p "$EVIDENCE_DIR"
+          "$SILO_EXEC" get --key "d30/${GITHUB_REPOSITORY_ID}/${EVIDENCE_NAME}/rebut-evidence.json" --dest "$EVIDENCE_DIR/rebut-evidence.json"
+
       - name: Issue immutable disposition artifact
         id: disposition
         env:
@@ -885,6 +1397,7 @@ jobs:
           DISPOSITION_KIND: ${{ inputs.disposition }}
           DISPOSITION_COUNTEREVIDENCE_JSON: ${{ inputs.counterevidence_json }}
           DISPOSITION_TRACKING_ISSUE: ${{ inputs.tracking_issue }}
+          DISPOSITION_REBUTTAL_JSON: ${{ inputs.rebuttal_json }}
           DISPOSITION_APPROVER: ${{ github.actor }}
           DISPOSITION_APPROVER_ID: ${{ github.actor_id }}
           DISPOSITION_REPOSITORY: ${{ github.repository }}
@@ -945,6 +1458,10 @@ jobs:
           fi
           fi
           CALLER_HEAD_DIR="${CALLER_HEAD_DIR:-}"
+          counterevidence_arg="$DISPOSITION_COUNTEREVIDENCE_JSON"
+          if [ "$DISPOSITION_KIND" = rebut ]; then
+            counterevidence_arg="$(cat "${RUNNER_TEMP}/rebut-evidence/rebut-evidence.json")"
+          fi
           approved_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           output="$(python3 _gate-disposition-src/.github/actions/gate-disposition/issue_receipt.py issue \
             --output-dir "$OUTPUT_DIR" --audit-path "$AUDIT_PATH" \
@@ -952,7 +1469,8 @@ jobs:
             --head-sha "$CURRENT_HEAD_SHA" --finding-id "$FINDING_ID" \
             --reason "$DISPOSITION_REASON" --scope-json "$CURRENT_SCOPE_JSON" \
             --repository "$DISPOSITION_REPOSITORY" --disposition "$DISPOSITION_KIND" \
-            --counterevidence-json "$DISPOSITION_COUNTEREVIDENCE_JSON" \
+            --counterevidence-json "$counterevidence_arg" \
+            --rebuttal-json "${DISPOSITION_REBUTTAL_JSON:-}" \
             --tracking-issue "$DISPOSITION_TRACKING_ISSUE" \
             --approver "$DISPOSITION_APPROVER" \
             --approver-id "$DISPOSITION_APPROVER_ID" \
@@ -960,6 +1478,9 @@ jobs:
             --repo-dir "$CALLER_HEAD_DIR")"
           artifact_name="$(printf '%s' "$output" | jq -r '.artifact')"
           test -n "$artifact_name" && echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
+          if [ "$DISPOSITION_KIND" = rebut ]; then
+            echo "REBUT_RECEIPT_ISSUED artifact_name=$artifact_name"
+          fi
           if [ "${BEHAVIOR:-}" != true ] && [ "$mode" = service ]; then
             flock --unlock "$source_lock_fd"
           fi

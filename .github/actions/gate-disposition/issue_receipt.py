@@ -27,7 +27,7 @@ from xml.etree import ElementTree as ET
 SAFE_COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 TRACKING_ISSUE_URL = re.compile(r"https://github\.com/([^/]+)/([^/]+)/issues/([1-9][0-9]*)")
 COUNTEREVIDENCE_FIELDS = ("command", "output", "result", "pointer")
-DISPOSITIONS = frozenset({"false-positive", "deferred", "rejected"})
+DISPOSITIONS = frozenset({"false-positive", "deferred", "rejected", "rebut"})
 # gate-hub design 261122 §8.4/§8.9: rejecting a test_integrity or security
 # finding requires owner confirmation; no owner-confirmation flow exists yet,
 # so issuance refuses these categories outright for rejected.
@@ -62,6 +62,20 @@ def _load_behavior():
 
 
 _BEHAVIOR = _load_behavior()
+
+
+def _load_gate_action():
+    path = Path(__file__).resolve().parents[1] / "gate-aggregator" / "gate_action.py"
+    spec = importlib.util.spec_from_file_location("gate_action_from_disposition", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"gate_action module is unavailable: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_GATE_ACTION = _load_gate_action()
 
 
 def _require_head_objects(head_sha: str, pathspec: str, repo_dir: Path) -> None:
@@ -494,7 +508,7 @@ def _receipt_fields(args: argparse.Namespace, envelope: dict[str, Any]) -> dict[
     reason = str(_required(args, envelope, "reason", "DISPOSITION_REASON"))
     disposition = _value(args, envelope, "disposition", "DISPOSITION_KIND") or "false-positive"
     if disposition not in DISPOSITIONS:
-        raise ValueError("disposition must be false-positive, deferred or rejected")
+        raise ValueError("disposition must be false-positive, deferred, rejected or rebut")
     repository = _value(args, envelope, "repository", "GITHUB_REPOSITORY")
     counterevidence_raw = _value(args, envelope, "counterevidence_json", "DISPOSITION_COUNTEREVIDENCE_JSON")
     tracking_issue = _value(args, envelope, "tracking_issue", "DISPOSITION_TRACKING_ISSUE")
@@ -530,6 +544,18 @@ def _receipt_fields(args: argparse.Namespace, envelope: dict[str, Any]) -> dict[
         raise ValueError(coverage_error)
     if disposition == "false-positive" and matching.get("trigger_kind") != "inferred":
         raise ValueError("finding_id must identify an inferred P1 finding")
+    if disposition == "rebut":
+        rebuttal_raw = _value(args, envelope, "rebuttal_json", "DISPOSITION_REBUTTAL_JSON")
+        if rebuttal_raw is not None and rebuttal_raw != "":
+            rebuttal = json.loads(rebuttal_raw) if isinstance(rebuttal_raw, str) else rebuttal_raw
+            shape_reason = _GATE_ACTION.rebuttal_shape_reason(rebuttal, finding_id)
+            if shape_reason is not None:
+                raise ValueError(f"REBUT_INPUT_INVALID:{shape_reason}")
+        if matching.get("trigger_kind") != "inferred":
+            raise ValueError("rebut_requires_inferred_trigger")
+        eligibility_reason = _GATE_ACTION.rebut_eligibility_reason(audit, matching)
+        if eligibility_reason is not None:
+            raise ValueError(f"REBUT_NOT_ELIGIBLE:{eligibility_reason}")
     if disposition == "rejected":
         # gate-hub design 261122 §8.9: rejected is an evidence-free rejection
         # exit ONLY for sol verifier findings. A primary-review finding (no
@@ -579,6 +605,14 @@ def _receipt_fields(args: argparse.Namespace, envelope: dict[str, Any]) -> dict[
                 counterevidence["command"], head_sha, repo_dir,
                 match_expectation=match_expectation, base_sha=scope["base_sha"],
             )
+    elif disposition == "rebut":
+        if counterevidence_raw is None or counterevidence_raw == "":
+            raise ValueError("rebut_evidence_required")
+        evidence = json.loads(counterevidence_raw) if isinstance(counterevidence_raw, str) else counterevidence_raw
+        evidence_reason = _GATE_ACTION.rebut_evidence_reason(evidence)
+        if evidence_reason is not None:
+            raise ValueError(evidence_reason)
+        counterevidence = evidence
     elif disposition == "deferred":
         # deferred's evidence contract is unchanged (gate-hub#1072 ruling 4(a));
         # rejected never enters this branch — it was fully guarded above and
@@ -684,7 +718,7 @@ def _parser() -> argparse.ArgumentParser:
         "repository-id", "pr-number", "head-sha", "finding-id", "scope-json",
         "approver", "approver-id", "approved-at", "triggering-actor",
         "repository", "disposition", "counterevidence-json", "tracking-issue",
-        "repo-dir",
+        "repo-dir", "rebuttal-json",
     ):
         sub.add_argument(f"--{name}", dest=name.replace("-", "_"))
     return parser

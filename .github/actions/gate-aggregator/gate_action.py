@@ -129,13 +129,13 @@ def gate_covered(finding_id: Any, gate_actions: Mapping[str, str] | None) -> boo
     return bool(gate_actions) and gate_actions.get(finding_id) in COVERING_GATE_ACTIONS
 
 
-def deferred_release_allowed(
+def _must_respond_release_allowed(
     receipt: Any,
     *,
     primary: Any,
     gate_actions: Mapping[str, str] | None,
 ) -> bool:
-    """v1 blocking matrix: deferred releases only a must_respond finding.
+    """v1 blocking matrix: deferred and rebut release only must_respond findings.
 
     A v3 receipt carries ``finding_key`` as the binding target and a human
     ``finding_id`` that may drift across same-head reruns. Resolve the
@@ -172,6 +172,26 @@ def deferred_release_allowed(
             if action is not None:
                 break
     return action == "must_respond"
+
+
+def deferred_release_allowed(
+    receipt: Any,
+    *,
+    primary: Any,
+    gate_actions: Mapping[str, str] | None,
+) -> bool:
+    """Deferred receipts release only a must_respond finding (见 helper)。"""
+    return _must_respond_release_allowed(receipt, primary=primary, gate_actions=gate_actions)
+
+
+def rebut_release_allowed(
+    receipt: Any,
+    *,
+    primary: Any,
+    gate_actions: Mapping[str, str] | None,
+) -> bool:
+    """Rebut receipts release only a must_respond finding (一期锁定，与 deferred 同门)。"""
+    return _must_respond_release_allowed(receipt, primary=primary, gate_actions=gate_actions)
 
 
 def gate_coverable(audit: dict[str, Any], finding: Any) -> bool:
@@ -221,6 +241,137 @@ def deferred_gate_rejected(audit: dict[str, Any], finding: Any) -> bool:
     if isinstance(matrix, dict) and matrix.get("version") == 1 and matrix.get("tier") in SUPPORTED_TIERS:
         action = finding.get("gate_action")
     return action != "must_respond"
+
+
+# Rebut (gate-v2 disposition) 资格: 一期仅 must_respond, 两判据并集排除——
+# arbiter 的 security 红线(``redline`` 字段)与回执侧 owner-protected 类别。
+# SECURITY_REDLINES 与 gate-hub verdict_normalize
+# COMPLEXITY_CAP_EXEMPT_REDLINES 同值(arbiter is_security_redline 判据集),
+# 是签发与消费两侧共用的唯一副本;消费侧只能复核其投影内可见的类别/gate_action。
+SECURITY_REDLINES = frozenset(
+    {"越权访问", "注入类（SQLi/XSS/SSRF）", "认证/授权缺陷", "PII 泄露"}
+)
+REBUT_OWNER_PROTECTED_CATEGORIES = frozenset({"test_integrity", "security"})
+REBUT_EVIDENCE_KIND = "rebut_arbiter"
+
+
+def _is_security_redline(finding: Any) -> bool:
+    if not isinstance(finding, dict):
+        return False
+    redline = finding.get("redline")
+    return isinstance(redline, str) and redline in SECURITY_REDLINES
+
+
+def rebut_eligibility_reason(audit: Any, finding: Any) -> str | None:
+    """REBUT_NOT_ELIGIBLE reason for one audit finding, or None when eligible.
+
+    Issuance (issue_receipt) and the workflow arbiter preflight share this
+    single qualification point; consumption re-checks gate_action/category
+    via rebut_release_allowed and the category guard in dispositions.
+    saas must_respond is eligible at every supported tier.
+    """
+    if not isinstance(finding, dict):
+        return "finding_invalid"
+    matrix = audit.get("blocking_matrix") if isinstance(audit, dict) else None
+    if not (
+        isinstance(matrix, dict)
+        and matrix.get("version") == 1
+        and matrix.get("tier") in SUPPORTED_TIERS
+    ):
+        return "legacy_audit"
+    if finding.get("gate_action") != "must_respond":
+        return "gate_action_not_must_respond"
+    if finding.get("category") in REBUT_OWNER_PROTECTED_CATEGORIES:
+        return "owner_protected_category"
+    if _is_security_redline(finding):
+        return "security_redline"
+    return None
+
+
+def _citation_shape_reason(citation: Any) -> str | None:
+    if not isinstance(citation, dict):
+        return "citation_not_object"
+    file_name = citation.get("file")
+    if (
+        not isinstance(file_name, str)
+        or not file_name.strip()
+        or file_name.startswith("/")
+        or ".." in file_name.split("/")
+    ):
+        return "citation_file_invalid"
+    line = citation.get("line")
+    if type(line) is not int or line < 1:
+        return "citation_line_invalid"
+    quote = citation.get("quote")
+    if not isinstance(quote, str) or not quote.strip():
+        return "citation_quote_empty"
+    return None
+
+
+def _citations_reason(citations: Any) -> str | None:
+    if not isinstance(citations, list) or not citations:
+        return "citations_empty"
+    for citation in citations:
+        reason = _citation_shape_reason(citation)
+        if reason is not None:
+            return reason
+    return None
+
+
+def rebuttal_shape_reason(payload: Any, finding_id: Any) -> str | None:
+    """Shape of one rebuttal_json author-reply object, or a reason token.
+
+    The caller wraps the token as REBUT_INPUT_INVALID:<reason>. Citation
+    truth (quote matches the head tree) is judged later by review-arbiter's
+    citation_matches against the checkout; this checks structure only.
+    """
+    if not isinstance(payload, dict):
+        return "payload_not_object"
+    if not isinstance(finding_id, str) or not finding_id:
+        return "finding_id_missing"
+    if payload.get("finding_id") != finding_id:
+        return "finding_id_mismatch"
+    if payload.get("decision") != "rebut":
+        return "decision_not_rebut"
+    reason_text = payload.get("reason")
+    if not isinstance(reason_text, str) or not reason_text.strip():
+        return "reason_empty"
+    return _citations_reason(payload.get("citations"))
+
+
+def rebut_evidence_reason(evidence: Any) -> str | None:
+    """Shape of the rebut_arbiter counterevidence object, or a reason token.
+
+    Shared by issuance and receipt consumption so a producer-written
+    receipt is judged by the same field rules on both sides of the wire.
+    """
+    if not isinstance(evidence, dict):
+        return "rebut_evidence_required"
+    if evidence.get("kind") != REBUT_EVIDENCE_KIND:
+        return "rebut_evidence_kind_invalid"
+    if evidence.get("decision") != "overturn":
+        return "rebut_evidence_not_overturn"
+    digest = evidence.get("arbiter_audit_digest")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(char not in "0123456789abcdef" for char in digest)
+    ):
+        return "rebut_evidence_digest_invalid"
+    for field in ("producer_family", "arbiter_family"):
+        value = evidence.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return "rebut_evidence_family_invalid"
+    check_ids = evidence.get("evidence_check_ids")
+    if (
+        not isinstance(check_ids, list)
+        or not check_ids
+        or any(not isinstance(item, str) or not item.strip() for item in check_ids)
+    ):
+        return "rebut_evidence_check_ids_invalid"
+    if _citations_reason(evidence.get("citations")) is not None:
+        return "rebut_citations_invalid"
+    return None
 
 
 def validated_canonical_findings(

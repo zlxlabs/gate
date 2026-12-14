@@ -54,12 +54,15 @@ TERMINAL_DECISIONS = frozenset(
     {"collecting", "converged", "manual_required", "fail_closed"}
 )
 RECEIPT_KIND = "canonical_primary"
-DISPOSITION_KINDS = frozenset({"false-positive", "deferred", "rejected"})  # + "rejected" per gate-hub design 261122 §8.9: sol_verify origin only, owner-protected categories refused at issuance
+DISPOSITION_KINDS = frozenset({"false-positive", "deferred", "rejected", "rebut"})  # + "rejected" per gate-hub design 261122 §8.9: sol_verify origin only, owner-protected categories refused at issuance; + "rebut": cross-family arbiter overturn only, must_respond only
 DISPOSITION_RECEIPT_SCHEMA_VERSION = 3
 DISPOSITION_RECEIPT_KIND = f"gate-disposition-receipt-v{DISPOSITION_RECEIPT_SCHEMA_VERSION}"
 # gate-hub#1072 ruling 4(a): a deferred receipt may not release a P1 at any
 # tier — issuance and consumption share this single reason-code constant.
 DEFERRED_RECEIPT_REJECT_REASON = "deferred_not_allowed_for_tier"
+# Rebut receipts release must_respond findings only (一期, all tiers incl. saas);
+# issuance and consumption share this reason-code constant.
+REBUT_RECEIPT_REJECT_REASON = "rebut_not_allowed_for_gate_action"
 DISPOSITION_REASON_DISPLAY_MAX = 500
 COUNTEREVIDENCE_RERUN_TIMEOUT_S: int = 30
 # Locked contract for disposition audit_digest (gate#90). Adding or removing a
@@ -89,6 +92,8 @@ gate_coverable = _GATE_ACTION.gate_coverable
 coverable_matches = _GATE_ACTION.coverable_matches
 gate_coverable_error = _GATE_ACTION.gate_coverable_error
 deferred_gate_rejected = _GATE_ACTION.deferred_gate_rejected
+rebut_evidence_reason = _GATE_ACTION.rebut_evidence_reason
+rebut_release_allowed = _GATE_ACTION.rebut_release_allowed
 GATE_ACTION_ISSUANCE_ERROR = _GATE_ACTION.GATE_ACTION_ISSUANCE_ERROR
 COUNTEREVIDENCE_ARGV_CONTRACT_VERSION = _COUNTEREVIDENCE_ARGV.COUNTEREVIDENCE_ARGV_CONTRACT_VERSION
 COUNTEREVIDENCE_ARGV_TEMPLATE = _COUNTEREVIDENCE_ARGV.COUNTEREVIDENCE_ARGV_TEMPLATE

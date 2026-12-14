@@ -33,6 +33,7 @@ if _RECEIPTS is None:
 
 from gate_convergence_contract import (
     DEFERRED_RECEIPT_REJECT_REASON, DISPOSITION_KINDS, DISPOSITION_RECEIPT_SCHEMA_VERSION,
+    REBUT_RECEIPT_REJECT_REASON,
     NEIGHBOR_LINE_TOLERANCE, NEIGHBOR_POLICY_SCOPE_FIELDS, P1_SEVERITIES, SUPPORTED_TIERS,
     CanonicalPrimary, DispositionAudit, DispositionReceipt, DispositionStatus,
     NeighborEvidence, Scope, _GATE_ACTION, _approved_at_has_time,
@@ -374,6 +375,20 @@ def validate_disposition_receipt(
                 receipt, valid=False, active=False,
                 reason=DEFERRED_RECEIPT_REJECT_REASON,
             )
+    elif receipt.disposition == "rebut":
+        # 一期锁定: rebut 证据须为跨家族 arbiter overturn, 且只能释放
+        # must_respond finding。资格在签发侧(gate_action.rebut_eligibility_reason)
+        # 与此处同口径复核, redline 判据不在 primary 投影内, 由签发侧把关。
+        evidence_reason = _counterevidence_reason(receipt)
+        if evidence_reason is not None:
+            return _disposition_status(
+                receipt, valid=False, active=False, reason=evidence_reason,
+            )
+        if not _GATE_ACTION.rebut_release_allowed(receipt, primary=primary, gate_actions=gate_actions):
+            return _disposition_status(
+                receipt, valid=False, active=False,
+                reason=REBUT_RECEIPT_REJECT_REASON,
+            )
     target_field = "finding_key" if receipt.finding_key else "finding_id"
     required_text = ("repository_id", "epoch", "head_sha", "audit_digest", target_field, "reason")
     if any(not _nonempty_text(getattr(receipt, field)) for field in required_text):
@@ -529,10 +544,12 @@ def validate_disposition_receipt(
     if isinstance(finding, dict):
         finding_severity = finding.get("severity")
         finding_trigger_kind = finding.get("trigger_kind")
+        finding_category = finding.get("category")
         resolved_id = finding.get("id")
     else:
         finding_severity = finding[1] if isinstance(finding, tuple) and len(finding) >= 2 else None
         finding_trigger_kind = finding[2] if isinstance(finding, tuple) and len(finding) >= 3 else None
+        finding_category = finding[5] if isinstance(finding, tuple) and len(finding) >= 6 else None
         resolved_id = finding[0] if isinstance(finding, tuple) and finding else None
     if finding is None or (
         finding_severity not in P1_SEVERITIES
@@ -545,6 +562,17 @@ def validate_disposition_receipt(
             receipt, valid=False, active=False,
             reason="finding_not_current_p1",
         )
+    if receipt.disposition == "rebut":
+        if finding_category in _GATE_ACTION.REBUT_OWNER_PROTECTED_CATEGORIES:
+            return _disposition_status(
+                receipt, valid=False, active=False,
+                reason="rebut_owner_protected_category",
+            )
+        if finding_trigger_kind != "inferred":
+            return _disposition_status(
+                receipt, valid=False, active=False,
+                reason="finding_trigger_not_inferred",
+            )
     if receipt.disposition == "false-positive" and finding_trigger_kind != "inferred":
         return _disposition_status(
             receipt, valid=False, active=False,

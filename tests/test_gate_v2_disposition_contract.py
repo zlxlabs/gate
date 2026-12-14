@@ -11,7 +11,7 @@ def test_disposition_workflow_is_protected_and_cannot_publish_gate_result():
     assert control["environment"] == {"name": "gate-disposition"}
     expected_inputs = {
         "pr_number", "primary_run_id", "primary_run_attempt", "finding_id", "reason",
-        "disposition", "counterevidence_json", "tracking_issue", "gate_ref",
+        "disposition", "counterevidence_json", "tracking_issue", "rebuttal_json", "gate_ref",
     }
     assert "operation" not in trigger["workflow_dispatch"]["inputs"]
     assert "repository_id" not in trigger["workflow_dispatch"]["inputs"]
@@ -22,7 +22,7 @@ def test_disposition_workflow_is_protected_and_cannot_publish_gate_result():
         gate_ref = trigger[kind]["inputs"]["gate_ref"]
         assert gate_ref["required"] is False
         assert gate_ref["type"] == "string"
-        for name in ("disposition", "counterevidence_json", "tracking_issue"):
+        for name in ("disposition", "counterevidence_json", "tracking_issue", "rebuttal_json"):
             assert trigger[kind]["inputs"][name]["required"] is False
             assert trigger[kind]["inputs"][name]["type"] == "string"
     text = DISPOSITION_WORKFLOW.read_text()
@@ -403,7 +403,7 @@ def test_disposition_preflight_reads_the_same_inputs_as_the_receipt_step():
         # Legacy five-input caller: nothing to forward, rejected for any audit.
         (LEGACY_FIVE_INPUTS, 1, "counterevidence_required"),
         ({**LEGACY_FIVE_INPUTS, "disposition": "false-positive"}, 1, "counterevidence_required"),
-        ({**LEGACY_FIVE_INPUTS, "disposition": "yes-please"}, 1, "disposition must be false-positive, deferred or rejected"),
+        ({**LEGACY_FIVE_INPUTS, "disposition": "yes-please"}, 1, "disposition must be false-positive, deferred, rejected or rebut"),
         # The default empty disposition is the false-positive default, so it is
         # checked with counterevidence exactly as the receipt checks it.
         ({**LEGACY_FIVE_INPUTS, "counterevidence_json": VALID_COUNTEREVIDENCE}, 0, None),
