@@ -143,8 +143,9 @@ def _release_item(
     }
     if release_mode == "agent_comment":
         # Independent-verify items carry no digest key at all (there was no
-        # author reply to digest); the review ledger treats a missing key
-        # as None. Agent-comment items always carry the validated digest.
+        # author reply to digest), so downstream consumers must treat a
+        # missing key as no digest. Agent-comment items always carry the
+        # validated digest.
         item["author_reply_digest"] = decision.get("author_reply_digest")
     return item
 
