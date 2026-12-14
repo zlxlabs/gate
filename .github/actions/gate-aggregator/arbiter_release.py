@@ -136,7 +136,7 @@ def _release_item(
         "finding_id": decision["finding_id"],
         "producer_family": decision["producer_family"],
         "arbiter_family": decision["arbiter_family"],
-        "author_reply_digest": decision["author_reply_digest"],
+        "author_reply_digest": decision.get("author_reply_digest"),
         "evidence_check_ids": list(decision["evidence_check_ids"]),
         "audit_sha256": audit_sha256,
         "source_attempt": source_attempt,
@@ -220,7 +220,15 @@ def consume_arbiter_release(
             reason = "finding_id_not_unique"
         elif matches[0].get("gate_action") not in _releasable_gate_actions(tier):
             reason = "not_must_respond"
-        elif not _release_text(decision.get("author_reply_digest")) or _SHA256_RE.fullmatch(decision["author_reply_digest"]) is None:
+        elif "author_reply_digest" in decision and (
+            not _release_text(decision.get("author_reply_digest"))
+            or _SHA256_RE.fullmatch(decision["author_reply_digest"]) is None
+        ):
+            # Independent-verify mode (gate-hub#3110) omits this optional key:
+            # gate-hub's arbiter writes it only with a real author reply. An
+            # absent key is that mode's shape, not a reject; a present but
+            # malformed digest still rejects. The evidence gate below is
+            # unchanged and still decides whether an overturn may release.
             reason = "author_reply_digest_missing"
         elif not _release_text(decision.get("producer_family")) or not _release_text(decision.get("arbiter_family")):
             reason = "family_missing"

@@ -284,6 +284,52 @@ def test_block_release_still_demands_the_full_evidence_gate():
     assert _release(audit, record, tier="personal") is None
 
 
+def _independent(record):
+    """Independent-verify shape (gate-hub arbiter.py/arbiter_legs.py): the
+    author_reply_digest key is present only with a real reply, so an
+    independent overturn carries no digest key at all."""
+    record["decisions"][0].pop("author_reply_digest")
+    return record
+
+
+def test_independent_mode_overturn_without_author_reply_digest_releases():
+    audit = _audit()
+    record = _independent(_bound_record(audit, _overturn()))
+    assert "author_reply_digest" not in record["decisions"][0]
+    consumed = _release(audit, record)
+    assert consumed is not None and consumed["released_count"] == 1
+    assert consumed["released"][0]["author_reply_digest"] is None
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "pass"
+    assert outcome.reason_code == "arbiter_release_resolved"
+
+
+@pytest.mark.parametrize("decision", ["uphold", "undetermined"])
+def test_independent_mode_non_overturn_decisions_do_not_release(decision):
+    audit = _audit()
+    record = _independent(_bound_record(audit, _overturn(decision=decision)))
+    assert _release(audit, record) is None
+    outcome = _evaluate(audit, _release(audit, record))
+    assert outcome.gate_result == "fail" and outcome.reason_code == "primary_findings"
+
+
+def test_independent_mode_still_demands_the_evidence_gate_and_block_policy():
+    """Absent digest releases nothing on its own: invariant 5 and the block
+    tier policy are unchanged for independent-mode overturns."""
+    audit = _audit()
+    record = _independent(_bound_record(audit, _overturn()))
+    record["premise_checks"][0]["checks"][0].update(status="fail")
+    assert _release(audit, record) is None
+    record = _independent(_bound_record(audit, _overturn()))
+    record["premise_checks"][0]["checks"][0].update(output_bytes=0)
+    assert _release(audit, record) is None
+    block_audit = _audit(_finding("p1", gate_action="block"))
+    block_record = _independent(_bound_record(block_audit, _overturn("p1")))
+    # No tier (strictest) and saas still refuse a block, digest or not.
+    assert _release(block_audit, block_record) is None
+    assert _release(block_audit, block_record, tier="saas") is None
+
+
 def test_same_family_overturn_is_released_with_both_families_recorded_as_is():
     """Ruling 2026-12-08: another family is preferred, the same family is allowed.
 
@@ -311,7 +357,8 @@ def test_same_family_overturn_is_released_with_both_families_recorded_as_is():
     (lambda record: record["decisions"][0].update(reason="arbiter_decide_turn_failed"), "turn_failure"),
     (lambda record: record["decisions"][0].update(producer_family=""), "producer_family_missing"),
     (lambda record: record["decisions"][0].update(arbiter_family=""), "arbiter_family_missing"),
-    (lambda record: record["decisions"][0].pop("author_reply_digest"), "digest_missing"),
+    (lambda record: record["decisions"][0].update(author_reply_digest=""), "digest_empty"),
+    (lambda record: record["decisions"][0].update(author_reply_digest="not-a-sha256"), "digest_malformed"),
     (lambda record: record["decisions"][0].update(decision="undetermined"), "undetermined"),
     (lambda record: record["premise_checks"][0]["checks"][0].update(status="fail"), "evidence_status"),
     (lambda record: record["premise_checks"][0]["checks"][0].update(output_bytes=0), "evidence_empty"),
