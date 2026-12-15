@@ -709,6 +709,72 @@ def _fetch_disposition_receipts(
     return _GATE_IO._fetch_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
 
 
+_NON_BLOCKING_SEVERITIES = frozenset({"minor", "nit"})
+
+
+def _stale_history_detail(
+    *, prior_run_ids: tuple[int, ...], previous_run_id: Any, rows: list[dict[str, Any]],
+    head_sha: str, relation: dict[str, Any],
+) -> str:
+    """Explain why the round the primary annotated against lags the terminal
+    history; "" when it does not. gate#569.
+
+    Two gate runs on one head can overlap: the later run's primary reads the
+    ledger ``latest`` before the earlier run's ledger job publishes, so the
+    audit names an older round P while the terminal history already lists the
+    earlier same-head run Q. Q is transparent — nothing it raised went
+    unprocessed — only when it reviewed this very head and every finding it
+    raised above minor/nit appears in the current relation (items or open
+    set) under the same id, file and severity class. A prior id without an
+    eligible terminal row, another head, a missing relation or an
+    unaccounted finding keeps the history stale: fail-closed.
+    """
+    latest = max(prior_run_ids)
+    if type(previous_run_id) is not int:
+        return f"previous_run_id=missing latest_prior_run_id={latest}"
+    if previous_run_id == latest:
+        return ""
+    if previous_run_id not in prior_run_ids:
+        return f"previous_run_id={previous_run_id} latest_prior_run_id={latest}"
+    accounted = {
+        (item.get("id"), item.get("file"))
+        for key in ("items", "open_findings") for item in relation.get(key, [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+        and item.get("severity") not in _NON_BLOCKING_SEVERITIES
+    }
+    eligible_rows: dict[int, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("_eligible_primary_round") is True:
+            eligible_rows.setdefault(row["run_id"], []).append(row)
+    unaccounted = []
+    for run_id in sorted(set(prior_run_ids)):
+        if run_id <= previous_run_id:
+            continue
+        if not eligible_rows.get(run_id):
+            unaccounted.append(f"{run_id}:terminal_row_missing")
+        for row in eligible_rows.get(run_id, ()):
+            if row.get("head_sha") != head_sha:
+                unaccounted.append(f"{run_id}:head_mismatch")
+                continue
+            block = row.get("finding_relation")
+            items = block.get("items") if isinstance(block, dict) else None
+            if not isinstance(items, list):
+                unaccounted.append(f"{run_id}:relation_unavailable")
+                continue
+            missing = sorted({
+                item["id"] if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] else "<unidentified>"
+                for item in items
+                if not isinstance(item, dict) or (
+                    item.get("severity") not in _NON_BLOCKING_SEVERITIES
+                    and (item.get("id"), item.get("file")) not in accounted
+                )
+            })
+            if missing:
+                unaccounted.append(f"{run_id}:unaccounted_findings={','.join(missing)}")
+    if not unaccounted:
+        return ""
+    return f"previous_run_id={previous_run_id} latest_prior_run_id={latest} unaccounted_rounds={','.join(unaccounted)}"
+
 
 _PANEL_PUBLISH_NAME = "gate_panel_publish"
 _PANEL_PUBLISH = sys.modules.get(_PANEL_PUBLISH_NAME)
@@ -1152,16 +1218,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         unknown_history = (relation.get("history_status") == "unknown"
                            and not (relation.get("history_detail") == "silo-ledger-latest-absent"
                                     and convergence_history_status == "available" and not _prior_ids))
-        stale_history = (convergence_history_status == "available" and bool(_prior_ids)
-                         and (type(relation.get("previous_run_id")) is not int
-                              or relation["previous_run_id"] != max(_prior_ids)))
+        stale_history = (
+            _stale_history_detail(
+                prior_run_ids=_prior_ids, previous_run_id=relation.get("previous_run_id"),
+                rows=silo_terminal_history.rows if silo_terminal_history is not None else [],
+                head_sha=identity.head_sha, relation=relation,
+            ) if (convergence_history_status == "available" and _prior_ids
+                  and relation.get("history_status") == "available") else ""
+        )
         if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history):
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "unavailable", "review_unavailable", "previous_history_unavailable",
             )
             outcome.problems.append(
-                f"previous history unavailable: history_detail={relation.get('history_detail', '')} "
-                f"convergence_history_status={convergence_history_status}"
+                f"previous history stale: {stale_history} convergence_history_status={convergence_history_status}"
+                if stale_history else
+                f"previous history unknown: history_detail={relation.get('history_detail', '')} "
+                f"convergence_history_status={convergence_history_status} "
+                f"prior_run_ids={','.join(map(str, _prior_ids)) or 'none'}"
             )
         if relation["counts"]["conflict"] and outcome.gate_result == "pass":
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
