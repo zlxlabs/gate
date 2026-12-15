@@ -1,9 +1,8 @@
 """Contract tests for gate-v2.yml's ``reply_arbiter_enforce`` job (#2649 card D2).
 
-The job runs the same two producer legs as the shadow job, but it publishes the
-arbiter artifact (gzip+base64) for the required gate to consume, and it stays
-off unless the tier switch is the literal ``1``. The shadow switch no longer
-mutes it (gate-hub#3057): observation and enforcement run independently.
+The job runs the reply-arbiter enforcement path, publishes the arbiter
+artifact (gzip+base64) for the required gate to consume, and stays off unless
+the tier switch is the literal ``1``.
 """
 from __future__ import annotations
 
@@ -18,18 +17,82 @@ from pathlib import Path
 
 import yaml
 
-from test_gate_v2_reply_arbiter_shadow import (
-    GHA_VALUES,
-    _bash,
-    _comparison,
-    _sparse_scripts,
-    _split_top_level,
-    _substitute,
-)
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-v2.yml"
 JOB = "reply_arbiter_enforce"
+LIVE_AUDIT_SAMPLE = REPO_ROOT / "tests" / "fixtures" / "primary-audit-v2-live-sample.json"
+
+GHA_VALUES = {
+    "${{ github.repository_id }}": "1011924119",
+    "${{ github.event.pull_request.number }}": "513",
+    "${{ github.event.pull_request.head.sha }}": "c" * 40,
+    "${{ github.run_id }}": "38216552886",
+    "${{ github.run_attempt }}": "1",
+    "${{ runner.temp }}": "/runner/_temp",
+    "${{ github.workspace }}": "/workspace",
+    "${{ github.repository }}": "zlxlabs/gate",
+}
+
+
+def _substitute(value: str) -> str:
+    for expression, literal in GHA_VALUES.items():
+        value = value.replace(expression, literal)
+    assert "${{" not in value, value
+    return value
+
+
+def _bash(run: str, env: dict[str, str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", run],
+        cwd=cwd, env={**os.environ, **env}, capture_output=True, text=True, timeout=120,
+    )
+
+
+def _sparse_scripts(tmp_path: Path) -> None:
+    """Mirror the job's sparse checkout layout: _gate-silo-src/scripts -> this repo's scripts."""
+    target = tmp_path / "_gate-silo-src" / "scripts"
+    if target.is_symlink():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.symlink_to(REPO_ROOT / "scripts")
+
+
+def _comparison(operand: str, context: dict) -> bool:
+    match = re.fullmatch(
+        r"\s*([A-Za-z0-9_.]+)\s*(==|!=)\s*(?:'([^']*)'|([A-Za-z0-9_.]+))\s*", operand
+    )
+    assert match, f"unsupported enforce if operand: {operand!r}"
+    left, operator, literal, right_path = match.groups()
+
+    def resolve(path: str):
+        value = context
+        for part in path.split("."):
+            if not isinstance(value, dict) or part not in value:
+                return None
+            value = value[part]
+        return value
+
+    actual = resolve(left)
+    expected = literal if right_path is None else resolve(right_path)
+    return (operator == "==") == (actual == expected)
+
+
+def _split_top_level(expression: str, operator: str) -> list[str]:
+    parts, depth, current = [], 0, []
+    index = 0
+    while index < len(expression):
+        chunk = expression[index:]
+        if chunk.startswith(operator) and depth == 0:
+            parts.append("".join(current))
+            current = []
+            index += len(operator)
+            continue
+        character = expression[index]
+        depth += (character == "(") - (character == ")")
+        current.append(character)
+        index += 1
+    parts.append("".join(current))
+    return parts
 
 
 def _raw() -> dict:
@@ -547,3 +610,90 @@ def test_record_step_consumes_the_author_source_output():
     record = _step(_job(), "Build reply arbiter enforce record")
     assert record["env"]["AUTHOR_SOURCE"] == "${{ steps.enforce_legs.outputs.author_source }}"
     assert '--author-source "${AUTHOR_SOURCE:-independent_verify}"' in record["run"]
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def test_scope_step_makes_candidate_merge_commit_descend_from_head(tmp_path):
+    """A depth-1 merge checkout hides parents in .git/shallow.
+
+    Fetching head/base at --depth=1 still leaves ``merge-base --is-ancestor
+    <head> HEAD`` failing, which is the entry error ``candidate commit must
+    descend from the selected PR remote head``. The scope step must repair
+    that lineage, and must fail with SCOPE-MISSING lineage when HEAD does not
+    descend from the audited head.
+    """
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "user.email", "t@e")
+    _git(origin, "config", "user.name", "t")
+    _git(origin, "config", "uploadpack.allowReachableSHA1InWant", "true")
+    (origin / "f").write_text("base\n", encoding="utf-8")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "base")
+    base = _git(origin, "rev-parse", "HEAD")
+    _git(origin, "checkout", "-q", "-b", "pr")
+    (origin / "f").write_text("head\n", encoding="utf-8")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "head")
+    head = _git(origin, "rev-parse", "HEAD")
+    _git(origin, "checkout", "-q", "-b", "side")
+    (origin / "g").write_text("other\n", encoding="utf-8")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-qm", "other")
+    other = _git(origin, "rev-parse", "HEAD")
+    _git(origin, "checkout", "-q", "main")
+    _git(origin, "merge", "-q", "--no-ff", "pr", "-m", "merge")
+    merge = _git(origin, "rev-parse", "HEAD")
+    assert subprocess.run(
+        ["git", "merge-base", "--is-ancestor", head, merge], cwd=origin,
+    ).returncode == 0
+    sample = json.loads(LIVE_AUDIT_SAMPLE.read_bytes())
+
+    def run_scope(name: str, audit: dict) -> tuple[subprocess.CompletedProcess, Path]:
+        workspace = tmp_path / name
+        subprocess.run(
+            ["git", "clone", "-q", "--depth", "1", "--no-local", str(origin), str(workspace)],
+            check=True, capture_output=True, text=True,
+        )
+        assert _git(workspace, "rev-parse", "HEAD") == merge
+        assert _git(workspace, "rev-parse", "--is-shallow-repository") == "true"
+        scripts = workspace / "_gate-silo-src" / "scripts"
+        scripts.parent.mkdir(parents=True)
+        scripts.symlink_to(REPO_ROOT / "scripts")
+        audit_path = workspace / "audit.json"
+        audit_path.write_text(json.dumps(audit), encoding="utf-8")
+        runner_temp = workspace / "runner-temp"
+        runner_temp.mkdir()
+        output = workspace / "github_output"
+        output.write_text("", encoding="utf-8")
+        scope = _step(_job(), "Materialize review scope commits")
+        result = _bash(_substitute(scope["run"]), {
+            "AUDIT_PATH": str(audit_path),
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_OUTPUT": str(output),
+            "GATE_HUB_GIT_MIRROR_DIR": "",
+        }, workspace)
+        return result, output
+
+    good = {**sample, "head_sha": head, "base_sha": base, "merge_base_sha": base,
+            "candidate_commit_sha": merge}
+    bad = {**sample, "head_sha": other, "base_sha": base, "merge_base_sha": base,
+           "candidate_commit_sha": merge}
+    result, output = run_scope(f"ok-{JOB}", good)
+    assert result.returncode == 0, result.stderr
+    assert "SCOPE-READY" in result.stdout
+    assert output.read_text(encoding="utf-8") == ""
+    lineage = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", head, "HEAD"], cwd=tmp_path / f"ok-{JOB}",
+    )
+    assert lineage.returncode == 0, result.stderr
+    result, output = run_scope(f"bad-{JOB}", bad)
+    assert result.returncode != 0
+    assert "REPLY-ARBITER-ENFORCE-SCOPE-MISSING lineage" in result.stderr
+    assert "scope_status=scope_prepare_failed" in output.read_text(encoding="utf-8")
