@@ -55,10 +55,10 @@
 # Only non-draft `gate / gate` is trusted; draft `gate / gate (draft)` records
 # draft quality. Do not read run.conclusion downstream.
 #
-# Job graph note (gate#129, owner 2026-09-07): primary and quality are
-# independent again, so a passing run does not pay a primary-before-quality
-# serialization tax. The trade-off is that a primary failure no longer
-# short-circuits quality; the gate still fails closed from the primary result.
+# Job graph note (gate#578, owner 2026-12-15): quality waits for primary again
+# and short-circuits to skipped when primary fails, except when the arbiter
+# released every blocking finding (reply_arbiter_enforce.all_blocking_released).
+# Primary skipped (draft/fork/hosted/review-exempt) or success still runs quality.
 name: gate
 
 on:
@@ -616,14 +616,14 @@ jobs:
   # separate gate job can combine them with the primary audit without relying
   # on job-local runner.temp state.
   quality:
-    # gate#129: keep quality independent from primary so both expensive jobs
-    # start without waiting for the other. `gate` still needs both terminal
-    # results and aggregates them fail-closed.
+    # gate#578: primary failure short-circuits quality (skipped) unless every
+    # blocking finding was released by arbitration. Primary skipped (draft /
+    # fork / hosted / review-exempt) or success still runs quality.
     # 仅同仓合法人类 PR 可选 ci 标签；Bot、fork、非法作者走 hosted。
     # 标签不证明镜像隔离或应用依赖，部署状态须由平台实测确认。
     # gate-hub#1724/#1819: `extra_runner_label_ci` (default "") REPLACES the lane label "ci" on quality's self-hosted branch only (empty keeps ["self-hosted","linux","ci"]).
-    needs: [classify_pr_paths]
-    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') && !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && needs.classify_pr_paths.outputs.quality_reusable == 'true') }}
+    needs: [classify_pr_paths, primary, reply_arbiter_enforce]
+    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') && !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && needs.classify_pr_paths.outputs.quality_reusable == 'true') && (needs.primary.result == 'success' || needs.primary.result == 'skipped' || (needs.primary.result == 'failure' && needs.reply_arbiter_enforce.outputs.all_blocking_released == 'true')) }}
     runs-on: ${{ (inputs.runner == 'self' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"'))) && (inputs.extra_runner_label_ci != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_ci))) || fromJSON('["self-hosted","linux","ci"]')) || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     outputs:
@@ -4152,6 +4152,7 @@ jobs:
       release_b64: ${{ steps.publish-release-output.outputs.release_b64 }}
       release_attempt: ${{ steps.publish-release-output.outputs.release_attempt }}
       release_mode: ${{ steps.publish-release-output.outputs.release_mode }}
+      all_blocking_released: ${{ steps.publish-release-output.outputs.all_blocking_released || 'false' }}
     steps:
       - name: Record network bytes before checkout (reply_arbiter_enforce-1)
         env:
@@ -4479,21 +4480,34 @@ jobs:
         # 放行通道：只有裁决腿 exit 0 且产物在盘上才发布。入口失败、产物缺失、
         # 或 gzip+base64 超过单环境变量上限时输出留空（作业仍成功），聚合器把它
         # 当成没有放行。MAX_PAYLOAD_CHARS 与 primary audit 通道同一上限。
+        # all_blocking_released 复用聚合器的 arbiter_release 判定：只有本轮阻断项
+        # 全部被仲裁释放才输出 true，其余情况一律 false。
         id: publish-release-output
         if: always() && steps.enforce_preflight.outputs.status == 'ok' && steps.enforce_legs.outputs.arbiter_exit == '0'
         env:
           ARBITER_PATH: ${{ steps.enforce_legs.outputs.arbiter_path }}
           AUTHOR_SOURCE: ${{ steps.enforce_legs.outputs.author_source }}
           MAX_PAYLOAD_CHARS: "120000"
+          AUDIT_PATH: ${{ runner.temp }}/reply-arbiter-enforce/primary-review-audit.json
+          AUDIT_ATTEMPT: ${{ needs.primary.outputs.audit_attempt }}
+          REPOSITORY: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ARBITER_SWITCH: ${{ inputs.tier == 'personal' && vars.REPLY_ARBITER_ENFORCE_PERSONAL || inputs.tier == 'internal' && vars.REPLY_ARBITER_ENFORCE_INTERNAL || inputs.tier == 'saas' && vars.REPLY_ARBITER_ENFORCE_SAAS || '' }}
         run: |
           set -euo pipefail
           if [ ! -s "$ARBITER_PATH" ]; then
             echo "REPLY-ARBITER-ENFORCE-RELEASE-EMPTY reason=artifact_missing" >> "$GITHUB_STEP_SUMMARY"
+            echo "all_blocking_released=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           payload=$(gzip -n -9 -c "$ARBITER_PATH" | base64 -w0)
           if [ "${#payload}" -gt "$MAX_PAYLOAD_CHARS" ]; then
             echo "REPLY-ARBITER-ENFORCE-RELEASE-EMPTY reason=payload_over_limit b64_chars=${#payload}" >> "$GITHUB_STEP_SUMMARY"
+            echo "all_blocking_released=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           {
@@ -4501,6 +4515,17 @@ jobs:
             echo "release_attempt=${{ github.run_attempt }}"
             echo "release_mode=${AUTHOR_SOURCE:-}"
           } >> "$GITHUB_OUTPUT"
+          signal_out="${ARBITER_PATH}.signal"
+          printf '%s' "$payload" | python3 _gate-silo-src/scripts/reply_arbiter_enforce.py blocking-release-signal \
+            --audit "${AUDIT_PATH:-}" --payload-stdin \
+            --audit-attempt "${AUDIT_ATTEMPT:-}" --release-attempt "${RUN_ATTEMPT:-}" \
+            --release-mode "${AUTHOR_SOURCE:-}" --switch-state "${ARBITER_SWITCH:-}" \
+            --repository "${REPOSITORY:-}" --repository-id "${REPOSITORY_ID:-}" \
+            --pr "${PR_NUMBER:-}" --head "${HEAD_SHA:-}" \
+            --run-id "${RUN_ID:-}" --run-attempt "${RUN_ATTEMPT:-}" \
+            --out "$signal_out"
+          cat "$signal_out" >> "$GITHUB_OUTPUT"
+          rm -f "$signal_out"
 
       # gate-silo-region: bookkeeping
       - name: Upload reply arbiter enforce record
