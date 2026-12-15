@@ -426,6 +426,28 @@ def test_valid_disposition_receipt_releases_the_matching_required_gate_finding(s
     assert pr_panel_has_required_line is True
     assert "Disposition receipts consumed:" in panel
 
+def test_short_circuited_quality_cannot_ride_disposition_resolved_primary_to_pass():
+    """gate#578: a disposition-cleared primary must not pass while quality never ran."""
+    audit = _failing_scoped_audit()
+    scope = _scope_for(audit)
+    receipt = _false_positive_receipt(scope)
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="skipped",
+        primary_result="failure",
+        audit=audit,
+        scope=scope,
+        audit_digest=_DIGEST_A,
+        waiver_receipts=(receipt,),
+        repository="zlxlabs/gate",
+    ))
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "ci_failure", "quality_skipped", "fail",
+    )
+    assert outcome.disposition_audit.remaining_p1_ids == ()
+    assert any("quality" in problem and "skipped" in problem for problem in outcome.problems)
+
+
 def test_digest_mismatch_keeps_finding_active_and_gate_fail():
     audit = _failing_scoped_audit()
     scope = _scope_for(audit)

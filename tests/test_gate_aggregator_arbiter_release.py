@@ -168,6 +168,26 @@ def _golden_terminal(audit, consumed):
     return json.dumps(terminal, ensure_ascii=False, indent=2) + "\n"
 
 
+def test_short_circuited_quality_cannot_ride_arbiter_release_to_pass():
+    """gate#578: an arbiter-cleared primary must not pass while quality never ran."""
+    audit = _audit()
+    release = _release(audit, _bound_record(audit, _overturn()))
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="skipped",
+        primary_result="failure",
+        audit=audit,
+        scope=_scope_for(audit),
+        audit_digest=_DIGEST_A,
+        repository=REPO,
+        arbiter_release=release,
+    ))
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "ci_failure", "quality_skipped", "fail",
+    )
+    assert any("quality" in problem and "skipped" in problem for problem in outcome.problems)
+
+
 def test_switch_off_terminal_matches_the_pre_change_golden_byte_for_byte():
     """Item 2: a closed switch (including a present payload) emits today's envelope.
 

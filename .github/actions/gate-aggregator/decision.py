@@ -729,6 +729,21 @@ def evaluate(
                 outcome.reason_code = "disposition_resolved"
                 outcome.notes.append("all current P1 findings are covered by active evidence-bound gate-disposition receipts")
             outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
+    # gate#578: the short-circuit is only valid while primary still blocks. If
+    # disposition receipts or an arbiter release flipped primary to code_pass
+    # while quality was skipped (and not reusable-success upstream), the gate
+    # must fail closed instead of publishing a pass over unrun business checks.
+    if quality_short_circuited and outcome.classification == "code_pass":
+        outcome.classification = "ci_failure"
+        outcome.reason_code = "quality_skipped"
+        outcome.problems = [
+            problem for problem in outcome.problems
+            if problem != "quality job was skipped because primary already failed (short-circuit; the gate result is decided by primary)"
+        ]
+        outcome.problems.append(
+            "quality job was skipped by the primary short-circuit, but primary no longer blocks "
+            "after disposition/release — quality must run (quality_skipped) — fail-closed"
+        )
     if scope is not None:
         eligible_this_round = (
             audit_available
