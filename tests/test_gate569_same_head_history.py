@@ -66,13 +66,20 @@ def _rerun_gate(tmp_path, monkeypatch, fixture, *, envelopes, audit, with_receip
 def test_overlapping_same_head_round_passes_on_rerun_once_receipt_is_consumed(tmp_path, monkeypatch):
     fixture = _fixture()
     audit = fixture["current_audit"]
+    envelopes = fixture["terminal_envelopes"]
     assert (audit["finding_relation"]["previous_run_id"], audit["finding_relation"]["history_status"]) == (P, "available")
     # Q reviewed the same head and raised the same major finding under the same id;
     # its minor finding has an id this audit never saw and must not block.
-    q_items = {item["id"]: item["severity"] for item in _envelope(fixture["terminal_envelopes"], Q)["finding_relation"]["items"]}
+    q_items = {item["id"]: item["severity"] for item in _envelope(envelopes, Q)["finding_relation"]["items"]}
     assert q_items["reliability-readiness-launch-exception"] == "major"
     assert "correctness-revert-branch-sha-ambiguity" not in {item["id"] for item in audit["finding_relation"]["items"]}
-    envelopes = fixture["terminal_envelopes"]
+    # Q also still carries P's blocker open. R's primary saw it through P and
+    # closed it with a recorded, reasoned withdrawal; that is the verifiable basis.
+    carried = "test_integrity-numeric-pr-coverage-replaced"
+    assert carried in {o["id"] for o in _envelope(envelopes, Q)["finding_relation"]["open_findings"]}
+    assert carried in {o["id"] for o in _envelope(envelopes, P)["finding_relation"]["open_findings"]}
+    assert carried not in {o["id"] for o in audit["finding_relation"]["open_findings"]}
+    assert carried in {w["finding_id"] for w in audit["result"]["withdrawals"]}
 
     rc, terminal, summary = _rerun_gate(tmp_path / "attempt1", monkeypatch, fixture, envelopes=envelopes,
                                         audit=copy.deepcopy(audit), with_receipt=False)
@@ -106,10 +113,7 @@ def test_later_round_that_adds_anything_stays_stale_and_names_both_run_ids(tmp_p
         expected = f"{Q}:unaccounted_findings=reliability-readiness-launch-exception"
     elif case == "r_downgrades_same_id":
         # R kept Q's id and file but calls it minor: R never saw Q, so this is not an informed override.
-        for finding in (audit["result"]["findings"] + audit["finding_relation"]["items"]
-                        + audit["finding_relation"]["open_findings"]):
-            if finding["id"] == "reliability-readiness-launch-exception":
-                finding.update(severity="minor", gate_action="comment")
+        _set_severity(_audit_entries(audit), "reliability-readiness-launch-exception", "minor", "comment")
         audit["verdict"] = audit["result"]["verdict"] = "pass"
         primary_result = "success"
         expected = f"{Q}:unaccounted_findings=reliability-readiness-launch-exception"
@@ -154,3 +158,135 @@ def test_unknown_history_problem_names_unknown_with_prior_run_ids(tmp_path, monk
                                         envelopes=[e for e in all_rounds if e["run_id"] == R], audit=copy.deepcopy(audit))
     assert (terminal["gate_result"], terminal["reason_code"], rc) == ("pass", "disposition_resolved", 0)
     assert "previous history" not in summary
+
+
+def _set_severity(findings, finding_id, severity, action):
+    for finding in findings:
+        if finding["id"] == finding_id:
+            finding.update(severity=severity, gate_action=action)
+
+
+def _relation_entries(block):
+    return block["items"] + block["open_findings"]
+
+
+def _audit_entries(audit):
+    return audit["result"]["findings"] + _relation_entries(audit["finding_relation"])
+
+
+def test_blocking_severity_may_not_drop_between_rounds(tmp_path, monkeypatch):
+    target = "reliability-readiness-launch-exception"
+
+    # Q said blocker, R says major under the same id and file: not the same bar.
+    fixture = _fixture()
+    _set_severity(_relation_entries(_envelope(fixture["terminal_envelopes"], Q)["finding_relation"]), target, "blocker", "block")
+    rc, terminal, summary = _rerun_gate(tmp_path / "downgraded", monkeypatch, fixture,
+                                        envelopes=fixture["terminal_envelopes"], audit=copy.deepcopy(fixture["current_audit"]))
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("unavailable", "previous_history_unavailable", 1)
+    assert f"unaccounted_rounds={Q}:unaccounted_findings={target} " in summary
+
+    # A severity outside the known set cannot be ranked, so it is never covered.
+    fixture = _fixture()
+    _set_severity(_relation_entries(_envelope(fixture["terminal_envelopes"], Q)["finding_relation"]), target, "critical", "block")
+    rc, terminal, _ = _rerun_gate(tmp_path / "unknown", monkeypatch, fixture,
+                                  envelopes=fixture["terminal_envelopes"], audit=copy.deepcopy(fixture["current_audit"]))
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("unavailable", "previous_history_unavailable", 1)
+
+    # R rating the same finding at least as severe is coverage: Q's major under R's blocker.
+    fixture = _fixture()
+    audit = copy.deepcopy(fixture["current_audit"])
+    _set_severity(_audit_entries(audit), target, "blocker", "block")
+    fixture["recorded_receipt"]["finding_key"] = CONV.canonical_finding_key(
+        next(f for f in audit["result"]["findings"] if f["id"] == target))
+    rc, terminal, summary = _rerun_gate(tmp_path / "raised", monkeypatch, fixture,
+                                        envelopes=fixture["terminal_envelopes"], audit=audit)
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("pass", "disposition_resolved", 0)
+    assert "previous history" not in summary
+
+
+def test_carried_open_blocker_needs_cover_or_a_recorded_withdrawal(tmp_path, monkeypatch):
+    carried = "test_integrity-numeric-pr-coverage-replaced"
+
+    # The real shape: X is open in Q, P published it, R withdrew it with a reason.
+    fixture = _fixture()
+    rc, terminal, summary = _rerun_gate(tmp_path / "withdrawn", monkeypatch, fixture,
+                                        envelopes=fixture["terminal_envelopes"], audit=copy.deepcopy(fixture["current_audit"]))
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("pass", "disposition_resolved", 0)
+
+    # Without the recorded withdrawal R's pass says nothing about the blocker Q kept open.
+    for label, withdrawals in (
+        ("silent", [w for w in fixture["current_audit"]["result"]["withdrawals"] if w["finding_id"] != carried]),
+        ("malformed", [{"finding_id": carried}]),
+    ):
+        audit = copy.deepcopy(fixture["current_audit"])
+        audit["result"]["withdrawals"] = copy.deepcopy(withdrawals)
+        rc, terminal, summary = _rerun_gate(tmp_path / label, monkeypatch, fixture,
+                                            envelopes=fixture["terminal_envelopes"], audit=audit)
+        assert (terminal["gate_result"], terminal["reason_code"], rc) == ("unavailable", "previous_history_unavailable", 1)
+        assert f"unaccounted_rounds={Q}:unaccounted_findings={carried} " in summary
+
+    # A blocker Q keeps open that P never published was never in R's input either.
+    fixture = _fixture()
+    _envelope(fixture["terminal_envelopes"], Q)["finding_relation"]["open_findings"].append(
+        {"id": "reliability-q-carried-unlisted", "severity": "blocker", "gate_action": "block",
+         "file": "scripts/ci/main_red_responder.py", "line": 300, "category": "reliability"})
+    rc, terminal, summary = _rerun_gate(tmp_path / "unlisted", monkeypatch, fixture,
+                                        envelopes=fixture["terminal_envelopes"], audit=copy.deepcopy(fixture["current_audit"]))
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("unavailable", "previous_history_unavailable", 1)
+    assert f"unaccounted_rounds={Q}:unaccounted_findings=reliability-q-carried-unlisted " in summary
+
+
+def test_previous_round_needs_its_own_eligible_terminal_row(tmp_path, monkeypatch):
+    fixture = _fixture()
+    envelopes = [e for e in fixture["terminal_envelopes"] if e["run_id"] != P]
+    rc, terminal, summary = _rerun_gate(tmp_path, monkeypatch, fixture, envelopes=envelopes,
+                                        audit=copy.deepcopy(fixture["current_audit"]), prior_ids=(P, Q))
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("unavailable", "previous_history_unavailable", 1)
+    assert f"unaccounted_rounds={P}:previous_round_row_missing" in summary
+
+
+def test_reviewer_probes_no_longer_read_as_transparent():
+    # The three probe inputs from the gate#574 primary review (run 49443795767), verbatim shapes.
+    row = {"run_id": 2, "_eligible_primary_round": True, "head_sha": "h"}
+    detail = AGG._stale_history_detail
+    common = dict(prior_run_ids=(1, 2), previous_run_id=1, head_sha="h", withdrawn_ids=frozenset())
+    assert detail(rows=[
+        {**row, "finding_relation": {"items": [{"id": "x", "file": "f", "severity": "blocker"}], "open_findings": []}},
+        {"run_id": 1, "_eligible_primary_round": True, "head_sha": "h",
+         "finding_relation": {"items": [], "open_findings": []}},
+    ], relation={"items": [{"id": "x", "file": "f", "severity": "major"}], "open_findings": []}, **common) \
+        == f"previous_run_id=1 latest_prior_run_id=2 unaccounted_rounds=2:unaccounted_findings=x"
+    assert detail(rows=[
+        {"run_id": 1, "_eligible_primary_round": True, "head_sha": "h",
+         "finding_relation": {"items": [], "open_findings": []}},
+        {**row, "finding_relation": {"items": [], "open_findings": [{"id": "x", "file": "f", "severity": "blocker"}]}},
+    ], relation={"items": [], "open_findings": []}, **common) \
+        == f"previous_run_id=1 latest_prior_run_id=2 unaccounted_rounds=2:unaccounted_findings=x"
+    assert detail(rows=[
+        {"run_id": 1, "_eligible_primary_round": False, "head_sha": "h"},
+        {**row, "finding_relation": {"items": [], "open_findings": []}},
+    ], relation={"items": [], "open_findings": []}, **common) \
+        == f"previous_run_id=1 latest_prior_run_id=2 unaccounted_rounds=1:previous_round_row_missing"
+    # A relation that does not publish its open set cannot prove the round kept nothing open.
+    assert detail(rows=[
+        {"run_id": 1, "_eligible_primary_round": True, "head_sha": "h",
+         "finding_relation": {"items": [], "open_findings": []}},
+        {**row, "finding_relation": {"items": []}},
+    ], relation={"items": [], "open_findings": []}, **common) \
+        == f"previous_run_id=1 latest_prior_run_id=2 unaccounted_rounds=2:relation_unavailable"
+
+
+def test_recorded_withdrawal_covers_only_an_unreported_carried_blocker():
+    # P published blocker x open; Q still carries it open. A reasoned withdrawal in
+    # this audit is the verifiable basis — but the annotator only lets a withdrawal
+    # close a prior id this round did not re-report, so a lower re-report is no basis.
+    inherited = {"items": [], "open_findings": [{"id": "x", "file": "f", "severity": "blocker"}]}
+    rows = [
+        {"run_id": 1, "_eligible_primary_round": True, "head_sha": "g", "finding_relation": inherited},
+        {"run_id": 2, "_eligible_primary_round": True, "head_sha": "h", "finding_relation": inherited},
+    ]
+    common = dict(prior_run_ids=(1, 2), previous_run_id=1, head_sha="h", rows=rows, withdrawn_ids=frozenset({"x"}))
+    assert AGG._stale_history_detail(relation={"items": [], "open_findings": []}, **common) == ""
+    assert AGG._stale_history_detail(
+        relation={"items": [{"id": "x", "file": "f", "severity": "major"}], "open_findings": []}, **common,
+    ) == f"previous_run_id=1 latest_prior_run_id=2 unaccounted_rounds=2:unaccounted_findings=x"

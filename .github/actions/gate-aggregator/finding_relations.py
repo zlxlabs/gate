@@ -270,15 +270,13 @@ def apply_finding_relation(outcome: Outcome, findings: list[Any], previous_round
         outcome.reason_code = "primary_findings"
         outcome.problems.append("cross-round finding conflict requires manual review (manual_required)")
 
-def _consume_explicit_withdrawals(
-    relation: dict[str, Any], previous_round: dict[str, Any], withdrawals: Any,
-) -> dict[str, Any]:
-    """Close prior open findings only for valid, reasoned audit withdrawals."""
-    if withdrawals is None or withdrawals == []:
-        return relation
+def _valid_withdrawal_ids(withdrawals: Any) -> set[str] | None:
+    """Finding ids of a well-formed explicit withdrawal list; None when the
+    list or any of its entries is malformed (the annotator then ignores the
+    whole list, so nothing was withdrawn). gate#569 reuses this to tell a
+    recorded, reasoned withdrawal from an unrecorded closure."""
     if not isinstance(withdrawals, list):
-        print("GATE-WITHDRAWAL-IGNORED: invalid explicit withdrawal record")
-        return relation
+        return None
     valid_ids: set[str] = set()
     for item in withdrawals:
         if (
@@ -289,9 +287,20 @@ def _consume_explicit_withdrawals(
             or not isinstance(item.get("reason"), str)
             or not item["reason"].strip()
         ):
-            print("GATE-WITHDRAWAL-IGNORED: invalid explicit withdrawal record")
-            return relation
+            return None
         valid_ids.add(item["finding_id"])
+    return valid_ids
+
+def _consume_explicit_withdrawals(
+    relation: dict[str, Any], previous_round: dict[str, Any], withdrawals: Any,
+) -> dict[str, Any]:
+    """Close prior open findings only for valid, reasoned audit withdrawals."""
+    if withdrawals is None or withdrawals == []:
+        return relation
+    valid_ids = _valid_withdrawal_ids(withdrawals)
+    if valid_ids is None:
+        print("GATE-WITHDRAWAL-IGNORED: invalid explicit withdrawal record")
+        return relation
     if previous_round.get("available") is not True:
         return relation
     previous_findings = previous_round.get("findings")

@@ -246,8 +246,8 @@ from gate_finding_relations import (  # noqa: E402
     _LATEST_LEDGER_DEGRADE, _LEDGER_LATEST_OBJECT, _LEDGER_LATEST_PREFIX,
     _P1_RELATION_SEVERITIES, _close_consumed_false_positive_carry,
     _clip_text, _consume_explicit_withdrawals, _degrade_previous_round,
-    _is_location_conflict, _norm_text, _require_relation, apply_finding_relation,
-    build_finding_relation, project_finding, relate_findings,
+    _is_location_conflict, _norm_text, _require_relation, _valid_withdrawal_ids,
+    apply_finding_relation, build_finding_relation, project_finding, relate_findings,
     validate_finding_relation_block,
 )
 _GATE_IO_NAME = "gate_aggregate_io"
@@ -709,12 +709,20 @@ def _fetch_disposition_receipts(
     return _GATE_IO._fetch_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
 
 
-_NON_BLOCKING_SEVERITIES = frozenset({"minor", "nit"})
+_SEVERITY_RANK = {"nit": 0, "minor": 1, "major": 2, "blocker": 3}
+_BLOCKING_RANK = _SEVERITY_RANK["major"]
+_NON_BLOCKING_SEVERITIES = frozenset({"nit", "minor"})
+
+
+def _blocking_rank(finding: Any) -> int | None:
+    """Severity rank of a rankable major/blocker finding; None otherwise."""
+    rank = _SEVERITY_RANK.get(finding.get("severity")) if isinstance(finding, dict) else None
+    return rank if rank is not None and rank >= _BLOCKING_RANK else None
 
 
 def _stale_history_detail(
     *, prior_run_ids: tuple[int, ...], previous_run_id: Any, rows: list[dict[str, Any]],
-    head_sha: str, relation: dict[str, Any],
+    head_sha: str, relation: dict[str, Any], withdrawn_ids: frozenset[str],
 ) -> str:
     """Explain why the round the primary annotated against lags the terminal
     history; "" when it does not. gate#569.
@@ -722,12 +730,16 @@ def _stale_history_detail(
     Two gate runs on one head can overlap: the later run's primary reads the
     ledger ``latest`` before the earlier run's ledger job publishes, so the
     audit names an older round P while the terminal history already lists the
-    earlier same-head run Q. Q is transparent — nothing it raised went
-    unprocessed — only when it reviewed this very head and every finding it
-    raised above minor/nit appears in the current relation (items or open
-    set) under the same id, file and severity class. A prior id without an
-    eligible terminal row, another head, a missing relation or an
-    unaccounted finding keeps the history stale: fail-closed.
+    earlier same-head round Q. Q is transparent — nothing it raised or kept
+    open went unprocessed — only when it reviewed this very head and, item by
+    item over its findings and its open set, every major/blocker entry is
+    either carried by the current relation under the same id and file at no
+    lower severity, or was inherited from P (P published it open, so this
+    run's primary took it as input), was not re-reported here, and this audit
+    records a well-formed, reasoned withdrawal of it. P itself, like every
+    later prior id, needs an eligible terminal row. Another head, a missing
+    relation or open set, an unrankable severity or an unaccounted finding
+    keeps the history stale: fail-closed.
     """
     latest = max(prior_run_ids)
     if type(previous_run_id) is not int:
@@ -736,17 +748,31 @@ def _stale_history_detail(
         return ""
     if previous_run_id not in prior_run_ids:
         return f"previous_run_id={previous_run_id} latest_prior_run_id={latest}"
-    accounted = {
-        (item.get("id"), item.get("file"))
-        for key in ("items", "open_findings") for item in relation.get(key, [])
-        if isinstance(item, dict) and isinstance(item.get("id"), str)
-        and item.get("severity") not in _NON_BLOCKING_SEVERITIES
-    }
     eligible_rows: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         if row.get("_eligible_primary_round") is True:
             eligible_rows.setdefault(row["run_id"], []).append(row)
+    carried: dict[tuple[str, str], int] = {}
+    for key in ("items", "open_findings"):
+        for item in relation.get(key, []):
+            rank = _blocking_rank(item)
+            if rank is not None and isinstance(item.get("id"), str):
+                position = (item["id"], item.get("file"))
+                carried[position] = max(rank, carried.get(position, 0))
+    re_reported = frozenset(
+        item["id"] for item in relation.get("items", [])
+        if isinstance(item, dict) and isinstance(item.get("id"), str)
+    )
+    published: dict[str, int] = {}
+    for row in eligible_rows.get(previous_run_id, ()):
+        block = row.get("finding_relation")
+        for item in (block.get("open_findings") if isinstance(block, dict) else None) or ():
+            rank = _blocking_rank(item)
+            if rank is not None and isinstance(item.get("id"), str):
+                published[item["id"]] = max(rank, published.get(item["id"], 0))
     unaccounted = []
+    if not eligible_rows.get(previous_run_id):
+        unaccounted.append(f"{previous_run_id}:previous_round_row_missing")
     for run_id in sorted(set(prior_run_ids)):
         if run_id <= previous_run_id:
             continue
@@ -757,24 +783,31 @@ def _stale_history_detail(
                 unaccounted.append(f"{run_id}:head_mismatch")
                 continue
             block = row.get("finding_relation")
-            items = block.get("items") if isinstance(block, dict) else None
-            if not isinstance(items, list):
+            items, open_findings = (block.get("items"), block.get("open_findings")) if isinstance(block, dict) else (None, None)
+            if not isinstance(items, list) or not isinstance(open_findings, list):
                 unaccounted.append(f"{run_id}:relation_unavailable")
                 continue
-            missing = sorted({
-                item["id"] if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"] else "<unidentified>"
-                for item in items
-                if not isinstance(item, dict) or (
-                    item.get("severity") not in _NON_BLOCKING_SEVERITIES
-                    and (item.get("id"), item.get("file")) not in accounted
-                )
-            })
+            own_ids = {item.get("id") for item in items if isinstance(item, dict)}
+            entries = [(False, entry) for entry in items]
+            entries += [(True, entry) for entry in open_findings if not isinstance(entry, dict) or entry.get("id") not in own_ids]
+            missing = set()
+            for inherited, item in entries:
+                if not isinstance(item, dict):
+                    missing.add("<malformed>")
+                    continue
+                if item.get("severity") in _NON_BLOCKING_SEVERITIES:
+                    continue
+                rank, finding_id = _blocking_rank(item), item.get("id")
+                kept = rank is not None and carried.get((finding_id, item.get("file")), 0) >= rank
+                via_previous = (rank is not None and inherited and finding_id in withdrawn_ids
+                                and finding_id not in re_reported and published.get(finding_id, 0) >= rank)
+                if not (kept or via_previous):
+                    missing.add(finding_id if isinstance(finding_id, str) and finding_id else "<unidentified>")
             if missing:
-                unaccounted.append(f"{run_id}:unaccounted_findings={','.join(missing)}")
+                unaccounted.append(f"{run_id}:unaccounted_findings={','.join(sorted(missing))}")
     if not unaccounted:
         return ""
     return f"previous_run_id={previous_run_id} latest_prior_run_id={latest} unaccounted_rounds={','.join(unaccounted)}"
-
 
 _PANEL_PUBLISH_NAME = "gate_panel_publish"
 _PANEL_PUBLISH = sys.modules.get(_PANEL_PUBLISH_NAME)
@@ -1218,11 +1251,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         unknown_history = (relation.get("history_status") == "unknown"
                            and not (relation.get("history_detail") == "silo-ledger-latest-absent"
                                     and convergence_history_status == "available" and not _prior_ids))
+        withdrawn_ids = frozenset(_valid_withdrawal_ids(audit["result"].get("withdrawals")) or ()) \
+            if isinstance(audit.get("result"), dict) else frozenset()
         stale_history = (
             _stale_history_detail(
                 prior_run_ids=_prior_ids, previous_run_id=relation.get("previous_run_id"),
                 rows=silo_terminal_history.rows if silo_terminal_history is not None else [],
-                head_sha=identity.head_sha, relation=relation,
+                head_sha=identity.head_sha, relation=relation, withdrawn_ids=withdrawn_ids,
             ) if (convergence_history_status == "available" and _prior_ids
                   and relation.get("history_status") == "available") else ""
         )
