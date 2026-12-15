@@ -640,3 +640,11 @@ def test_primary_does_not_splice_previous_findings_into_design_doc():
     assert lines.count(export) == 1
     assert sum(1 for line in lines if "DESIGN_DOC=" in line) == 1
     assert lines.index("inject_status=$?") < lines.index(export) < lines.index('if [ "$inject_status" -ne 0 ]; then')
+
+
+def test_primary_run_review_primary_enables_pi_readonly_tools():
+    """Lock REVIEW_PI_READONLY_TOOLS == '1' on Run review-primary (gate#573)."""
+    raw, _ = _load_workflow()
+    steps = raw["jobs"]["primary"]["steps"]
+    run_step = next(s for s in steps if s.get("name") == "Run review-primary")
+    assert run_step["env"]["REVIEW_PI_READONLY_TOOLS"] == "1"

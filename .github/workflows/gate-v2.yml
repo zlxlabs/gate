@@ -1839,6 +1839,8 @@ jobs:
           REVIEW_PRIMARY_AUDIT_PATH: ${{ runner.temp }}/primary-review-audit.json
           REVIEW_JOB_ID: ${{ steps.resolve-job-id.outputs.job_id }}
           REVIEW_RUN_MODE: PAYLOAD_ONLY
+          # Enable on-demand read-only repo tools for primary review (zlxlabs/gate#573).
+          REVIEW_PI_READONLY_TOOLS: "1"
           # gate-hub design 261122 §8.9 soft-landing master switch, forwarded
           # verbatim from the CALLER repo variable (same shape as
           # NET_SYSFS_ROOT). This repo never parses it: review-primary treats
