@@ -27,12 +27,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scrub_outbound import runtime_values_from_environment, scrub_outbound_text  # noqa: E402
@@ -40,6 +42,7 @@ from scrub_outbound import runtime_values_from_environment, scrub_outbound_text 
 SCHEMA_NAME = "reply-arbiter-enforce/v1"
 PREFLIGHT_MARKER = "REPLY-ARBITER-ENFORCE-PREFLIGHT"
 AGENT_REPLIES_MARKER = "REPLY-ARBITER-ENFORCE-AGENT-REPLIES"
+BLOCKING_RELEASE_MARKER = "REPLY-ARBITER-ENFORCE-RELEASE-SIGNAL"
 
 # Downstream-agent author replies channel (gate-hub#3034).
 AGENT_REPLIES_SCHEMA = "author-replies/v1"
@@ -253,6 +256,68 @@ def cmd_extract_agent_replies(args: argparse.Namespace) -> int:
         AGENT_REPLIES_MARKER, Path(args.status_out) if args.status_out else None,
         {"status": status, "reason": reason, "comments": len(comments) if comments is not None else 0,
          "untrusted": untrusted})
+    return 0
+
+
+def _load_aggregator_module(name: str):
+    """Load one gate-aggregator module from this workflow's sparse checkout."""
+    root = Path(__file__).resolve().parents[1] / ".github" / "actions" / "gate-aggregator"
+    spec = importlib.util.spec_from_file_location(f"gate_enforce_{name}", root / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _blocking_ids(audit: dict) -> set[str] | None:
+    """Audit findings the aggregator requires to be cleared before a green flip."""
+    gate_action = _load_aggregator_module("gate_action")
+    projection = gate_action.blocking_projection(audit)
+    if projection is None:
+        findings = gate_action.p1_findings(audit)
+        if findings is None:
+            return None
+        return {item[0] for item in findings}
+    return {item[0] for item in projection[0]}
+
+
+def _int_or_none(value: str) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def cmd_blocking_release_signal(args: argparse.Namespace) -> int:
+    """Publish whether this round's arbiter payload releases every blocking finding."""
+    audit_path = Path(args.audit) if args.audit else None
+    audit = _load_json(audit_path) if audit_path and audit_path.is_file() else None
+    result = False
+    payload_b64 = sys.stdin.read().strip() if args.payload_stdin else ""
+    audit_source_attempt = _int_or_none(args.audit_attempt)
+    if isinstance(audit, dict) and payload_b64 and audit_source_attempt is not None:
+        arbiter_release = _load_aggregator_module("arbiter_release")
+        identity = SimpleNamespace(
+            repository_id=_int_or_none(args.repository_id), head_sha=args.head,
+            run_id=_int_or_none(args.run_id), run_attempt=_int_or_none(args.run_attempt),
+            pr=_int_or_none(args.pr),
+        )
+        release = arbiter_release.consume_arbiter_release(
+            payload_b64=payload_b64,
+            release_attempt=args.release_attempt,
+            release_mode=args.release_mode,
+            switch_state=args.switch_state,
+            audit=audit,
+            audit_bytes=audit_path.read_bytes(),
+            identity=identity,
+            repository=args.repository,
+            audit_source_attempt=audit_source_attempt,
+        )
+        if release is not None:
+            blocking_ids = _blocking_ids(audit)
+            released_ids = {item.get("finding_id") for item in release.get("released", [])}
+            result = bool(blocking_ids) and blocking_ids <= released_ids
+    _emit_kv(BLOCKING_RELEASE_MARKER, Path(args.out) if args.out else None,
+             {"all_blocking_released": "true" if result else "false"})
     return 0
 
 
@@ -490,6 +555,25 @@ def main(argv: list[str] | None = None) -> int:
     extract.add_argument("--comments-file", default="",
                          help="offline comment JSON instead of gh api (tests)")
     extract.set_defaults(func=cmd_extract_agent_replies)
+
+    signal = sub.add_parser(
+        "blocking-release-signal",
+        help="emit all_blocking_released when the arbiter payload releases every blocking finding",
+    )
+    signal.add_argument("--audit", default="")
+    signal.add_argument("--payload-stdin", action="store_true")
+    signal.add_argument("--audit-attempt", default="")
+    signal.add_argument("--release-attempt", default="")
+    signal.add_argument("--release-mode", default="")
+    signal.add_argument("--switch-state", default="")
+    signal.add_argument("--repository", default="")
+    signal.add_argument("--repository-id", default="")
+    signal.add_argument("--pr", default="")
+    signal.add_argument("--head", default="")
+    signal.add_argument("--run-id", default="")
+    signal.add_argument("--run-attempt", default="")
+    signal.add_argument("--out", default="")
+    signal.set_defaults(func=cmd_blocking_release_signal)
 
     args = parser.parse_args(argv)
     return args.func(args)

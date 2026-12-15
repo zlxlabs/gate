@@ -719,17 +719,72 @@ def _assert_expensive_job_cancel_lock(job_name: str, concurrency: dict) -> None:
 
 
 
-# ── quality runs independently of primary (gate#129, owner 2026-09-07) ───────
+# ── quality short-circuits on primary failure with an arbiter release exception (gate#578) ──
+
+QUALITY_SHORT_CIRCUIT_IF = (
+    "${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') "
+    "&& !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' "
+    "&& needs.classify_pr_paths.outputs.quality_reusable == 'true') "
+    "&& (needs.primary.result == 'success' || needs.primary.result == 'skipped' "
+    "|| (needs.primary.result == 'failure' "
+    "&& needs.reply_arbiter_enforce.outputs.all_blocking_released == 'true')) }}"
+)
 
 
-@pytest.mark.parametrize("primary_result", ["success", "failure", "cancelled", "skipped"])
-def test_quality_runs_for_each_primary_result_without_dependency(primary_result):
+def _evaluate_quality_if(
+    expression: str, *,
+    primary_result: str = "success",
+    all_blocking_released: str = "",
+    event_name: str = "pull_request",
+    action: str = "opened",
+    quality_reusable: str = "false",
+) -> bool:
+    body = expression.removeprefix("${{ ").removesuffix(" }}")
+    values = {
+        "cancelled\\(\\)": "False",
+        r"github\.event_name": repr(event_name),
+        r"github\.event\.action": repr(action),
+        r"needs\.classify_pr_paths\.outputs\.quality_reusable": repr(quality_reusable),
+        r"needs\.primary\.result": repr(primary_result),
+        r"needs\.reply_arbiter_enforce\.outputs\.all_blocking_released": repr(all_blocking_released),
+    }
+    for pattern, replacement in values.items():
+        body = re.sub(pattern, replacement, body)
+    body = body.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    return bool(eval(body, {"__builtins__": {}}, {}))
+
+
+def test_quality_needs_and_if_lock_arbiter_release_exception():
     raw, _ = _load_workflow()
     quality = raw["jobs"]["quality"]
-    assert primary_result in {"success", "failure", "cancelled", "skipped"}
-    assert "primary" not in quality.get("needs", [])
-    assert quality["needs"] == ["classify_pr_paths"]
-    assert quality["if"] == "${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') && !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && needs.classify_pr_paths.outputs.quality_reusable == 'true') }}"
+    assert quality["needs"] == ["classify_pr_paths", "primary", "reply_arbiter_enforce"]
+    assert quality["if"] == QUALITY_SHORT_CIRCUIT_IF
+
+
+def test_quality_if_short_circuit_scenarios_preserve_prefix():
+    raw, _ = _load_workflow()
+    condition = raw["jobs"]["quality"]["if"]
+    # primary success and skipped (draft/fork/hosted/exempt) still run quality.
+    assert _evaluate_quality_if(condition, primary_result="success") is True
+    assert _evaluate_quality_if(condition, primary_result="skipped") is True
+    # primary failure runs quality only when the arbiter released all blockers.
+    assert _evaluate_quality_if(
+        condition, primary_result="failure", all_blocking_released="true",
+    ) is True
+    for released in ("false", ""):
+        assert _evaluate_quality_if(
+            condition, primary_result="failure", all_blocking_released=released,
+        ) is False
+    assert _evaluate_quality_if(
+        condition, primary_result="cancelled", all_blocking_released="true",
+    ) is False
+    assert _evaluate_quality_if(
+        condition, primary_result="success", action="converted_to_draft",
+    ) is False
+    assert _evaluate_quality_if(
+        condition, primary_result="skipped", action="ready_for_review",
+        quality_reusable="true",
+    ) is False
 
 
 

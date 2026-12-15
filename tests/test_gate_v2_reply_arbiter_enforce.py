@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -213,8 +214,15 @@ def test_enforce_budget_locks_two_legs_plus_reserve_and_gate_reads_the_output():
     assert job["outputs"]["release_b64"].endswith("outputs.release_b64 }}")
     assert job["outputs"]["release_attempt"].endswith("outputs.release_attempt }}")
     assert job["outputs"]["release_mode"] == "${{ steps.publish-release-output.outputs.release_mode }}"
+    assert job["outputs"]["all_blocking_released"] == (
+        "${{ steps.publish-release-output.outputs.all_blocking_released || 'false' }}"
+    )
     assert publish["env"]["AUTHOR_SOURCE"] == "${{ steps.enforce_legs.outputs.author_source }}"
     assert 'echo "release_mode=${AUTHOR_SOURCE:-}"' in publish["run"]
+    assert "blocking-release-signal" in publish["run"]
+    quality = _raw()["jobs"]["quality"]
+    assert quality["needs"] == ["classify_pr_paths", "primary", JOB]
+    assert "needs.reply_arbiter_enforce.outputs.all_blocking_released == 'true'" in quality["if"]
     gate = _raw()["jobs"]["gate"]
     assert gate["needs"] == ["quality", "primary", "classify_pr_paths", JOB]
     aggregate = next(
@@ -251,6 +259,7 @@ def test_enforce_record_upload_uses_its_own_d30_prefix():
 
 def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     """Cross-job boundary: the step's gzip+base64 is the artifact, or empty on failure."""
+    _sparse_scripts(tmp_path)
     job = _job()
     publish = _step(job, "Publish arbiter release to job output")
     artifact = tmp_path / "arbiter-audit.json"
@@ -276,13 +285,14 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     assert decoded == payload
     assert published["release_attempt"] == "3"
     assert published["release_mode"] == "agent_comment"
+    assert published["all_blocking_released"] == "false"
 
     missing = tmp_path / "absent.json"
     output.write_text("", encoding="utf-8")
     env["ARBITER_PATH"] = str(missing)
     result = _bash(run, env, tmp_path)
     assert result.returncode == 0, result.stderr
-    assert output.read_text(encoding="utf-8") == ""
+    assert output.read_text(encoding="utf-8") == "all_blocking_released=false\n"
     assert "artifact_missing" in summary.read_text(encoding="utf-8")
 
 
@@ -325,7 +335,139 @@ def test_independent_mode_release_is_published_on_arbiter_success(tmp_path):
     )
     assert published["release_attempt"] == "3"
     assert published["release_mode"] == "independent_verify"
+    assert published["all_blocking_released"] == "false"
     assert gzip.decompress(base64.b64decode(published["release_b64"])) == artifact.read_bytes()
+
+
+SIGNAL_HEAD = "c" * 40
+SIGNAL_REPO = "zlxlabs/gate"
+SIGNAL_REPO_ID = "1011924119"
+SIGNAL_PR = "513"
+
+
+def _signal_finding(finding_id: str, gate_action: str = "must_respond") -> dict:
+    return {
+        "id": finding_id, "severity": "major", "trigger_kind": "inferred",
+        "file": "src/lock.py", "line": 12, "category": "correctness",
+        "gate_action": gate_action,
+    }
+
+
+def _signal_audit(*findings: dict) -> dict:
+    return {
+        "kind": "primary_review", "schema_version": 1, "repository": SIGNAL_REPO,
+        "head_sha": SIGNAL_HEAD, "verdict": "fail",
+        "blocking_matrix": {"version": 1, "tier": "personal"},
+        "result": {"findings": list(findings)},
+    }
+
+
+def _signal_arbiter(audit_bytes: bytes, *decisions: dict) -> dict:
+    return {
+        "schema": "arbiter-audit/v1", "repository": SIGNAL_REPO, "pr": int(SIGNAL_PR),
+        "head_sha": SIGNAL_HEAD,
+        "primary_audit_digest": hashlib.sha256(audit_bytes).hexdigest(),
+        "unavailable_reason": None,
+        "decisions": list(decisions),
+        "premise_checks": [
+            {"id": decision["finding_id"], "checks": [
+                {"id": check_id, "status": "ok", "output_bytes": 72}
+                for check_id in decision.get("evidence_check_ids", [])
+            ]} for decision in decisions
+        ],
+    }
+
+
+def _signal_overturn(finding_id: str) -> dict:
+    return {
+        "finding_id": finding_id, "decision": "overturn",
+        "reason": "核查输出证明引用代码与 finding 描述不符",
+        "evidence_check_ids": [f"{finding_id}:1"],
+        "producer_family": "openai", "arbiter_family": "deepseek",
+    }
+
+
+def _publish_signal(tmp_path: Path, audit_bytes: bytes, arbiter: dict, **overrides) -> dict:
+    _sparse_scripts(tmp_path)
+    audit_path = tmp_path / "signal-audit.json"
+    audit_path.write_bytes(audit_bytes)
+    arbiter_path = tmp_path / "signal-arbiter.json"
+    arbiter_path.write_text(json.dumps(arbiter, ensure_ascii=False), encoding="utf-8")
+    output = tmp_path / "signal_output"
+    output.write_text("", encoding="utf-8")
+    env = {
+        "ARBITER_PATH": str(arbiter_path), "AUTHOR_SOURCE": "independent_verify",
+        "MAX_PAYLOAD_CHARS": "120000", "AUDIT_PATH": str(audit_path),
+        "AUDIT_ATTEMPT": "1", "REPOSITORY": SIGNAL_REPO,
+        "REPOSITORY_ID": SIGNAL_REPO_ID, "PR_NUMBER": SIGNAL_PR,
+        "HEAD_SHA": SIGNAL_HEAD, "RUN_ID": "77", "RUN_ATTEMPT": "1",
+        "ARBITER_SWITCH": "1", "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "signal_summary.md"),
+    }
+    env.update(overrides)
+    run = _step(_job(), "Publish arbiter release to job output")["run"].replace(
+        "${{ github.run_attempt }}", "1"
+    )
+    result = _bash(run, env, tmp_path)
+    assert result.returncode == 0, result.stderr
+    return dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+
+
+def test_all_blocking_released_is_true_only_when_every_blocking_finding_is_released(tmp_path):
+    audit = _signal_audit(_signal_finding("f-1"))
+    audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
+    arbiter = _signal_arbiter(audit_bytes, _signal_overturn("f-1"))
+    published = _publish_signal(tmp_path, audit_bytes, arbiter)
+    assert published["all_blocking_released"] == "true"
+
+    partial_audit = _signal_audit(_signal_finding("f-1"), _signal_finding("f-2"))
+    partial_bytes = json.dumps(partial_audit, ensure_ascii=False).encode("utf-8")
+    partial = _signal_arbiter(partial_bytes, _signal_overturn("f-1"))
+    published = _publish_signal(tmp_path, partial_bytes, partial, MAX_PAYLOAD_CHARS="120000")
+    # Same tmp_path reuses output file; _publish_signal truncates it before each run.
+    assert published["release_b64"]
+    assert published["all_blocking_released"] == "false"
+
+
+def test_all_blocking_released_rejects_block_findings_and_ungated_evidence(tmp_path):
+    mixed_audit = _signal_audit(
+        _signal_finding("f-1"), _signal_finding("f-2", gate_action="block"),
+    )
+    mixed_bytes = json.dumps(mixed_audit, ensure_ascii=False).encode("utf-8")
+    mixed = _signal_arbiter(mixed_bytes, _signal_overturn("f-1"))
+    assert _publish_signal(tmp_path, mixed_bytes, mixed)["all_blocking_released"] == "false"
+
+    audit = _signal_audit(_signal_finding("f-1"))
+    audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
+    arbiter = _signal_arbiter(audit_bytes, _signal_overturn("f-1"))
+    arbiter["premise_checks"][0]["checks"][0]["status"] = "failed"
+    assert _publish_signal(tmp_path, audit_bytes, arbiter)["all_blocking_released"] == "false"
+
+
+def test_all_blocking_released_is_false_on_missing_or_oversized_payload(tmp_path):
+    audit = _signal_audit(_signal_finding("f-1"))
+    audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
+    arbiter = _signal_arbiter(audit_bytes, _signal_overturn("f-1"))
+    published = _publish_signal(tmp_path, audit_bytes, arbiter, MAX_PAYLOAD_CHARS="1")
+    assert "release_b64" not in published
+    assert published["all_blocking_released"] == "false"
+
+
+def test_unreleased_primary_failure_skips_quality_and_aggregator_keeps_code_fail():
+    """gate#578: quality skipped without a full release keeps the real code_fail."""
+    from test_gate_aggregator import AGG, _base_kwargs, _valid_primary_record
+
+    quality = _raw()["jobs"]["quality"]
+    assert "needs.reply_arbiter_enforce.outputs.all_blocking_released == 'true'" in quality["if"]
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="skipped", primary_result="failure",
+        audit=_valid_primary_record(verdict="fail"),
+    ))
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "code_fail", "primary_findings", "fail",
+    )
+    assert not any("integration_error" in problem for problem in outcome.problems)
 
 
 def test_entry_failure_record_keeps_the_job_green(tmp_path):
