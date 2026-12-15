@@ -1159,10 +1159,21 @@ def main(argv: Optional[list[str]] = None) -> int:
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "unavailable", "review_unavailable", "previous_history_unavailable",
             )
-            outcome.problems.append(
-                f"previous history unavailable: history_detail={relation.get('history_detail', '')} "
-                f"convergence_history_status={convergence_history_status}"
-            )
+            if stale_history:
+                previous_run_id = relation.get("previous_run_id")
+                previous = str(previous_run_id) if type(previous_run_id) is int else "missing"
+                outcome.problems.append(
+                    f"previous history stale: previous_run_id={previous} latest_prior_run_id={max(_prior_ids)} "
+                    f"convergence_history_status={convergence_history_status}; same-head overlapping gate runs "
+                    f"cannot be cleared by rerun-gate, wait for them to finish and rerun primary "
+                    f"(gh run rerun {identity.run_id} --failed)"
+                )
+            if unknown_history:
+                outcome.problems.append(
+                    f"previous history unknown: history_detail={relation.get('history_detail', '')} "
+                    f"convergence_history_status={convergence_history_status} "
+                    f"prior_run_ids={','.join(str(run_id) for run_id in _prior_ids) or 'none'}"
+                )
         if relation["counts"]["conflict"] and outcome.gate_result == "pass":
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "fail", "code_fail", "primary_findings",
