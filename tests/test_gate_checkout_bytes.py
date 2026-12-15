@@ -31,9 +31,9 @@ def _checkouts():
 
 def test_every_checkout_is_bracketed_by_fail_open_measurements():
     checkouts = _checkouts()
-    # gate-v2: quality / primary / sol_async (review 槽) / reply_arbiter_shadow /
-    # reply_arbiter_enforce. gate-shadow-v2 is a retired zero-slot shell.
-    assert len(checkouts) == 5
+    # gate-v2: quality / primary / sol_async (review 槽) / reply_arbiter_enforce.
+    # gate-shadow-v2 is a retired zero-slot shell.
+    assert len(checkouts) == 4
     sequences = {}
     for workflow_name, job_id, steps, index, checkout in checkouts:
         key = (workflow_name, job_id)
