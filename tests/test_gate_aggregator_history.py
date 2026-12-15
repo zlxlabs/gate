@@ -33,6 +33,10 @@ from test_gate_aggregator import (
     zipfile,
 )
 
+PR9771_FIXTURE = (Path(__file__).resolve().parent / "fixtures" / "convergence_history"
+                  / "agent-config-pr-9771-same-head-rerun.json")
+
+
 def test_terminal_reason_domain_lock():
     assert AGG.TERMINAL_REASON_DOMAIN == (
         "previous_history_unavailable", "primary_pass", "primary_findings", "disposition_resolved", "arbiter_release_resolved", "disposition_scan_incomplete", "review_not_expected", "primary_unavailable", "primary_cancelled",
@@ -722,3 +726,84 @@ def test_shadow_budget_preserves_existing_verdict_contract(case):
     assert shadow.convergence_shadow["terminal_decision"] == "arbitration_required"
     if case == "manual_conflict":
         assert shadow.finding_relation["review_terminal"] == "manual_required"
+
+
+def test_previous_history_stale_problem_names_both_overlapping_rounds_from_pr9771_fixture(tmp_path, monkeypatch):
+    fixture = json.loads(PR9771_FIXTURE.read_text(encoding="utf-8"))
+    audit = fixture["current_audit"]
+    rows = [
+        AGG._terminal_row(record, repository=fixture["repository"], repository_id=fixture["repository_id"],
+                          pr_number=fixture["pr_number"])
+        for record in fixture["terminal_envelopes"]
+    ]
+    current = fixture["current_run"]
+    prior_ids = tuple(row["run_id"] for row in rows
+                      if row["_eligible_primary_round"] is True and row["run_id"] != current["run_id"])
+    identity = AGG.Identity(fixture["repository_id"], audit["head_sha"], current["run_id"],
+                            current["run_attempt"], fixture["pr_number"])
+    scope, missing = AGG._convergence_scope_from_audit(audit, identity)
+    assert not missing and scope is not None
+    recorded = dict(fixture["recorded_receipt"], epoch=CONV.derive_epoch(scope),
+                    audit_digest=CONV.canonical_audit_digest(audit))
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir()
+    (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setenv("GH_TOKEN", "fixture-token")
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history",
+                        lambda **_: ("available", prior_ids, AGG.HistoryLoad(rows=rows)))
+    monkeypatch.setattr(AGG, "_fetch_disposition_receipts",
+                        lambda **_: AGG.DispositionScan((CONV.DispositionReceipt(**recorded),)))
+    summary = tmp_path / "summary.md"
+    rc = AGG.main(_cli_args(
+        audit_dir, summary, identity=identity, repository=fixture["repository"],
+        primary_result="failure", audit_source_attempt=str(current["audit_source_attempt"]),
+    ))
+    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == (
+        "unavailable", "previous_history_unavailable", 1,
+    )
+    text = summary.read_text(encoding="utf-8")
+    assert (
+        "previous history stale: previous_run_id=49341716718 latest_prior_run_id=49356273605 "
+        "convergence_history_status=available; same-head overlapping gate runs cannot be cleared by "
+        "rerun-gate, wait for them to finish and rerun primary (gh run rerun 49357038298 --failed)"
+    ) in text
+    assert "previous history unknown:" not in text
+
+
+@pytest.mark.parametrize("previous_run_id", [102, None], ids=["unknown-only", "stale-and-unknown"])
+def test_previous_history_unknown_problem_names_detail_and_prior_run_ids(tmp_path, monkeypatch, previous_run_id):
+    audit = _valid_scoped_primary_record(verdict="pass", result={"findings": []})
+    relation = {
+        "schema_version": 1, "counts": {"new": 0, "repeat": 0, "conflict": 0},
+        "review_terminal": "unchanged", "items": [], "history_status": "unknown",
+        "history_detail": "silo-ledger-unreadable:RuntimeError",
+    }
+    if previous_run_id is not None:
+        relation["previous_run_id"] = previous_run_id
+    audit["finding_relation"] = relation
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir()
+    (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit), encoding="utf-8")
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history",
+                        lambda **_: ("available", (101, 102), AGG.HistoryLoad()))
+    summary = tmp_path / "summary.md"
+    rc = AGG.main(_cli_args(audit_dir, summary))
+    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == (
+        "unavailable", "previous_history_unavailable", 1,
+    )
+    text = summary.read_text(encoding="utf-8")
+    assert (
+        "previous history unknown: history_detail=silo-ledger-unreadable:RuntimeError "
+        "convergence_history_status=available prior_run_ids=101,102"
+    ) in text
+    if previous_run_id is None:
+        assert (
+            "previous history stale: previous_run_id=missing latest_prior_run_id=102 "
+            "convergence_history_status=available;"
+        ) in text
+    else:
+        assert "previous history stale:" not in text
