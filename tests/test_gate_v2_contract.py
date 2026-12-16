@@ -7,6 +7,8 @@ ceo-plans/2026-07-24-shadow-review-independence.md). These tests cover the
 supported v2 workflow.
 """
 import ast
+import base64
+import gzip
 import json
 import os
 import re
@@ -24,6 +26,7 @@ from scripts import silo_store as silo_store
 from scripts import gate_bounded_retry as retry
 from _gha_lint import find_arithmetic_gha_expression_offenders
 from pr_size_preflight_compare_support import run_preflight_with_compare_stub
+from test_gate498_disposition_scan import scan_env, scan_s3
 from test_pr_size_preflight import _repo
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -719,7 +722,7 @@ def _assert_expensive_job_cancel_lock(job_name: str, concurrency: dict) -> None:
 
 
 
-# ── quality short-circuits on primary failure with an arbiter release exception (gate#578) ──
+# ── quality short-circuits on primary failure unless the shared verdict clears it ──
 
 QUALITY_SHORT_CIRCUIT_IF = (
     "${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') "
@@ -727,14 +730,16 @@ QUALITY_SHORT_CIRCUIT_IF = (
     "&& needs.classify_pr_paths.outputs.quality_reusable == 'true') "
     "&& (needs.primary.result == 'success' || needs.primary.result == 'skipped' "
     "|| (needs.primary.result == 'failure' "
-    "&& needs.reply_arbiter_enforce.outputs.all_blocking_released == 'true')) }}"
+    "&& needs.review_clearance.result == 'success' "
+    "&& needs.review_clearance.outputs.run_quality == 'true')) }}"
 )
 
 
 def _evaluate_quality_if(
     expression: str, *,
     primary_result: str = "success",
-    all_blocking_released: str = "",
+    clearance_result: str = "success",
+    run_quality: str = "",
     event_name: str = "pull_request",
     action: str = "opened",
     quality_reusable: str = "false",
@@ -746,7 +751,8 @@ def _evaluate_quality_if(
         r"github\.event\.action": repr(action),
         r"needs\.classify_pr_paths\.outputs\.quality_reusable": repr(quality_reusable),
         r"needs\.primary\.result": repr(primary_result),
-        r"needs\.reply_arbiter_enforce\.outputs\.all_blocking_released": repr(all_blocking_released),
+        r"needs\.review_clearance\.result": repr(clearance_result),
+        r"needs\.review_clearance\.outputs\.run_quality": repr(run_quality),
     }
     for pattern, replacement in values.items():
         body = re.sub(pattern, replacement, body)
@@ -754,10 +760,10 @@ def _evaluate_quality_if(
     return bool(eval(body, {"__builtins__": {}}, {}))
 
 
-def test_quality_needs_and_if_lock_arbiter_release_exception():
+def test_quality_needs_and_if_lock_clearance_exception():
     raw, _ = _load_workflow()
     quality = raw["jobs"]["quality"]
-    assert quality["needs"] == ["classify_pr_paths", "primary", "reply_arbiter_enforce"]
+    assert quality["needs"] == ["classify_pr_paths", "primary", "review_clearance"]
     assert quality["if"] == QUALITY_SHORT_CIRCUIT_IF
 
 
@@ -765,19 +771,15 @@ def test_quality_if_short_circuit_scenarios_preserve_prefix():
     raw, _ = _load_workflow()
     condition = raw["jobs"]["quality"]["if"]
     # primary success and skipped (draft/fork/hosted/exempt) still run quality.
-    assert _evaluate_quality_if(condition, primary_result="success") is True
-    assert _evaluate_quality_if(condition, primary_result="skipped") is True
-    # primary failure runs quality only when the arbiter released all blockers.
+    assert _evaluate_quality_if(condition, primary_result="success", clearance_result="skipped") is True
+    assert _evaluate_quality_if(condition, primary_result="skipped", clearance_result="skipped") is True
+    assert _evaluate_quality_if(condition, primary_result="failure", run_quality="true") is True
+    for value in ("false", ""):
+        assert _evaluate_quality_if(condition, primary_result="failure", run_quality=value) is False
     assert _evaluate_quality_if(
-        condition, primary_result="failure", all_blocking_released="true",
-    ) is True
-    for released in ("false", ""):
-        assert _evaluate_quality_if(
-            condition, primary_result="failure", all_blocking_released=released,
-        ) is False
-    assert _evaluate_quality_if(
-        condition, primary_result="cancelled", all_blocking_released="true",
+        condition, primary_result="failure", clearance_result="failure", run_quality="true",
     ) is False
+    assert _evaluate_quality_if(condition, primary_result="cancelled", run_quality="true") is False
     assert _evaluate_quality_if(
         condition, primary_result="success", action="converted_to_draft",
     ) is False
@@ -788,6 +790,186 @@ def test_quality_if_short_circuit_scenarios_preserve_prefix():
 
 
 
+
+
+
+def test_review_clearance_wiring_is_failure_only_read_only_and_non_authoritative():
+    jobs = _load_workflow()[0]["jobs"]
+    job = jobs["review_clearance"]
+    assert job["needs"] == ["classify_pr_paths", "primary", "reply_arbiter_enforce"]
+    assert job["if"] == "${{ !cancelled() && needs.primary.result == 'failure' }}"
+    assert job["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "read"}
+    assert job["outputs"] == {"run_quality": "${{ steps.clearance.outputs.run_quality }}"}
+    assert job["runs-on"] == jobs["gate"]["runs-on"]
+    checkout = job["steps"][0]
+    assert checkout["env"]["GATE_CHECKOUT_REPOSITORY"] == "${{ job.workflow_repository }}"
+    assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
+    assert [step.get("id") for step in job["steps"]] == [None, None, "clearance", None]
+    assert job["env"] == {key: jobs["gate"]["env"][key] for key in ("SILO_STORE", "SILO_EXEC")}
+    assert 'resolution=$("$SILO_EXEC" magicdns --endpoint "$SILO_ENDPOINT")' in job["steps"][1]["run"]
+    assert "review_clearance" not in jobs["gate"]["needs"]
+    assert "review_clearance" not in jobs["ledger"]["needs"]
+    assert "gate" in jobs["ledger"]["needs"]
+
+
+@pytest.mark.parametrize("receipt_ids,arbiter_ids,case,reason", [
+    ("ab", "", "rerun", "disposition_resolved"),
+    ("", "ab", "rerun", "arbiter_release_resolved"),
+    ("a", "b", "rerun", "arbiter_release_resolved"),
+    ("a", "", "partial-receipt", "primary_findings"),
+    ("", "a", "partial-arbiter", "primary_findings"),
+    ("ab", "", "wrong-receipt-digest", "primary_findings"),
+    ("a", "b", "failed-arbiter-evidence", "primary_findings"),
+    ("a", "b", "wrong-arbiter-attempt", "primary_findings"),
+    ("", "ab", "ordinary-block", "primary_findings"),
+    ("ab", "", "unavailable", "primary_unavailable"),
+    ("", "", "original-sample", "job_audit_mismatch"),
+    ("ab", "", "missing-audit", "audit_missing"),
+    ("ab", "", "invalid-payload", "audit_payload_invalid"),
+    ("ab", "", "invalid-length", "audit_length_mismatch"),
+    ("ab", "", "invalid-attempt", "audit_source_mismatch"),
+    ("ab", "", "exception", "evaluation_error"),
+])
+def test_review_clearance_round_trips_producer_outputs_and_only_schedules_quality(
+    tmp_path, scan_s3, receipt_ids, arbiter_ids, case, reason,
+):
+    from test_gate_aggregator import AGG, CONV
+    from test_gate_aggregator_arbiter_release import _arbiter, _finding, _overturn, _premise
+    from test_gate_aggregator_caller_checks import _false_positive_receipt
+    from test_gate_v2_audit_output_channel import LIVE_SAMPLE
+
+    jobs = _load_workflow()[0]["jobs"]
+    step = next(s for s in jobs["review_clearance"]["steps"] if s.get("id") == "clearance")
+    audit = json.loads(LIVE_SAMPLE.read_bytes())
+    source = str(audit["run_attempt"])
+    identity = AGG.Identity(audit["repository_id"], audit["head_sha"], audit["run_id"], int(source), audit["pr"])
+    findings = [_finding("a", line=12), _finding("b", line=20)]
+    if case == "ordinary-block":
+        findings[1]["gate_action"] = "block"
+    if case != "original-sample":
+        audit.update(verdict="unavailable" if case == "unavailable" else "fail",
+                     blocking_matrix={"version": 1, "tier": audit["tier"]})
+        audit["result"]["findings"] = findings
+        audit["finding_relation"] = AGG.build_finding_relation(findings, {"available": True, "findings": []})
+        audit["finding_relation"]["history_status"] = "available"
+    audit_bytes = LIVE_SAMPLE.read_bytes() if case == "original-sample" else json.dumps(audit).encode()
+    audit_path = tmp_path / "primary-review-audit.json"
+    audit_path.write_bytes(audit_bytes)
+    output = tmp_path / "github-output"
+    summary = tmp_path / "summary"
+    (tmp_path / "_gate-aggregator-src").symlink_to(REPO_ROOT, target_is_directory=True)
+    # The Silo client and receipt parser are real; no access to production GitHub.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import urllib.request\n"
+        "def unavailable(url, *args, **kwargs): raise OSError('offline GitHub fixture')\n"
+        "urllib.request.urlopen = unavailable\n"
+    )
+    server, endpoint = scan_s3
+    scope, missing = AGG._convergence_scope_from_audit(audit, identity)
+    assert scope is not None and not missing
+    server.objects = {}
+    for fid in receipt_ids:
+        digest = "a" * 64 if case == "wrong-receipt-digest" else CONV.canonical_audit_digest(audit)
+        receipt = _false_positive_receipt(scope, audit_digest=digest, finding_id=fid,
+                                          head_sha=identity.head_sha, repository_id=str(identity.repository_id),
+                                          pr_number=identity.pr)
+        name = CONV.disposition_receipt_artifact_name(receipt)
+        server.objects[f"/ci-artifacts/d30/{identity.repository_id}/{name}/{name}.json"] = json.dumps(receipt.as_dict()).encode()
+    server.body = ("<ListBucketResult><IsTruncated>false</IsTruncated>" + "".join(
+        f"<Contents><Key>{path.removeprefix('/ci-artifacts/')}</Key></Contents>" for path in server.objects
+    ) + "</ListBucketResult>").encode()
+    env = {**os.environ, **scan_env(endpoint), "PYTHONPATH": str(tmp_path),
+           "GITHUB_TOKEN": "", "GH_TOKEN": "offline-fixture", "GITHUB_OUTPUT": str(output),
+           "GITHUB_STEP_SUMMARY": str(summary), "AUDIT_PATH": str(audit_path),
+           "AUDIT_KEY": "fixture", "MAX_PAYLOAD_CHARS": "120000"}
+
+    def run(body, **extra):
+        output.write_text("")
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", body], cwd=tmp_path,
+                              env={**env, **extra}, capture_output=True, text=True, timeout=20)
+
+    def publish(job_id, step_id, **extra):
+        job = jobs[job_id]
+        producer = next(s for s in job["steps"] if s.get("id") == step_id)
+        proc = run(producer["run"].replace("${{ github.run_attempt }}", source), **extra)
+        assert proc.returncode == 0, proc.stderr
+        pairs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        return {f"${{{{ needs.{job_id}.outputs.{key} }}}}": pairs[key] for key in pairs
+                if job["outputs"][key] == f"${{{{ steps.{step_id}.outputs.{key} }}}}"}
+
+    primary = publish("primary", "publish-audit-output")
+    primary_b64 = primary["${{ needs.primary.outputs.audit_json_gz_b64 }}"]
+    assert gzip.decompress(base64.b64decode(primary_b64)) == audit_bytes
+    arbiter_file = tmp_path / "arbiter.json"
+    if arbiter_ids:
+        arbiter_file.write_text(json.dumps(_arbiter(
+            audit_bytes, *[_overturn(fid) for fid in arbiter_ids],
+            head_sha=identity.head_sha, pr=identity.pr, repository=audit["repository"],
+            premise_checks=[_premise(fid, status="failed" if case == "failed-arbiter-evidence" else "ok")
+                            for fid in arbiter_ids],
+        )))
+    release = publish("reply_arbiter_enforce", "publish-release-output", ARBITER_PATH=str(arbiter_file),
+                      AUTHOR_SOURCE="agent_comment")
+    if arbiter_ids:
+        assert gzip.decompress(base64.b64decode(release["${{ needs.reply_arbiter_enforce.outputs.release_b64 }}"])) == arbiter_file.read_bytes()
+    env.update({key: primary[step["env"][key]] for key in ("AUDIT_B64", "AUDIT_BYTES_DECLARED", "AUDIT_SOURCE_ATTEMPT")})
+    env.update({key: release.get(step["env"][key], "") for key in
+                ("ARBITER_RELEASE_B64", "ARBITER_RELEASE_ATTEMPT", "ARBITER_RELEASE_MODE")})
+    env.update(PRIMARY_RESULT="failure", RUNNER_MODE="self", IS_DRAFT="false", PR_AUTHOR_JSON='"fixture"',
+               IS_FORK="false", CLASSIFY_REVIEW_EXPECTED="true", REVIEW_EXPECTED="true",
+               REPOSITORY_ID=str(identity.repository_id), REPOSITORY=audit["repository"], HEAD_SHA=identity.head_sha,
+               RUN_ID=str(identity.run_id), RUN_ATTEMPT=str(int(source) + 1), PR_NUMBER=str(identity.pr),
+               AUDIT_ARTIFACT_NAME="fixture", ARBITER_RELEASE_SWITCH_STATE="1")
+    overrides = {
+        "missing-audit": {"AUDIT_B64": ""}, "invalid-payload": {"AUDIT_B64": "***"},
+        "invalid-length": {"AUDIT_BYTES_DECLARED": "1"},
+        "invalid-attempt": {"AUDIT_SOURCE_ATTEMPT": "2"}, "wrong-arbiter-attempt": {"ARBITER_RELEASE_ATTEMPT": "2"},
+        "exception": {"RUN_ID": "invalid"},
+    }
+    gate_steps = {s.get("id"): s for s in jobs["gate"]["steps"]}
+    required = gate_steps["aggregate-required-verdict"]
+    for key in ("REVIEW_EXPECTED", "AUDIT_ARTIFACT_NAME", "PR_AUTHOR_JSON", "ARBITER_RELEASE_SWITCH_STATE"):
+        assert step["env"][key] == required["env"][key]
+    summary.unlink(missing_ok=True)
+    if case == "rerun" and not arbiter_ids:
+        listing_with_receipts = server.body
+        server.body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+        initial = run(step["run"], RUN_ATTEMPT=source)
+        assert initial.returncode == 0 and output.read_bytes() == b"run_quality=false\n", initial.stderr
+        assert "REVIEW-CLEARANCE run_quality=false reason=primary_findings" in initial.stdout
+        server.body = listing_with_receipts  # Receipt arrives before rerunning only clearance.
+    proc = run(step["run"], **overrides.get(case, {}))
+    assert proc.returncode == (2 if case == "exception" else 0), proc.stdout + proc.stderr
+    assert re.search(rf"REVIEW-CLEARANCE .*?reason={reason}\b", proc.stdout + proc.stderr)
+    published = output.read_text()
+    if case == "exception":
+        assert published == ""
+    else:
+        assert published == f"run_quality={'true' if case == 'rerun' else 'false'}\n"
+    assert _evaluate_quality_if(jobs["quality"]["if"], primary_result="failure",
+                                clearance_result="success" if proc.returncode == 0 else "failure",
+                                run_quality=published.removeprefix("run_quality=").strip()) == (case == "rerun")
+    assert "AGENT-GATE-VERDICT" not in proc.stdout
+    assert not summary.exists()
+    if case == "rerun":
+        audit_dir = tmp_path / "primary-audit"
+        decoded = run(gate_steps["read-primary-audit"]["run"].replace("${{ needs.primary.result }}", "failure"),
+                      AUDIT_DIR=str(audit_dir), AUDIT_FILENAME=audit_path.name)
+        assert decoded.returncode == 0, decoded.stderr
+        assert (audit_dir / audit_path.name).read_bytes() == audit_bytes
+        terminal = tmp_path / "gate-terminal.json"
+        for quality, checks, verdict, final_reason in (
+            ("success", "passed", "pass", reason),
+            ("failure", "failed", "fail", "quality_failure"),
+            ("skipped", "", "fail", "quality_skipped"),
+        ):
+            final = run(required["run"].replace("${{ runner.temp }}", str(tmp_path)),
+                        QUALITY_RESULT=quality, QUALITY_CALLER_CHECKS=checks, QUALITY_CALLER_SIGNAL="",
+                        QUALITY_PREFLIGHT_RESULT="success" if checks else "", PRIMARY_RESULT_RAW="failure",
+                        TERMINAL_PATH=str(terminal), CONVERGENCE_RECEIPT_PATH=str(tmp_path / "receipt.json"))
+            assert final.returncode == (0 if verdict == "pass" else 1), final.stdout + final.stderr
+            envelope = json.loads(terminal.read_bytes())
+            assert (envelope["gate_result"], envelope["reason_code"]) == (verdict, final_reason)
 
 
 

@@ -158,7 +158,8 @@ def test_workflow_sha_checkouts_use_centralized_bounded_retry():
                 assert_workflow_sha_checkout(step)
             if uses.startswith("actions/checkout"):
                 assert (step.get("with") or {}).get("ref") != "${{ job.workflow_sha }}"
-    assert len(sites) == 11
+    assert len(sites) == 12
+    assert ("review_clearance", "Checkout clearance evaluator at this workflow's own commit") in sites
     producer = next(
         step for step in disposition["jobs"]["control"]["steps"]
         if step.get("name") == "Checkout disposition producer"
@@ -279,7 +280,7 @@ def test_all_required_jobs_present():
     # tests/test_gate_v2_sol_async_job.py）。
     assert set(raw["jobs"].keys()) == {
         "classify_pr_paths", "quality", "primary", "advisor_classify", "advisor", "gate", "ledger",
-        "sol_async", "sol_async_publish", "reply_arbiter_enforce",
+        "sol_async", "sol_async_publish", "reply_arbiter_enforce", "review_clearance",
     }
 
 def test_secrets_explicit_and_feishu_compatibility():

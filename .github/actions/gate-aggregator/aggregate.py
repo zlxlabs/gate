@@ -862,7 +862,7 @@ def _finish(
     return 0 if outcome.ok else 1
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
     argv_list = sys.argv[1:] if argv is None else list(argv)
     if argv_list[:1] == ["--render-previous-context"]:
         return _render_previous_context_cli(argv_list[1:])
@@ -934,7 +934,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _publish_only(args)
 
     if args.pr_number is None:
-        return _finish(
+        return finish(
             Outcome(ok=False, problems=["missing PR number — fail-closed"]),
             args.summary_path,
             repository=args.repository,
@@ -949,7 +949,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             if audit_source_attempt <= 0:
                 raise ValueError
         except (TypeError, ValueError):
-            return _finish(
+            return finish(
                 Outcome(
                     ok=False,
                     problems=[
@@ -964,7 +964,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
 
     if not args.repository or not args.head_sha:
-        return _finish(
+        return finish(
             Outcome(ok=False, problems=["malformed repository/head_sha identity input — fail-closed"]),
             args.summary_path,
             repository=args.repository,
@@ -985,7 +985,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         is_fork = as_bool(args.is_fork)
         review_expected = as_bool(args.review_expected)
     except BoolParseError as exc:
-        return _finish(
+        return finish(
             Outcome(ok=False, problems=[f"malformed boolean input — fail-closed: {exc}"]),
             args.summary_path,
             repository=args.repository,
@@ -1185,7 +1185,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     outcome.convergence = {"fail_count": fail_count, "reconsider": reconsider}
 
-    return _finish(
+    return finish(
         outcome,
         args.summary_path,
         terminal_path=args.terminal_path,
