@@ -2609,6 +2609,7 @@ jobs:
       run_quality: ${{ steps.clearance.outputs.run_quality }}
     env:
       SILO_STORE: ${{ github.workspace }}/_gate-aggregator-src/scripts/silo_store.py
+      SILO_EXEC: ${{ github.workspace }}/_gate-aggregator-src/scripts/silo_exec.sh
     steps:
       - name: Checkout clearance evaluator at this workflow's own commit
         env:
@@ -2629,7 +2630,7 @@ jobs:
         run: |
           set -euo pipefail
           trap 'echo "REVIEW-CLEARANCE reason=silo_dns_failed" >&2' ERR
-          resolution=$(python3 "$SILO_STORE" magicdns --endpoint "$SILO_ENDPOINT")
+          resolution=$("$SILO_EXEC" magicdns --endpoint "$SILO_ENDPOINT")
           read -r ip host <<< "$resolution"
           if grep -qF "$host" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$host"
           elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$ip" "$host" >> /etc/hosts
@@ -2687,6 +2688,27 @@ jobs:
             --arbiter-release-attempt "$ARBITER_RELEASE_ATTEMPT" \
             --arbiter-release-mode "$ARBITER_RELEASE_MODE" \
             --arbiter-release-switch "$ARBITER_RELEASE_SWITCH_STATE"
+
+      - name: Diagnose silo network after job failure
+        if: failure()
+        env:
+          GATE_NET_DIAG_JOB: ${{ github.job }}
+        run: |
+          endpoint=${SILO_ENDPOINT:-}
+          authority=${endpoint#*://}; authority=${authority%%/*}
+          silo_host=${authority%%:*}; silo_port=${authority##*:}
+          dns_host=${GATE_NET_DIAG_TAILNET_DNS_HOST:-100.100.100.100}
+          dns_port=${GATE_NET_DIAG_TAILNET_DNS_PORT:-53}
+          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$dns_host" "$dns_port" 2>/dev/null; then dns=ok; else dns=fail:connect; fi
+          if timeout 5 getent hosts "$silo_host" >/dev/null 2>&1; then resolved=ok; else resolved=fail:lookup; fi
+          if timeout 5 bash -c ':</dev/tcp/$1/$2' _ "$silo_host" "$silo_port" 2>/dev/null; then tcp=ok; else tcp=fail:connect; fi
+          if code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "${endpoint%/}/minio/health/live" 2>/dev/null); then silo_http=http_${code}; else rc=$?; silo_http=fail:curl_${rc}; fi
+          github_url=${GATE_NET_DIAG_GITHUB_URL:-https://github.com}
+          if code=$(curl -sS -I -o /dev/null -w '%{http_code}' --max-time 5 "$github_url" 2>/dev/null); then github_https=http_${code}; else rc=$?; github_https=fail:curl_${rc}; fi
+          result="GATE-NET-DIAG-V1 job=${GATE_NET_DIAG_JOB} tailnet_dns_tcp=${dns} silo_resolve=${resolved} silo_tcp=${tcp} silo_http=${silo_http} github_https=${github_https}"
+          printf '%s\n' "$result"
+          printf '::warning::%s\n' "$result"
+          exit 0
 
   # ── gate (final aggregator — required check) ────────────────────────────
   gate:

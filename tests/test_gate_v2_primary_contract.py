@@ -49,6 +49,9 @@ def test_model_jobs_and_review_expected_copies_need_classify_and_match_primary_i
     primary_if = raw["jobs"]["primary"]["if"]
     assert primary_if == REVIEW_EXPECTED_IF
     assert raw["jobs"]["primary"]["needs"] == [CLASSIFY_JOB_ID]
+    clearance = raw["jobs"]["review_clearance"]
+    assert CLASSIFY_JOB_ID in clearance["needs"]
+    evaluate = next(s for s in clearance["steps"] if s.get("id") == "clearance")
     aggregate = next(s for s in raw["jobs"]["gate"]["steps"] if s.get("name") == "Aggregate required verdict")
     publish = next(s for s in raw["jobs"]["gate"]["steps"] if s.get("name") == "Publish gate status panel")
     resolver = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Resolve v2 ledger artifacts")
@@ -57,6 +60,7 @@ def test_model_jobs_and_review_expected_copies_need_classify_and_match_primary_i
         if s.get("name") == "Build v2 review effectiveness ledger"
     )
     copies = [
+        evaluate["env"]["REVIEW_EXPECTED"],
         aggregate["env"]["REVIEW_EXPECTED"],
         publish["env"]["REVIEW_EXPECTED"],
         resolver["env"]["REVIEW_EXPECTED"],
@@ -65,7 +69,7 @@ def test_model_jobs_and_review_expected_copies_need_classify_and_match_primary_i
     for copy in copies:
         assert copy == primary_if
     workflow_text = WORKFLOW.read_text(encoding="utf-8")
-    assert workflow_text.count(CLASSIFY_GUARD) == 5
+    assert workflow_text.count(CLASSIFY_GUARD) == 6
     assert "outputs.review_expected == 'true'" not in workflow_text
 def test_aggregate_passes_skip_reason_facts_from_the_review_expected_atoms():
     raw, _ = _load_workflow()

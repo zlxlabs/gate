@@ -804,7 +804,9 @@ def test_review_clearance_wiring_is_failure_only_read_only_and_non_authoritative
     checkout = job["steps"][0]
     assert checkout["env"]["GATE_CHECKOUT_REPOSITORY"] == "${{ job.workflow_repository }}"
     assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
-    assert [step.get("id") for step in job["steps"]] == [None, None, "clearance"]
+    assert [step.get("id") for step in job["steps"]] == [None, None, "clearance", None]
+    assert job["env"] == {key: jobs["gate"]["env"][key] for key in ("SILO_STORE", "SILO_EXEC")}
+    assert 'resolution=$("$SILO_EXEC" magicdns --endpoint "$SILO_ENDPOINT")' in job["steps"][1]["run"]
     assert "review_clearance" not in jobs["gate"]["needs"]
     assert "review_clearance" not in jobs["ledger"]["needs"]
     assert "gate" in jobs["ledger"]["needs"]
