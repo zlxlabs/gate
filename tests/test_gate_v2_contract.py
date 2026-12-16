@@ -822,6 +822,7 @@ def test_review_clearance_wiring_is_failure_only_read_only_and_non_authoritative
     ("", "ab", "ordinary-block", "primary_findings"),
     ("ab", "", "unavailable", "primary_unavailable"),
     ("", "", "original-sample", "job_audit_mismatch"),
+    ("ab", "", "missing-audit", "audit_missing"),
     ("ab", "", "invalid-payload", "audit_payload_invalid"),
     ("ab", "", "invalid-length", "audit_length_mismatch"),
     ("ab", "", "invalid-attempt", "audit_source_mismatch"),
@@ -918,7 +919,8 @@ def test_review_clearance_round_trips_producer_outputs_and_only_schedules_qualit
                RUN_ID=str(identity.run_id), RUN_ATTEMPT=str(int(source) + 1), PR_NUMBER=str(identity.pr),
                AUDIT_ARTIFACT_NAME="fixture", ARBITER_RELEASE_SWITCH_STATE="1")
     overrides = {
-        "invalid-payload": {"AUDIT_B64": "***"}, "invalid-length": {"AUDIT_BYTES_DECLARED": "1"},
+        "missing-audit": {"AUDIT_B64": ""}, "invalid-payload": {"AUDIT_B64": "***"},
+        "invalid-length": {"AUDIT_BYTES_DECLARED": "1"},
         "invalid-attempt": {"AUDIT_SOURCE_ATTEMPT": "2"}, "wrong-arbiter-attempt": {"ARBITER_RELEASE_ATTEMPT": "2"},
         "exception": {"RUN_ID": "invalid"},
     }
@@ -927,6 +929,13 @@ def test_review_clearance_round_trips_producer_outputs_and_only_schedules_qualit
     for key in ("REVIEW_EXPECTED", "AUDIT_ARTIFACT_NAME", "PR_AUTHOR_JSON", "ARBITER_RELEASE_SWITCH_STATE"):
         assert step["env"][key] == required["env"][key]
     summary.unlink(missing_ok=True)
+    if case == "rerun" and not arbiter_ids:
+        listing_with_receipts = server.body
+        server.body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+        initial = run(step["run"], RUN_ATTEMPT=source)
+        assert initial.returncode == 0 and output.read_bytes() == b"run_quality=false\n", initial.stderr
+        assert "REVIEW-CLEARANCE run_quality=false reason=primary_findings" in initial.stdout
+        server.body = listing_with_receipts  # Receipt arrives before rerunning only clearance.
     proc = run(step["run"], **overrides.get(case, {}))
     assert proc.returncode == (2 if case == "exception" else 0), proc.stdout + proc.stderr
     assert re.search(rf"REVIEW-CLEARANCE .*?reason={reason}\b", proc.stdout + proc.stderr)
