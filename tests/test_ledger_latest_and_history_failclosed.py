@@ -463,12 +463,31 @@ def test_rerun_attempt_two_passes_when_prior_ids_include_current_run(tmp_path, m
     assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
 
 
-def test_full_rerun_attempt_three_passes_when_previous_pointer_is_current_run(tmp_path, monkeypatch):
-    # A full rerun of the same gate run publishes its previous attempt's
-    # ledger under the current run_id. The primary draft therefore carries
-    # previous_run_id == identity.run_id (11) while _prior_ids drops the
-    # current run and leaves max == 10. That pointer is not stale when the
-    # current run is the newest one; a genuinely newer run (12) still is.
+def _terminal_history_row(run_id, run_attempt, previous_run_id):
+    from test_gate_aggregator import AGG
+
+    record = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/app",
+        "repository_id": 123, "pr_number": 7, "run_id": run_id,
+        "run_attempt": run_attempt, "head_sha": "a" * 40,
+        "gate_result": "pass", "classification": "code_pass",
+        "reason_code": "primary_pass", "primary_result": "success",
+        "primary_verdict": "pass", "audit": {"available": True},
+        "finding_relation": {
+            "schema_version": 1,
+            "counts": {"new": 0, "repeat": 0, "conflict": 0},
+            "review_terminal": "unchanged",
+            "items": [],
+            "history_status": "available",
+            "previous_run_id": previous_run_id,
+        },
+    }
+    return AGG._terminal_row(
+        record, repository="zlxlabs/app", repository_id=123, pr_number=7,
+    )
+
+
+def _run_aggregate_with_history(tmp_path, monkeypatch, *, identity, previous_run_id, prior_ids, rows):
     from test_gate_aggregator import AGG, _cli_args, _valid_scoped_primary_record
 
     audit_dir = tmp_path / "audit"
@@ -476,23 +495,88 @@ def test_full_rerun_attempt_three_passes_when_previous_pointer_is_current_run(tm
     audit_path = audit_dir / "primary-review-audit.json"
     previous = tmp_path / "previous.json"
     summary = tmp_path / "summary.md"
-    audit = _valid_scoped_primary_record(verdict="pass", run_id=11, run_attempt=2, pr=7)
-    identity = AGG.Identity(123, "a" * 40, 11, 3, 7)
-    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (10, 11), AGG.HistoryLoad()))
+    audit = _valid_scoped_primary_record(
+        verdict="pass", run_id=identity.run_id, run_attempt=identity.run_attempt, pr=7,
+    )
+    monkeypatch.setattr(
+        AGG, "_load_pr_convergence_history",
+        lambda **_: ("available", prior_ids, AGG.HistoryLoad(rows=list(rows))),
+    )
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
-    previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": 11}))
+    previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": previous_run_id}))
     audit_path.write_text(json.dumps(audit))
-    assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(previous)]) == 0
-    assert json.loads(audit_path.read_bytes())["finding_relation"]["previous_run_id"] == 11
-    assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app", audit_source_attempt="2")) == 0
+    assert AGG.main([
+        "--annotate-primary-audit", "--audit-path", str(audit_path),
+        "--previous-findings-path", str(previous),
+    ]) == 0
+    assert json.loads(audit_path.read_bytes())["finding_relation"]["previous_run_id"] == previous_run_id
+    rc = AGG.main(_cli_args(
+        audit_dir, summary, identity=identity, repository="zlxlabs/app",
+        audit_source_attempt=str(identity.run_attempt),
+    ))
     terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    return rc, terminal
+
+
+def test_full_rerun_attempt_three_passes_when_earlier_attempt_consumed_latest_prior(tmp_path, monkeypatch):
+    # Full rerun of run 11: attempt 3's draft points at run 11 itself (attempt
+    # 2's ledger), while attempt 1's terminal record shows it consumed the
+    # latest prior round 10. That makes the current-run pointer acceptable.
+    from test_gate_aggregator import AGG
+
+    identity = AGG.Identity(123, "a" * 40, 11, 3, 7)
+    rows = [_terminal_history_row(11, 1, 10)]
+    rc, terminal = _run_aggregate_with_history(
+        tmp_path, monkeypatch, identity=identity, previous_run_id=11,
+        prior_ids=(10,), rows=rows,
+    )
+    assert rc == 0
     assert terminal["gate_result"] == "pass"
-    # A genuinely newer other run (12 > current 11) is still stale history.
-    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (10, 11, 12), AGG.HistoryLoad()))
-    audit_path.write_text(json.dumps(audit))
-    assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(previous)]) == 0
-    assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app", audit_source_attempt="2")) == 1
-    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+
+
+def test_full_rerun_pointer_is_stale_when_earlier_attempt_missed_newer_prior(tmp_path, monkeypatch):
+    # Overlapping runs: P=10, then Q=20 and R=30 run in parallel. R attempt 1
+    # consumed P=10 without seeing Q=20; R attempt 2's pointer is R itself
+    # (30). Q's findings must not be hidden just because 30 > 20.
+    from test_gate_aggregator import AGG
+
+    identity = AGG.Identity(123, "a" * 40, 30, 2, 7)
+    rows = [_terminal_history_row(30, 1, 10)]
+    rc, terminal = _run_aggregate_with_history(
+        tmp_path, monkeypatch, identity=identity, previous_run_id=30,
+        prior_ids=(10, 20), rows=rows,
+    )
+    assert rc == 1
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+
+
+def test_current_run_pointer_is_stale_without_earlier_attempt_record(tmp_path, monkeypatch):
+    # No earlier attempt of run 11 is present in loaded terminal history, so
+    # nothing proves the current-run pointer consumed the latest prior round.
+    from test_gate_aggregator import AGG
+
+    identity = AGG.Identity(123, "a" * 40, 11, 3, 7)
+    rows = [_terminal_history_row(10, 1, 9)]
+    rc, terminal = _run_aggregate_with_history(
+        tmp_path, monkeypatch, identity=identity, previous_run_id=11,
+        prior_ids=(10,), rows=rows,
+    )
+    assert rc == 1
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+
+
+def test_full_rerun_pointer_is_stale_when_newer_other_run_exists(tmp_path, monkeypatch):
+    # Even with an earlier attempt that consumed 10, a genuinely newer run 12
+    # remains stale history: 10 != max((10, 12)).
+    from test_gate_aggregator import AGG
+
+    identity = AGG.Identity(123, "a" * 40, 11, 3, 7)
+    rows = [_terminal_history_row(11, 1, 10)]
+    rc, terminal = _run_aggregate_with_history(
+        tmp_path, monkeypatch, identity=identity, previous_run_id=11,
+        prior_ids=(10, 12), rows=rows,
+    )
+    assert rc == 1
     assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
 
 

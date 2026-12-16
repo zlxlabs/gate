@@ -1155,8 +1155,18 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         stale_history = (convergence_history_status == "available" and bool(_prior_ids)
                          and (type(relation.get("previous_run_id")) is not int
                               or (relation["previous_run_id"] != max(_prior_ids)
-                                  and not (relation["previous_run_id"] == identity.run_id
-                                           and identity.run_id > max(_prior_ids)))))
+                                  and not (
+                                      relation["previous_run_id"] == identity.run_id
+                                      and any(
+                                          isinstance(row, dict)
+                                          and row.get("run_id") == identity.run_id
+                                          and type(row.get("run_attempt")) is int
+                                          and row["run_attempt"] < identity.run_attempt
+                                          and (row.get("finding_relation") or {}).get("previous_run_id")
+                                          == max(_prior_ids)
+                                          for row in (silo_terminal_history.rows
+                                                      if silo_terminal_history is not None else ())
+                                      )))))
         if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history):
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "unavailable", "review_unavailable", "previous_history_unavailable",
