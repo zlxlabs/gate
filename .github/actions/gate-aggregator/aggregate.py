@@ -1154,7 +1154,9 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
                                     and convergence_history_status == "available" and not _prior_ids))
         stale_history = (convergence_history_status == "available" and bool(_prior_ids)
                          and (type(relation.get("previous_run_id")) is not int
-                              or relation["previous_run_id"] != max(_prior_ids)))
+                              or (relation["previous_run_id"] != max(_prior_ids)
+                                  and not (relation["previous_run_id"] == identity.run_id
+                                           and identity.run_id > max(_prior_ids)))))
         if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history):
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "unavailable", "review_unavailable", "previous_history_unavailable",
