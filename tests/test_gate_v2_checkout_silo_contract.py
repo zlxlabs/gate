@@ -279,7 +279,7 @@ def test_all_required_jobs_present():
     # tests/test_gate_v2_sol_async_job.py）。
     assert set(raw["jobs"].keys()) == {
         "classify_pr_paths", "quality", "primary", "advisor_classify", "advisor", "gate", "ledger",
-        "sol_async", "sol_async_publish", "reply_arbiter_enforce",
+        "sol_async", "sol_async_publish", "reply_arbiter_enforce", "review_clearance",
     }
 
 def test_secrets_explicit_and_feishu_compatibility():
