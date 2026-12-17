@@ -958,8 +958,8 @@ jobs:
           if not isinstance(mode, str):
               invalid("mode must be a string")
               raise SystemExit(0)
-          if stage not in ("lint", "tests", "setup"):
-              invalid("stage must be lint, tests, or setup")
+          if stage not in ("lint", "tests", "setup", "ledger_contract"):
+              invalid("stage must be lint, tests, setup, or ledger_contract")
               raise SystemExit(0)
           if outcome not in ("passed", "failed", "not_started"):
               invalid("outcome must be passed, failed, or not_started")

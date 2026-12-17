@@ -318,6 +318,32 @@ def test_quality_result_render_missing_nodeids_field_is_invalid(tmp_path):
     assert completed.returncode == 0
     assert "- Result: invalid (failed_nodeids is required)" in summary_bytes.decode()
     assert "::warning::GATE-QUALITY-RESULT-INVALID" in completed.stdout + completed.stderr
+def test_quality_result_render_accepts_ledger_contract_stage_and_rejects_unknown(tmp_path):
+    payload = _quality_result(
+        stage="ledger_contract",
+        outcome="failed",
+        failed_nodeids=None,
+        evidence="not_applicable",
+    )
+    _step, completed, summary_bytes = _run_quality_result_render(tmp_path / "valid", payload)
+    summary = summary_bytes.decode()
+    assert completed.returncode == 0
+    assert "::warning::" not in completed.stdout + completed.stderr
+    assert "invalid" not in summary
+    assert "- Stage: ledger_contract" in summary
+    assert "- Outcome: failed" in summary
+    assert "- Evidence: not_applicable" in summary
+    assert "- Mode: full" in summary
+    assert "- Failed tests: unknown (evidence=not_applicable)" in summary
+
+    _step, invalid_run, invalid_bytes = _run_quality_result_render(
+        tmp_path / "invalid",
+        _quality_result(stage="unknown"),
+    )
+    invalid_summary = invalid_bytes.decode()
+    assert invalid_run.returncode == 0
+    assert "- Result: invalid (stage must be lint, tests, setup, or ledger_contract)" in invalid_summary
+    assert "::warning::GATE-QUALITY-RESULT-INVALID" in invalid_run.stdout + invalid_run.stderr
 def test_quality_result_render_missing_file_is_unadopted_without_warning(tmp_path):
     _step, completed, summary_bytes = _run_quality_result_render(tmp_path)
     assert completed.returncode == 0
