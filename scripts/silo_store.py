@@ -477,7 +477,7 @@ class S3Client:
         if encoding_types not in ([], ["url"]):
             raise S3Error(f"unsupported ListObjectsV2 EncodingType: {encoding_types!r}")
         # Production Silo is MinIO: <EncodingType>url</EncodingType> = Go url.QueryEscape form encoding (space '+', '+' '%2B', '%' '%25'), decoded with unquote_plus.
-        decoded = [unquote_plus(key) if encoding_types else key for key in keys]
+        decoded = [unquote_plus(key, errors="strict") if encoding_types else key for key in keys]
         result: dict = {
             "Contents": [{"Key": key} for key in decoded],
             "IsTruncated": is_truncated,

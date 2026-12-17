@@ -48,13 +48,6 @@ def evaluate_advance(
     return _breaker_file_state(hold_file)
 
 
-def should_advance(enabled: str, *, hold_file: str | Path = HOLD_FILE) -> bool:
-    """Return whether this run is allowed to advance the moving tag."""
-
-    allowed, _ = evaluate_advance(enabled, hold_file=hold_file)
-    return allowed
-
-
 def _remote_tag_sha(remote_result: str) -> str | None:
     direct_shas = []
     for line in remote_result.splitlines():

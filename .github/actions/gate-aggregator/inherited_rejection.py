@@ -79,38 +79,6 @@ def receipt_blob_candidates(
     return candidates
 
 
-def disposition_blob_candidates(
-    *, findings: list[Any], dispositions: list[Any], target_head_sha: str,
-    canonical_finding_key: Callable[[dict[str, Any]], str],
-    is_rejected_eligible: Callable[[dict[str, Any]], bool],
-) -> list[BlobCandidate]:
-    """Return uniquely matched previous findings eligible for rejected release."""
-    candidates: list[BlobCandidate] = []
-    for disposition in dispositions:
-        if not isinstance(disposition, dict) or disposition.get("disposition") != "rejected":
-            continue
-        key = disposition.get("finding_key")
-        source_head_sha = disposition.get("head_sha")
-        if not isinstance(key, str) or not key:
-            continue
-        matches = [
-            finding for finding in findings
-            if isinstance(finding, dict) and canonical_finding_key(finding) == key
-        ]
-        if len(matches) != 1:
-            continue
-        candidate = _candidate(
-            identity=(str(source_head_sha), key, str(disposition.get("finding_id", ""))),
-            source_head_sha=source_head_sha,
-            target_head_sha=target_head_sha,
-            finding=matches[0],
-            is_rejected_eligible=is_rejected_eligible,
-        )
-        if candidate is not None:
-            candidates.append(candidate)
-    return candidates
-
-
 def blob_fetch_requests(candidates: Iterable[BlobCandidate]) -> set[tuple[str, str]]:
     """Commit/path pairs required by candidates; the consumer head is implicit."""
     return {
