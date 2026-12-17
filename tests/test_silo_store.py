@@ -1793,6 +1793,26 @@ def test_list_empty_encoding_type_fails_closed_while_absent_and_url_stay_distinc
         server.server_close()
 
 
+def test_list_url_encoding_rejects_invalid_utf8_percent_sequence(monkeypatch):
+    """<EncodingType>url</EncodingType> must raise UnicodeDecodeError on invalid UTF-8
+    percent sequences instead of silently replacing bytes with U+FFFD."""
+
+    server, client = _live_client(monkeypatch)
+    try:
+        server.list_body_override = (
+            '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+            "<EncodingType>url</EncodingType>"
+            "<IsTruncated>false</IsTruncated>"
+            "<Contents><Key>notes/%FF.json</Key><Size>1</Size></Contents>"
+            "</ListBucketResult>"
+        ).encode()
+        with pytest.raises(UnicodeDecodeError):
+            client.list_objects_v2(Bucket="ci-artifacts", Prefix="notes/")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 # ── gate#530 / #534: immutable receipt publish across the Silo boundary ───────
 RECEIPT_PRODUCER = _REPO_ROOT / ".github/actions/gate-disposition/issue_receipt.py"
 _RECEIPT_REPO_ID = "123"

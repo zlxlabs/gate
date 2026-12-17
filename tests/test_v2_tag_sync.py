@@ -10,7 +10,6 @@ import yaml
 from scripts.v2_tag_guard import (
     evaluate_advance,
     main,
-    should_advance,
     verify_remote_tag,
 )
 from tests import v2_lag_observe
@@ -490,17 +489,13 @@ def test_guard_helpers_reject_positional_second_argument(tmp_path):
     """hold_file is keyword-only so legacy (enabled, commit_message) calls fail loudly."""
 
     with pytest.raises(TypeError):
-        should_advance("true", "some message")
-    with pytest.raises(TypeError):
         evaluate_advance("true", "some message")
 
     missing = tmp_path / "absent-v2-tag-sync.hold"
     present = tmp_path / "v2-tag-sync.hold"
     present.write_text("hold\n", encoding="utf-8")
 
-    assert should_advance("true", hold_file=missing) is True
     assert evaluate_advance("true", hold_file=missing)[0] is True
-    assert should_advance("true", hold_file=present) is False
     allowed, reason = evaluate_advance("true", hold_file=present)
     assert allowed is False
     assert "held by breaker file" in reason
