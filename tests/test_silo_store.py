@@ -1140,6 +1140,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     subprocess.run([sys.executable, str(_REPO_ROOT / ".github/actions/gate-aggregator/aggregate.py"),
                     "--annotate-primary-audit", "--audit-path", str(audit_dir / "primary-review-audit.json"),
                     "--previous-findings-path", str(previous_path)], check=True, capture_output=True)
+    annotated_audit_bytes = (audit_dir / "primary-review-audit.json").read_bytes()
     source_audit_name = (
         f"primary-audit-v2-{audit['repository_id']}-{audit['head_sha']}-{audit['run_id']}-{audit_source_attempt}"
     )
@@ -1179,7 +1180,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
         text=True,
     )
     terminal_bytes = terminal_path.read_bytes()
-    (audit_dir / "primary-review-audit.json").write_bytes(audit_bytes)
+    assert (audit_dir / "primary-review-audit.json").read_bytes() == annotated_audit_bytes
     ledger_path = tmp_path / "ledger.jsonl"
     ledger_path.write_bytes(b'{"source":"ledger"}\n')
     ledger_artifact_name = (f"codex-review-ledger-v2-{audit['repository_id']}-{audit['head_sha']}-"
@@ -1187,7 +1188,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
 
     server = _start_record_server()
     archive_cases = (
-        (archive_audit, "AUDIT_PATH", audit_dir / "primary-review-audit.json", source_audit_name, audit_bytes),
+        (archive_audit, "AUDIT_PATH", audit_dir / "primary-review-audit.json", source_audit_name, annotated_audit_bytes),
         (archive_terminal, "TERMINAL_PATH", terminal_path, terminal_name, terminal_bytes),
     )
     try:
@@ -1219,7 +1220,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
 
         put_records = [record for record in server.received if record["method"] == "PUT"]
         assert [record["body"] for record in put_records[:3]] == [
-            ledger_path.read_bytes(), audit_bytes, terminal_bytes,
+            ledger_path.read_bytes(), annotated_audit_bytes, terminal_bytes,
         ]
         assert [record["path"] for record in put_records] == [
             f"/ci-artifacts/archive/{audit['repository_id']}/{ledger_artifact_name}/ledger.jsonl",
