@@ -532,7 +532,7 @@ jobs:
           DISPOSITION_TRACKING_ISSUE: ${{ inputs.tracking_issue }}
         run: |
           set -euo pipefail
-          hint="false-positive requires counterevidence_json; deferred requires tracking_issue. Rejected is no longer issuable."
+          hint="no disposition evidence arrived with this request. A false-positive needs counterevidence_json (a JSON object with non-empty command, output, result=refuted and pointer); a deferred needs tracking_issue. If your caller only declares the legacy five inputs (pr_number, primary_run_id, primary_run_attempt, finding_id, reason) it cannot forward any of them: expose and forward disposition, counterevidence_json and tracking_issue, then retry. An empty value here means the evidence was not sent by this request, not that the calling repository has migrated."
           # Same normalization as issue_receipt.py: an empty disposition is the
           # false-positive default there, so it is checked as false-positive here.
           kind="${DISPOSITION_KIND:-}"

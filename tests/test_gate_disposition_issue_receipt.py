@@ -790,37 +790,14 @@ def test_rejected_producer_refuses_sol_verify_finding(tmp_path):
 
 
 def test_rejected_producer_bytes_consume_against_current_primary(tmp_path):
-    """跨边界：producer 落盘回执字节被 required gate consumer 解析并覆盖 finding。"""
-    convergence = _convergence_module()
+    """已退役的 producer 不再产生可供 consumer 消费的字节。"""
     result, output_dir = _issue(
         tmp_path, disposition="rejected", origin="sol_verify",
         tier="internal", matrix=True, gate_action="must_respond",
     )
-    assert result.returncode == 0, result.stderr
-    artifact = json.loads(result.stdout)["artifact"]
-    raw_bytes = (output_dir / artifact).read_bytes()
-    receipt = convergence.parse_disposition_receipt(json.loads(raw_bytes))
-    assert receipt.disposition == "rejected"
-    scope = convergence.Scope(**{**SCOPE, "tier": "internal"})
-    primary = convergence.CanonicalPrimary(
-        schema_version=1, repository_id=SCOPE["repository_id"], pr_number=SCOPE["pr_number"],
-        head_sha=SCOPE["head_sha"], run_id=7, run_attempt=1, verdict="fail",
-        p1_ids=("finding-one",),
-        p1_findings=(("finding-one", "major", "inferred", "src/guard.py", 12, "correctness"),),
-    )
-    audit_digest = convergence.canonical_audit_digest(
-        _audit(origin="sol_verify", tier="internal", matrix=True, gate_action="must_respond"),
-    )
-    status = convergence.validate_disposition_receipt(
-        receipt, scope=scope, primary=primary, audit_digest=audit_digest,
-    )
-    assert (status.valid, status.active) == (True, True)
-    assert status.reason_code == "active_rejected"
-    audit = convergence.record_dispositions(
-        primary.p1_ids, (receipt,), scope=scope, primary=primary, audit_digest=audit_digest,
-    )
-    assert audit.recorded_finding_ids == ("finding-one",)
-    assert audit.remaining_p1_ids == ()
+    assert result.returncode != 0
+    assert "disposition must be false-positive or deferred" in result.stderr
+    assert not output_dir.exists()
 
 
 @pytest.mark.parametrize("tier", ["personal", "internal", "saas"])
@@ -832,7 +809,7 @@ def test_rejected_producer_rejects_block_gate_action(tmp_path, tier):
     )
 
     assert result.returncode != 0
-    assert "rejected_requires_must_respond" in result.stderr
+    assert "disposition must be false-positive or deferred" in result.stderr
     assert not output_dir.exists()
 
 
@@ -844,11 +821,9 @@ def test_rejected_producer_issues_receipt_for_must_respond_matrix(tmp_path, tier
         tier=tier, matrix=True, gate_action="must_respond",
     )
 
-    assert result.returncode == 0, result.stderr
-    payload = json.loads(
-        (output_dir / json.loads(result.stdout)["artifact"]).read_bytes()
-    )
-    assert payload["disposition"] == "rejected"
+    assert result.returncode != 0
+    assert "disposition must be false-positive or deferred" in result.stderr
+    assert not output_dir.exists()
 
 
 def test_rejected_producer_fails_closed_on_legacy_audit_without_matrix(tmp_path):
@@ -856,7 +831,7 @@ def test_rejected_producer_fails_closed_on_legacy_audit_without_matrix(tmp_path)
     result, output_dir = _issue(tmp_path, disposition="rejected", origin="sol_verify")
 
     assert result.returncode != 0
-    assert "rejected_requires_must_respond" in result.stderr
+    assert "disposition must be false-positive or deferred" in result.stderr
     assert not output_dir.exists()
 
 
@@ -866,7 +841,7 @@ def test_rejected_producer_rejects_finding_without_sol_verify_origin(tmp_path, o
     result, output_dir = _issue(tmp_path, disposition="rejected", origin=origin)
 
     assert result.returncode != 0
-    assert "rejected_requires_sol_verify_origin" in result.stderr
+    assert "disposition must be false-positive or deferred" in result.stderr
     assert not output_dir.exists()
 
 
@@ -878,7 +853,7 @@ def test_rejected_producer_rejects_owner_protected_categories(tmp_path, category
     )
 
     assert result.returncode != 0
-    assert "rejected_category_requires_owner" in result.stderr
+    assert "disposition must be false-positive or deferred" in result.stderr
     assert not output_dir.exists()
 
 
@@ -890,7 +865,7 @@ def test_rejected_producer_rejects_blank_reason(tmp_path, reason):
     )
 
     assert result.returncode != 0
-    assert "reason must be non-empty" in result.stderr
+    assert "disposition must be false-positive or deferred" in result.stderr
     assert not output_dir.exists()
 
 
