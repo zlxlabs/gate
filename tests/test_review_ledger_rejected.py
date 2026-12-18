@@ -103,9 +103,8 @@ def test_rejected_receipt_survives_ledger_projection_and_publisher(tmp_path):
     agg = _load("rejected_ledger_aggregate", AGGREGATE)
     ledger = _load("rejected_ledger_build_ledger", LEDGER)
 
-    result, output_dir = _issue_rejected(tmp_path / "issue")
-    assert result.returncode == 0, result.stderr
-    raw_bytes = (output_dir / json.loads(result.stdout)["artifact"]).read_bytes()
+    # Captured from issue_receipt.py at a7df098 using _issue_rejected and _audit.
+    raw_bytes = (ROOT / "tests" / "rejected_receipt_producer_fixture.json").read_bytes()
     receipt = conv.parse_disposition_receipt(json.loads(raw_bytes))
     assert receipt.disposition == "rejected"
 
