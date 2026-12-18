@@ -107,7 +107,7 @@ jobs:
               while IFS= read -r f || [ -n "$f" ]; do
                 [ -n "$f" ] || continue
                 set +e
-                timeout -s TERM 300 bash "$f"
+                timeout -s TERM 300 bash "$f" < /dev/null
                 rc=$?
                 set -e
                 if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then step_insufficient=timeout; break; fi

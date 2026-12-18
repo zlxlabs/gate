@@ -71,7 +71,7 @@ def _commit_timestamp(sha: str) -> tuple[int | None, int]:
 
 
 def _oldest_unreleased_sha(v2_sha: str, main_sha: str) -> tuple[str | None, int]:
-    output, status = _run_git(["rev-list", f"{v2_sha}..{main_sha}"])
+    output, status = _run_git(["rev-list", "--first-parent", f"{v2_sha}..{main_sha}"])
     if output is None:
         return None, status
     lines = output.splitlines()

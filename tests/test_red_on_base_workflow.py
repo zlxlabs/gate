@@ -75,8 +75,8 @@ def test_real_shell_manifest_workflow_executes_last_failure_and_synthesizes_resu
     (work / "tests").mkdir()
     (work / "scripts").mkdir()
     (work / "tests" / "dummy.py").write_text("", encoding="utf-8")
-    (work / "test-first.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    (work / "test-last.sh").write_text("#!/bin/sh\nexit 17\n", encoding="utf-8")
+    (work / "test-first.sh").write_text("#!/bin/sh\nread ignored || true\nexit 0\n", encoding="utf-8")
+    (work / "test-last.sh").write_text("#!/bin/sh\nread ignored || true\nexit 17\n", encoding="utf-8")
     gate_quality = work / "scripts" / "gate-quality"
     gate_quality.write_text(
         '''#!/bin/sh\nprintf '%s' "$GATE_RED_ON_BASE_PYTEST_FILES" > pytest-files-consumed.txt\n''',
