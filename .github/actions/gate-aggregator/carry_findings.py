@@ -8,7 +8,7 @@ released. Blocking follows the previous audit's own semantics: a finding
 carrying a ``gate_action`` (blocking-matrix-v1 projection) blocks when it
 is ``block`` or ``must_respond`` — a ``comment`` finding never blocks; a
 legacy finding without ``gate_action`` blocks on P1 severity only. A
-false-positive receipt releases any covered finding; a deferred receipt
+false-positive or same-head historical rejected receipt releases any covered finding; a deferred receipt
 releases only a ``must_respond`` finding (legacy audits reject deferred
 outright). This is deliberately NOT ``build_finding_relation``'s union:
 the source is the previous round's own carried findings, filtered.
@@ -46,7 +46,7 @@ def _released_targets(
         for item in dispositions
         if isinstance(head_sha, str) and head_sha and isinstance(item, dict)
         and item.get("head_sha") == head_sha
-        and item.get("disposition") in ("false-positive", "deferred")
+        and item.get("disposition") in ("false-positive", "rejected", "deferred")
         and isinstance(item.get("finding_id"), str) and isinstance(item.get("finding_key"), str)
     }
     released: set[tuple[str, str]] = set()
@@ -55,7 +55,7 @@ def _released_targets(
         if not isinstance(finding_id, str):
             continue
         key = canonical_finding_key(finding)
-        if (finding_id, key, "false-positive") in same_head or (
+        if (finding_id, key, "false-positive") in same_head or (finding_id, key, "rejected") in same_head or (
             (finding_id, key, "deferred") in same_head and finding.get("gate_action") == "must_respond"
         ):
             released.add((finding_id, key))

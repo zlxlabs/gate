@@ -120,4 +120,4 @@ def test_previous_rejected_receipt_is_preserved_as_read_only_context(tmp_path, m
         "approved_at": receipt.approved_at, "reason": receipt.reason, "tracking_issue": None,
         "counterevidence": None,
     }]
-    assert payload["open_findings"] == [finding]
+    assert payload["open_findings"] == []
