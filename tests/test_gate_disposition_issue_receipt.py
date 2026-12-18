@@ -789,15 +789,45 @@ def test_rejected_producer_refuses_sol_verify_finding(tmp_path):
     assert not list(output_dir.rglob("*.json"))
 
 
-def test_rejected_producer_bytes_consume_against_current_primary(tmp_path):
-    """已退役的 producer 不再产生可供 consumer 消费的字节。"""
-    result, output_dir = _issue(
-        tmp_path, disposition="rejected", origin="sol_verify",
-        tier="internal", matrix=True, gate_action="must_respond",
+def test_rejected_producer_bytes_consume_against_current_primary():
+    """跨边界：历史 producer 落盘的 rejected 回执字节被现行 gate consumer 解析并覆盖 finding。
+
+    rejected 签发已退役（gate-hub#3034），字节改取真实 producer 产物的冻结件
+    tests/rejected_receipt_producer_fixture.json：issue_receipt.py @ a7df098 针对
+    下方同一 audit 与 Scope 签发的回执。原签发用例的形状断言一并落在这里。
+    """
+    convergence = _convergence_module()
+    raw_bytes = (ROOT / "tests" / "rejected_receipt_producer_fixture.json").read_bytes()
+    payload = json.loads(raw_bytes)
+    assert raw_bytes == json.dumps(
+        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    ).encode()
+    assert payload["kind"] == "gate-disposition-receipt-v3"
+    assert "counterevidence" not in payload
+    assert "tracking_issue" not in payload
+    receipt = convergence.parse_disposition_receipt(payload)
+    assert receipt.disposition == "rejected"
+
+    scope = convergence.Scope(**{**SCOPE, "tier": "internal"})
+    primary = convergence.CanonicalPrimary(
+        schema_version=1, repository_id=SCOPE["repository_id"], pr_number=SCOPE["pr_number"],
+        head_sha=SCOPE["head_sha"], run_id=7, run_attempt=1, verdict="fail",
+        p1_ids=("finding-one",),
+        p1_findings=(("finding-one", "major", "inferred", "src/guard.py", 12, "correctness"),),
     )
-    assert result.returncode != 0
-    assert "disposition must be false-positive or deferred" in result.stderr
-    assert not output_dir.exists()
+    audit_digest = convergence.canonical_audit_digest(
+        _audit(origin="sol_verify", tier="internal", matrix=True, gate_action="must_respond"),
+    )
+    status = convergence.validate_disposition_receipt(
+        receipt, scope=scope, primary=primary, audit_digest=audit_digest,
+    )
+    assert (status.valid, status.active) == (True, True)
+    assert status.reason_code == "active_rejected"
+    audit = convergence.record_dispositions(
+        primary.p1_ids, (receipt,), scope=scope, primary=primary, audit_digest=audit_digest,
+    )
+    assert audit.recorded_finding_ids == ("finding-one",)
+    assert audit.remaining_p1_ids == ()
 
 
 @pytest.mark.parametrize("tier", ["personal", "internal", "saas"])
@@ -814,8 +844,8 @@ def test_rejected_producer_rejects_block_gate_action(tmp_path, tier):
 
 
 @pytest.mark.parametrize("tier", ["personal", "internal", "saas"])
-def test_rejected_producer_issues_receipt_for_must_respond_matrix(tmp_path, tier):
-    """续修缺陷 2：must_respond finding 的 rejected 签发在三档 tier 均可用。"""
+def test_rejected_producer_refuses_must_respond_matrix_at_every_tier(tmp_path, tier):
+    """must_respond + sol_verify 曾是三档 tier 唯一可签发 rejected 的组合；签发退役后一律拒绝。"""
     result, output_dir = _issue(
         tmp_path / tier, disposition="rejected", origin="sol_verify",
         tier=tier, matrix=True, gate_action="must_respond",
@@ -859,7 +889,7 @@ def test_rejected_producer_rejects_owner_protected_categories(tmp_path, category
 
 @pytest.mark.parametrize("reason", ["   ", "\t\n"])
 def test_rejected_producer_rejects_blank_reason(tmp_path, reason):
-    """卡 4a：reason 全空白 → 拒绝（strip 校验对 rejected 同样生效）。"""
+    """卡 4a：reason 全空白 → 拒绝（签发已整体退役，在 reason 校验之前即被 disposition 检查挡下）。"""
     result, output_dir = _issue(
         tmp_path, disposition="rejected", origin="sol_verify", reason=reason,
     )

@@ -1,9 +1,10 @@
 """Rejected receipts must survive the full producer→publisher chain.
 
 Cross-boundary contract (gate-hub design 261122 §8.9 card L3 follow-up): a
-real rejected receipt issued by issue_receipt.py must flow through
-convergence parsing/booking, the aggregator's receipt projection, and
-build_ledger's submitter-claim validation without dying on its empty
+real rejected receipt — the frozen artifact issue_receipt.py emitted at
+a7df098, before rejected issuance was retired (gate-hub#3034) — must flow
+through convergence parsing/booking, the aggregator's receipt projection,
+and build_ledger's submitter-claim validation without dying on its empty
 evidence_pointer (rejected carries no evidence pointer by design;
 false-positive/deferred keep rejecting empty pointers, as do unknown
 disposition values).
@@ -77,7 +78,12 @@ def _audit() -> dict:
 
 
 def _issue_rejected(tmp_path: Path):
-    """Run the real producer: issue a rejected receipt for the sol finding."""
+    """Capture record for rejected_receipt_producer_fixture.json, not a live call.
+
+    This is the exact producer invocation (issue_receipt.py @ a7df098) whose
+    output the test below freezes as the fixture; the retired producer now
+    refuses it, so nothing calls this helper.
+    """
     tmp_path.mkdir(parents=True, exist_ok=True)
     audit_path = tmp_path / "audit.json"
     audit_path.write_text(json.dumps(_audit()))
