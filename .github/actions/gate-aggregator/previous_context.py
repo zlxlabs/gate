@@ -6,7 +6,6 @@ import importlib.util
 import json
 import os
 import sys
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -94,15 +93,6 @@ if _NEIGHBOR_EVIDENCE is None:
     _NEIGHBOR_EVIDENCE = importlib.util.module_from_spec(_NEIGHBOR_EVIDENCE_SPEC)
     sys.modules[_NEIGHBOR_EVIDENCE_NAME] = _NEIGHBOR_EVIDENCE
     _NEIGHBOR_EVIDENCE_SPEC.loader.exec_module(_NEIGHBOR_EVIDENCE)
-
-# Distinct exit code for `--annotate-primary-audit`, consumed by gate-v2.yml's
-# "Annotate primary findings with cross-round relation" step (which maps it to
-# a step failure): carried previous-round findings flipped a passing audit to
-# fail after "Run review-primary" had already locked a success job conclusion
-# (gate#492). Failing the step lets the gate classify code_fail/
-# primary_findings — an appealable terminal — instead of failing closed into
-# job_audit_mismatch. Avoid 1 (generic error) and 2 (argparse usage error).
-CARRY_VERDICT_FLIP_EXIT_CODE = 42
 
 def _ledger_latest_key(repository_id: int, pr_number: int, _ports: Any = None) -> str:
     return (
@@ -221,8 +211,7 @@ def load_previous_round_findings(
 
 
 def _project_previous_dispositions(
-    *, repository_id: int, pr_number: int, audit: dict[str, Any] | None,
-    carried: list[dict[str, Any]], _ports: Any,
+    *, repository_id: int, pr_number: int, audit: dict[str, Any] | None, _ports: Any,
 ) -> list[dict[str, Any]]:
     scan = _ports._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
     if not scan.complete:
@@ -258,62 +247,20 @@ def _project_previous_dispositions(
         verdict=audit["verdict"], p1_ids=ids, p1_findings=finding_tuples,
     )
     projection = _ports._GATE_ACTION.disposition_projection(audit, primary)
-    _, primary, gate_actions, _ = projection if projection is not None else (ids, primary, None, None)
-
-    key_for = _ports._GATE_ACTION.canonical_finding_key
-    current_keys = {key_for(finding) for finding in findings}
-    carry_only = [finding for finding in carried if key_for(finding) not in current_keys]
-    candidates = _ports._INHERITED_REJECTION.receipt_blob_candidates(
-        receipts=receipts, findings=[*findings, *carry_only], current_head_sha=head_sha,
-        canonical_finding_key=key_for,
-        is_rejected_eligible=_ports._CARRY._rejected_releases,
+    disposition_ids, primary, gate_actions, _ = (
+        projection if projection is not None else (ids, primary, None, None)
     )
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
     repository = audit.get("repository")
-    inherited_matches = {}
-    if candidates and token and repository:
-        blob_oids = _ports._NEIGHBOR_EVIDENCE.collect_file_blob_oids(
-            repository=repository, current_head_sha=head_sha,
-            head_paths=sorted(_ports._INHERITED_REJECTION.blob_fetch_requests(candidates)),
-            token=token,
-        )
-        inherited_matches = _ports._INHERITED_REJECTION.matching_finding_ids(candidates, blob_oids)
-    elif candidates:
-        print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=environment_missing")
-
-    # Give only blob-verified rejected receipts a separate target view. Carry
-    # cannot widen the latest audit's receipt targets or enter its digest.
-    verified_carry = {key for _, key, _ in inherited_matches if key not in current_keys}
-    carry_targets = tuple(
-        target for finding in carry_only if key_for(finding) in verified_carry
-        for target in (_ports._GATE_ACTION.validated_canonical_findings(
-            {"result": {"findings": [finding]}}, full=True,
-        ) or ())
-    )
-    carry_actions = {item[0]: "must_respond" for item in carry_targets}
     audit_digest = _CONVERGENCE.canonical_audit_digest(audit)
-    current_receipts, inherited_receipts = [], []
-    for receipt in receipts:
-        if receipt.disposition == "rejected" and receipt.finding_key in verified_carry:
-            inherited_receipts.append(receipt)
-        else:
-            current_receipts.append(receipt)
-    contexts = [(primary, gate_actions, current_receipts)]
-    if inherited_receipts:
-        contexts.append((replace(primary, p1_ids=tuple(carry_actions), p1_findings=carry_targets),
-                         carry_actions, inherited_receipts))
-    disposition_audits = [
-        _CONVERGENCE.record_dispositions(
-            target.p1_ids, batch, scope=scope, primary=target,
-            audit_digest=audit_digest, repository=repository,
-            gate_actions=actions, inherited_rejection_matches=inherited_matches,
-        ) for target, actions, batch in contexts
-    ]
-    for reason in sorted({reason for result in disposition_audits for _, reason in result.rejected_receipts}):
+    disposition_audit = _CONVERGENCE.record_dispositions(
+        disposition_ids, receipts, scope=scope, primary=primary,
+        audit_digest=audit_digest, repository=repository, gate_actions=gate_actions,
+    )
+    for reason in sorted({reason for _, reason in disposition_audit.rejected_receipts}):
         print(f"GATE-PREVIOUS-DISPOSITION-DROPPED reason={reason}", file=sys.stderr)
     findings_by_id = {finding["id"]: finding for finding in findings}
     projected: list[tuple[str, dict[str, Any]]] = []
-    recorded = (pair for result in disposition_audits for pair in zip(result.recorded_receipts, result.recorded_finding_ids))
+    recorded = zip(disposition_audit.recorded_receipts, disposition_audit.recorded_finding_ids)
     for receipt, finding_id in recorded:
         counterevidence = None
         tracking_issue = None
@@ -333,10 +280,7 @@ def _project_previous_dispositions(
                     counterevidence["match_expectation"] = "absent"
         elif receipt.disposition == "deferred":
             tracking_issue = _clip_text(receipt.tracking_issue)
-        elif not receipt.reason.strip() or (
-            receipt.head_sha, receipt.finding_key, receipt.finding_id
-        ) not in inherited_matches:
-            # Keep the non-blank reason and same-blob requirements for carry.
+        elif receipt.disposition == "rejected" or not receipt.reason.strip():
             continue
 
         approved_at = receipt.approved_at
@@ -367,16 +311,10 @@ def _render_previous_context_cli(argv: list[str], _ports: Any = None) -> int:
         run_id=args.run_id, run_attempt=args.run_attempt, _ports=_ports,
     )
     dispositions = _project_previous_dispositions(
-        repository_id=args.repository_id, pr_number=args.pr_number,
-        audit=audit, carried=previous["findings"], _ports=_ports,
+        repository_id=args.repository_id, pr_number=args.pr_number, audit=audit, _ports=_ports,
     ) if previous["available"] else []
-    rejected_release_keys = {
-        (item["finding_id"], item["finding_key"])
-        for item in dispositions if item["disposition"] == "rejected"
-    }
     _ports._CARRY.write_previous_context(
         previous, dispositions, args.previous_json,
-        rejected_release_keys=rejected_release_keys,
         canonical_finding_key=_ports._GATE_ACTION.canonical_finding_key,
     )
     return 0
@@ -391,7 +329,6 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
     previous = _ports.load_previous_round_findings(
         path=args.previous_findings_path, repository_id=0, pr_number=0, run_id=0, run_attempt=0,
     )
-    verdict_flipped = False
     audit = json.loads(audit_path.read_text(encoding="utf-8"))
     result = audit.get("result") if isinstance(audit, dict) else None
     findings = result.get("findings") if isinstance(result, dict) else None
@@ -449,47 +386,6 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                                 item["line"] = current_line
                             open_findings.append(item)
                         relation["open_findings"] = open_findings
-                    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
-                    repository = os.environ.get("GITHUB_REPOSITORY", "")
-                    carry_candidates = _ports._CARRY_BLOCKERS.candidates(
-                        open_findings=relation.get("open_findings", []), current_findings=findings,
-                        source_head_sha=previous.get("head_sha"), current_head_sha=identity.head_sha,
-                        canonical_finding_key=_ports._GATE_ACTION.canonical_finding_key,
-                        is_canonical_path=_ports._NEIGHBOR_EVIDENCE.is_canonical_path,
-                    )
-                    blob_oids, verified_absent = _ports._NEIGHBOR_EVIDENCE.collect_carry_file_evidence(
-                        repository=repository, current_head_sha=identity.head_sha,
-                        head_paths=sorted(_ports._CARRY_BLOCKERS.blob_fetch_requests(carry_candidates)), token=token,
-                    ) if carry_candidates and token and repository else ({}, set())
-                    if carry_candidates and not (token and repository):
-                        print("GATE-CARRY-BLOCKER-EVIDENCE-UNAVAILABLE reason=environment_missing")
-                    decisions = _ports._CARRY_BLOCKERS.blockers(carry_candidates, blob_oids, verified_absent)
-                    blocked_ids = {decision["id"] for decision in decisions}
-                    # Candidates come from this ID-deduplicated open set. Only a
-                    # verified release omits a candidate from the blocker decisions.
-                    released_ids = {item["id"] for item in carry_candidates} - blocked_ids
-                    if released_ids:
-                        relation["open_findings"] = [
-                            item for item in relation["open_findings"] if item.get("id") not in released_ids
-                        ]
-                    carried = _ports._CARRY_BLOCKERS.audit_additions(carry_candidates, decisions)
-                    if carried:
-                        findings.extend(finding for finding, _ in carried)
-                        relation["carried_findings"] = [metadata for _, metadata in carried]
-                        flipped = audit["verdict"] == "pass"
-                        audit["verdict"] = result["verdict"] = "fail"
-                        for metadata in relation["carried_findings"]:
-                            print(f"GATE-CARRIED-FINDING id={metadata['id']} reason={metadata['evidence_reason']}")
-                        if flipped:
-                            # gate#492: this flip happens after the
-                            # review-primary step already locked a success job
-                            # conclusion; the workflow step turns the distinct
-                            # exit code into a job failure so the audit and the
-                            # job conclusion cannot diverge into an
-                            # unappealable job_audit_mismatch.
-                            for metadata in relation["carried_findings"]:
-                                print(f"GATE-CARRY-VERDICT-FLIP id={metadata['id']}")
-                            verdict_flipped = True
         relation["history_status"] = "available" if previous["available"] else "unknown"
         relation["history_detail"] = previous.get("detail", "")
         if previous["available"] and type(previous.get("previous_run_id")) is int:
@@ -497,4 +393,4 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
         relation["previous_head_sha"] = previous.get("head_sha")
         audit["finding_relation"] = relation
         audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return CARRY_VERDICT_FLIP_EXIT_CODE if verdict_flipped else 0
+    return 0

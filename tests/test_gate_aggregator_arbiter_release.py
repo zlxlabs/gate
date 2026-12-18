@@ -688,18 +688,11 @@ def test_effective_remaining_is_what_convergence_counts():
     assert state.clean_streak == 0
 
 
-def test_release_does_not_borrow_inherited_rejected_or_carry_suppression():
-    """Item 6: a release is not an inherited rejection, so carry is not suppressed."""
+def test_release_stays_bound_to_audit_digest():
+    """A different audit byte digest (new head's audit) does not consume the old release."""
     from gate_aggregate_decision import _applied_arbiter_release
 
     audit = _audit()
-    outcome = _evaluate(audit, _release(audit, _bound_record(audit, _overturn())))
-    statuses = outcome.disposition_audit.statuses
-    assert all(getattr(status, "matched_by", "") != "inherited_rejected" for status in statuses)
-    # The carry selector only honors inherited_rejected keys, which a release never writes.
-    keys = AGG._CARRY_BLOCKERS.inherited_rejection_keys(outcome.disposition_audit)
-    assert keys == set()
-    # A different audit byte digest (new head's audit) does not consume the old release.
     other = copy.deepcopy(audit)
     other["diff_digest"] = "e" * 64
     stale = _bound_record(audit, _overturn())
