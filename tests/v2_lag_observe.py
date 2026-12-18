@@ -61,10 +61,10 @@ def main(argv: list[str] | None = None) -> int:
     v2_sha = parse_ls_remote_sha(args.v2_ls_remote, "refs/tags/v2")
     main_sha = parse_ls_remote_sha(args.main_ls_remote, "refs/heads/main")
     unpromoted_commit_times = subprocess.check_output(
-        ["git", "log", "--format=%ct", "--reverse", f"{v2_sha}..{main_sha}"],
+        ["git", "log", "--first-parent", "--format=%ct", "--reverse", f"{v2_sha}..{main_sha}"],
         text=True,
     ).splitlines()
-    behind = int(subprocess.check_output(["git", "rev-list", "--count", f"{v2_sha}..{main_sha}"], text=True).strip())
+    behind = int(subprocess.check_output(["git", "rev-list", "--first-parent", "--count", f"{v2_sha}..{main_sha}"], text=True).strip())
     now = args.now if args.now is not None else int(time.time())
     lag_main = None if args.lag_main_commits == "" else int(args.lag_main_commits)
     age_h = 0

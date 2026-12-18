@@ -194,6 +194,31 @@ def _run_release_probe(checkout, remote):
     )
 
 
+def test_old_branch_merge_uses_first_parent_for_release_and_observation(tmp_path):
+    remote, checkout, old_env = _release_fixture(tmp_path)
+    _git(checkout, "checkout", "-b", "old-branch")
+    (checkout / "scripts/release.py").write_text("changed = True\n")
+    _git(checkout, "add", "scripts/release.py")
+    _git(checkout, "commit", "-m", "old branch change", env=old_env)
+    _git(checkout, "checkout", "main")
+    recent_env = {**old_env, "GIT_AUTHOR_DATE": "2030-01-01T00:00:00+00:00", "GIT_COMMITTER_DATE": "2030-01-01T00:00:00+00:00"}
+    _git(checkout, "merge", "--no-ff", "old-branch", "-m", "recent merge", env=recent_env)
+    _git(checkout, "push", "origin", "main")
+    result = _run_release_probe(checkout, remote)
+    assert result.returncode == 0, result.stdout + result.stderr
+    v2 = _git(checkout, "rev-parse", "v2").stdout.strip()
+    main = _git(checkout, "rev-parse", "main").stdout.strip()
+    summary = tmp_path / "summary"
+    observed = subprocess.run([
+        "python3", str(Path(__file__).with_name("v2_lag_observe.py")),
+        "--v2-ls-remote", f"{v2}\trefs/tags/v2", "--main-ls-remote", f"{main}\trefs/heads/main",
+        "--summary-path", str(summary), "--now", "1893459600",
+    ], cwd=checkout, capture_output=True, text=True)
+    assert observed.returncode == 0, observed.stderr
+    assert "- behind_main: 1\n" in summary.read_text()
+    assert "- age_h: 1\n" in summary.read_text()
+
+
 def test_real_git_fixture_reports_overdue_consumer_path_content_lag(tmp_path):
     remote, checkout, env = _release_fixture(tmp_path)
     (checkout / ".github/workflows/gate-v2.yml").write_text("name: changed\n")
