@@ -280,7 +280,7 @@ def _project_previous_dispositions(
                     counterevidence["match_expectation"] = "absent"
         elif receipt.disposition == "deferred":
             tracking_issue = _clip_text(receipt.tracking_issue)
-        elif receipt.disposition == "rejected" or not receipt.reason.strip():
+        elif not receipt.reason.strip():
             continue
 
         approved_at = receipt.approved_at
@@ -386,6 +386,8 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                                 item["line"] = current_line
                             open_findings.append(item)
                         relation["open_findings"] = open_findings
+        # gate-hub#3034 intentionally retires cross-head sol_verify carry-blocking.
+        # Unresolved legacy findings stay read-only context and never flip this audit.
         relation["history_status"] = "available" if previous["available"] else "unknown"
         relation["history_detail"] = previous.get("detail", "")
         if previous["available"] and type(previous.get("previous_run_id")) is int:

@@ -101,3 +101,23 @@ def test_previous_only_releases_with_active_receipt(tmp_path, monkeypatch, capsy
             }]
         else:
             assert f"reason={reason}" in capsys.readouterr().err
+
+
+def test_previous_rejected_receipt_is_preserved_as_read_only_context(tmp_path, monkeypatch):
+    audit = _audit("fail", "blocker")
+    finding = audit["result"]["findings"][0]
+    proc, ledger_path, _ = _run_live_record_cli(tmp_path / "ledger", audit=audit)
+    assert proc.returncode == 0, proc.stderr
+    receipt = _receipt(
+        audit, disposition="rejected", counterevidence=None,
+        reason="legacy sol verifier retracted this finding",
+    )
+
+    payload = _render_previous(tmp_path, monkeypatch, ledger_path.read_bytes(), receipt)
+
+    assert payload["dispositions"] == [{
+        "finding_id": finding["id"], "head_sha": audit["head_sha"], "disposition": "rejected",
+        "approved_at": receipt.approved_at, "reason": receipt.reason, "tracking_issue": None,
+        "counterevidence": None,
+    }]
+    assert payload["open_findings"] == [finding]
