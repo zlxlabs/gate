@@ -778,25 +778,15 @@ def test_disposition_workflow_fetches_only_required_commits(tmp_path, expectatio
     assert rejected.reason_code == "epoch_mismatch_stale"
 
 
-def test_rejected_producer_issues_receipt_for_sol_verify_finding(tmp_path):
-    """卡 1：rejected + 非空 reason + origin=sol_verify 的 major → 签发回执。"""
+def test_rejected_producer_refuses_sol_verify_finding(tmp_path):
     result, output_dir = _issue(
         tmp_path, disposition="rejected", origin="sol_verify",
         tier="internal", matrix=True, gate_action="must_respond",
     )
 
-    assert result.returncode == 0, result.stderr
-    artifact = json.loads(result.stdout)["artifact"]
-    payload_bytes = (output_dir / artifact).read_bytes()
-    payload = json.loads(payload_bytes)
-    assert payload_bytes == json.dumps(
-        payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode()
-    assert payload["kind"] == "gate-disposition-receipt-v3"
-    assert payload["disposition"] == "rejected"
-    assert payload["reason"] == "canonical evidence reviewed"
-    assert "counterevidence" not in payload
-    assert "tracking_issue" not in payload
+    assert result.returncode != 0
+    assert "disposition must be false-positive or deferred" in result.stderr
+    assert not list(output_dir.rglob("*.json"))
 
 
 def test_rejected_producer_bytes_consume_against_current_primary(tmp_path):
