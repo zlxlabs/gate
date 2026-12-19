@@ -103,58 +103,21 @@ def test_previous_only_releases_with_active_receipt(tmp_path, monkeypatch, capsy
             assert f"reason={reason}" in capsys.readouterr().err
 
 
-def test_previous_rejected_can_release_a_finding_only_in_carry(tmp_path, monkeypatch):
-    old = _audit("fail", "minor")
-    old.update(head_sha="f" * 40, run_id=998)
-    finding = old["result"]["findings"][0]
-    finding.update(origin="sol_verify", gate_action="must_respond")
-    old_scope, _ = AGG._convergence_scope_from_audit(old, AGG.Identity(123, old["head_sha"], 998, 1, 42))
-    receipt = _false_positive_receipt(
-        old_scope, disposition="rejected", head_sha=old["head_sha"], finding_id=finding["id"],
-        finding_key=AGG._GATE_ACTION.canonical_finding_key(finding),
-        audit_digest=CONV.canonical_audit_digest(old), counterevidence=None,
-    )
-    current = _audit("pass", "major")
-    current["result"]["findings"] = []
-    relation = AGG.build_finding_relation([], {"available": True, "head_sha": old["head_sha"], "findings": [finding]})
-    terminal = AGG.build_terminal_envelope(
-        repository=current["repository"], identity=AGG.Identity(123, current["head_sha"], 999, 1, 42),
-        quality_result="success", primary_result="success", review_expected=True, is_draft=False, runner="self",
-        outcome=AGG.Outcome(ok=True, classification="code_pass", reason_code="primary_pass",
-                            gate_result="pass", finding_relation=relation),
-    )
-    proc, ledger_path, _ = _run_live_record_cli(tmp_path / "ledger", audit=current, terminal=terminal)
+def test_previous_rejected_receipt_is_preserved_as_read_only_context(tmp_path, monkeypatch):
+    audit = _audit("fail", "blocker")
+    finding = audit["result"]["findings"][0]
+    proc, ledger_path, _ = _run_live_record_cli(tmp_path / "ledger", audit=audit)
     assert proc.returncode == 0, proc.stderr
-    ledger_bytes = ledger_path.read_bytes()
-    ledger = json.loads(ledger_bytes)
-    assert ledger["review"]["result"]["findings"] == []
-    assert ledger["finding_relation"]["open_findings"] == [finding]
-
-    monkeypatch.setenv("GH_TOKEN", "fixture-token")
-    monkeypatch.setenv("GITHUB_REPOSITORY", current["repository"])
-    paths = {(old["head_sha"], finding["file"]), (current["head_sha"], finding["file"])}
-    for same_blob, approval_id, released in ((True, 1, True), (False, 1, False), (True, 0, False)):
-        calls = []
-
-        def blobs(*, repository, current_head_sha, head_paths, token):
-            assert (repository, current_head_sha, token) == (current["repository"], current["head_sha"], "fixture-token")
-            calls.append(set(head_paths))
-            return {(sha, path): "a" * 40 if sha == old["head_sha"] or same_blob else "b" * 40 for sha, path in paths}
-
-        monkeypatch.setattr(AGG._NEIGHBOR_EVIDENCE, "collect_file_blob_oids", blobs)
-        signed = CONV.parse_disposition_receipt({**receipt.as_dict(), "approver_id": approval_id})
-        payload = _render_previous(tmp_path, monkeypatch, ledger_bytes, signed)
-        assert calls == [paths]
-        assert payload["findings"] == [finding]
-        assert payload["open_findings"] == ([] if released else [finding])
-        assert [item["disposition"] for item in payload["dispositions"]] == (["rejected"] if released else [])
-
-    # Even a receipt bound to the latest head/digest cannot use a carry-only target for FP.
-    fp = _false_positive_receipt(
-        _scope_for(current), audit_digest=CONV.canonical_audit_digest(current),
-        finding_id=finding["id"], finding_key=receipt.finding_key,
+    receipt = _receipt(
+        audit, disposition="rejected", counterevidence=None,
+        reason="legacy sol verifier retracted this finding",
     )
-    calls.clear()
-    payload = _render_previous(tmp_path, monkeypatch, ledger_bytes, fp)
-    assert calls == []
-    assert payload["dispositions"] == [] and payload["open_findings"] == [finding]
+
+    payload = _render_previous(tmp_path, monkeypatch, ledger_path.read_bytes(), receipt)
+
+    assert payload["dispositions"] == [{
+        "finding_id": finding["id"], "head_sha": audit["head_sha"], "disposition": "rejected",
+        "approved_at": receipt.approved_at, "reason": receipt.reason, "tracking_issue": None,
+        "counterevidence": None,
+    }]
+    assert payload["open_findings"] == [finding]

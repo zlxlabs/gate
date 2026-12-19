@@ -363,7 +363,6 @@ def evaluate(
     prior_eligible_run_ids: Sequence[int] = (),
     convergence_history_status: str = "history_unavailable",
     neighbor_evidence: Optional[dict[str, Any]] = None,
-    inherited_rejection_matches: Optional[dict[tuple[str, str, str], str]] = None,
     arbiter_release: Any = None,
     late_discovery_context: Any = None,
 ) -> Outcome:
@@ -658,7 +657,6 @@ def evaluate(
             repository=repository,
             neighbor_evidence=neighbor_evidence,
             gate_actions=gate_actions,
-            inherited_rejection_matches=inherited_rejection_matches,
         )
         # Receipt validation above is unchanged. A qualified release only
         # rewrites the remaining id tuple that convergence, the terminal

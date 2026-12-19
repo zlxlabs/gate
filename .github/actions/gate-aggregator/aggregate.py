@@ -158,20 +158,6 @@ _CARRY_SPEC = importlib.util.spec_from_file_location(
 _CARRY = importlib.util.module_from_spec(_CARRY_SPEC)
 sys.modules[_CARRY_SPEC.name] = _CARRY
 _CARRY_SPEC.loader.exec_module(_CARRY)
-_INHERITED_REJECTION_SPEC = importlib.util.spec_from_file_location(
-    "gate_inherited_rejection_from_aggregate",
-    Path(__file__).with_name("inherited_rejection.py"),
-)
-assert _INHERITED_REJECTION_SPEC and _INHERITED_REJECTION_SPEC.loader
-_INHERITED_REJECTION = importlib.util.module_from_spec(_INHERITED_REJECTION_SPEC)
-sys.modules[_INHERITED_REJECTION_SPEC.name] = _INHERITED_REJECTION
-_INHERITED_REJECTION_SPEC.loader.exec_module(_INHERITED_REJECTION)
-_CARRY_BLOCKERS_SPEC = importlib.util.spec_from_file_location(
-    "gate_carry_blockers_from_aggregate", Path(__file__).with_name("carry_blockers.py"))
-assert _CARRY_BLOCKERS_SPEC and _CARRY_BLOCKERS_SPEC.loader
-_CARRY_BLOCKERS = importlib.util.module_from_spec(_CARRY_BLOCKERS_SPEC)
-_CARRY_BLOCKERS_SPEC.loader.exec_module(_CARRY_BLOCKERS)
-
 _MODELS_NAME = "gate_aggregate_models"
 _MODELS = sys.modules.get(_MODELS_NAME)
 if _MODELS is None:
@@ -392,10 +378,8 @@ def _previous_context_ports() -> SimpleNamespace:
         _silo_cli=_silo_cli,
         _fetch_silo_disposition_receipts=_fetch_silo_disposition_receipts,
         _GATE_ACTION=_GATE_ACTION,
-        _INHERITED_REJECTION=_INHERITED_REJECTION,
         _CARRY=_CARRY,
         _NEIGHBOR_EVIDENCE=_NEIGHBOR_EVIDENCE,
-        _CARRY_BLOCKERS=_CARRY_BLOCKERS,
         _FINDING_RELATIONS=_FINDING_RELATIONS,
         validate_audit_identity=validate_audit_identity,
     )
@@ -1055,26 +1039,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         result = audit.get("result")
         if isinstance(result, dict) and isinstance(result.get("findings"), list):
             findings = result["findings"]
-    inherited_rejection_matches: dict[tuple[str, str, str], str] = {}
-    inherited_candidates = _INHERITED_REJECTION.receipt_blob_candidates(
-        receipts=waiver_receipts,
-        findings=findings,
-        current_head_sha=identity.head_sha,
-        canonical_finding_key=_GATE_ACTION.canonical_finding_key,
-        is_rejected_eligible=_CARRY._rejected_releases,
-    )
-    if inherited_candidates and token:
-        blob_oids = _NEIGHBOR_EVIDENCE.collect_file_blob_oids(
-            repository=args.repository,
-            current_head_sha=identity.head_sha,
-            head_paths=sorted(_INHERITED_REJECTION.blob_fetch_requests(inherited_candidates)),
-            token=token,
-        )
-        inherited_rejection_matches = _INHERITED_REJECTION.matching_finding_ids(
-            inherited_candidates, blob_oids,
-        )
-    elif inherited_candidates:
-        print("GATE-INHERITED-REJECTION-EVIDENCE-UNAVAILABLE reason=environment_missing")
     late_discovery_context = None
     if scope is not None and isinstance(audit, dict) and audit.get("verdict") == "fail":
         history_rows = silo_terminal_history.rows if silo_terminal_history is not None else ()
@@ -1125,7 +1089,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         prior_eligible_run_ids=prior_eligible_run_ids,
         convergence_history_status=convergence_history_status,
         neighbor_evidence=neighbor_evidence,
-        inherited_rejection_matches=inherited_rejection_matches,
         arbiter_release=arbiter_release,
         late_discovery_context=late_discovery_context,
     )

@@ -78,16 +78,6 @@ def project_disposition_receipt_audit(audit: Any) -> dict[str, Any]:
             **({"counterevidence_output": output} if output else {}),
             **({"finding_key": receipt.finding_key} if receipt.finding_key else {}),
         }
-        inherited_status = next((
-            status for status in getattr(audit, "statuses", ())
-            if status.receipt is receipt and status.matched_by == "inherited_rejected"
-        ), None)
-        if inherited_status is not None:
-            resolved_item.update({
-                "matched_by": "inherited_rejected",
-                "receipt_head_sha": receipt.head_sha,
-                "receipt_finding_id": receipt.finding_id,
-            })
         resolved.append(resolved_item)
     rejected_reasons: dict[str, int] = {}
     for _receipt, reason in audit.rejected_receipts:
