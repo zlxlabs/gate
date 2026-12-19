@@ -277,6 +277,10 @@ def consume_arbiter_release(
             reason = "finding_not_in_audit"
         elif len(matches) != 1:
             reason = "finding_id_not_unique"
+        elif matches[0].get("severity") == "blocker":
+            reason = "blocker_not_releasable"
+        elif matches[0].get("trigger_kind") == "measured":
+            reason = "measured_not_releasable"
         elif not isinstance(category, str) or category in _OWNER_PROTECTED_CATEGORIES:
             reason = "owner_protected_category"
         elif matches[0].get("gate_action") not in _releasable_gate_actions(tier):
@@ -305,7 +309,9 @@ def consume_arbiter_release(
         else:
             rejected.append({"finding_id": finding_id if isinstance(finding_id, str) else "", "reason": reason})
     if not released:
-        if any(item["reason"] in _MODE_REJECT_REASONS for item in rejected):
+        if any(item["reason"] in _MODE_REJECT_REASONS or item["reason"] in {
+            "blocker_not_releasable", "measured_not_releasable"
+        } for item in rejected):
             return {"released": [], "released_count": 0, "rejected": rejected}
         return None
     return {"released": released, "released_count": len(released), "rejected": rejected}
