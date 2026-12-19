@@ -194,3 +194,41 @@ def test_annotate_step_has_no_continue_on_error_and_propagates_exit_code():
     assert script.rstrip().endswith(
         '--previous-findings-path "${RUNNER_TEMP}/previous-findings.json"'
     )
+
+
+def test_primary_relation_records_previous_context_source_head(tmp_path):
+    source = "a" * 40
+    finding = _finding()
+    previous_path = tmp_path / "previous.json"
+    previous_path.write_text(json.dumps({
+        "available": True, "head_sha": source,
+        "findings": [finding], "open_findings": [finding],
+    }), encoding="utf-8")
+    audit_path = tmp_path / "primary-audit.json"
+    audit_path.write_text(json.dumps({
+        "verdict": "pass", "result": {"findings": []},
+    }), encoding="utf-8")
+    assert AGG._annotate_primary_audit_cli([
+        "--audit-path", str(audit_path), "--previous-findings-path", str(previous_path),
+    ]) == 0
+    relation = json.loads(audit_path.read_text(encoding="utf-8"))["finding_relation"]
+    assert relation["previous_head_sha"] == source
+
+
+def test_historical_rejected_receipt_not_projected_as_resolved():
+    raw_bytes = (ROOT / "tests" / "rejected_receipt_producer_fixture.json").read_bytes()
+    receipt = AGG._CONVERGENCE.parse_disposition_receipt(json.loads(raw_bytes))
+    audit = AGG._CONVERGENCE.DispositionAudit(
+        primary_p1_ids=("finding-one",),
+        recorded_receipts=(receipt,),
+        rejected_receipts=(),
+        statuses=(),
+        recorded_finding_ids=("finding-one",),
+        remaining_p1_ids=("finding-one",),
+    )
+    projected = AGG.project_disposition_receipt_audit(audit)
+    assert len(projected["recorded"]) == 1
+    assert projected["recorded"][0]["disposition_claim"] == "rejected"
+    assert projected["resolved"] == []
+    assert projected["consumed_count"] == 0
+    assert projected["remaining_p1_ids"] == ["finding-one"]

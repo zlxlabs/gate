@@ -132,6 +132,18 @@ def relate_findings(current: list[Any], previous: list[Any]) -> list[dict[str, A
             projected["previous_finding_id"] = projected["id"]
             labeled.append(projected)
             continue
+        sol_key_matches = [
+            item for item in previous
+            if isinstance(item, dict)
+            and item.get("origin") == "sol_verify"
+            and finding.get("origin") == "sol_verify"
+            and _CONVERGENCE.canonical_finding_key(item) == _CONVERGENCE.canonical_finding_key(finding)
+        ]
+        if len(sol_key_matches) == 1 and isinstance(sol_key_matches[0].get("id"), str) and sol_key_matches[0]["id"]:
+            projected["relation_to_previous"] = "repeat"
+            projected["previous_finding_id"] = sol_key_matches[0]["id"]
+            labeled.append(projected)
+            continue
         matches = [item for item in previous if isinstance(item, dict) and _is_location_conflict(projected, project_finding(item))]
         pointer = matches[0].get("id") if len(matches) == 1 else ""
         if isinstance(pointer, str) and pointer:

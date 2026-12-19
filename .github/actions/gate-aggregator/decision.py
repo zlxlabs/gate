@@ -710,11 +710,15 @@ def evaluate(
         if recorded_claim_lines:
             outcome.recorded_disposition_claims = recorded_claim_lines
         qualified_release = release_block is not None
+        releasing_receipts = any(
+            r.disposition in ("false-positive", "deferred")
+            for r in disposition_audit.recorded_receipts
+        )
         if (
             outcome.classification == "code_fail"
             and outcome.reason_code == "primary_findings"
             and audit["verdict"] == "fail"
-            and (disposition_audit.recorded_receipts or qualified_release)
+            and (releasing_receipts or qualified_release)
             and not disposition_audit.remaining_p1_ids
         ):
             outcome.classification = "code_pass"
