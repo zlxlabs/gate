@@ -14,7 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 AGGREGATE_PATH = ROOT / ".github/actions/gate-aggregator/aggregate.py"
 LEDGER_PATH = ROOT / ".github/actions/review-ledger/build_ledger.py"
-ISSUE_RECEIPT_PATH = ROOT / ".github/actions/gate-disposition/issue_receipt.py"
+REJECTED_RECEIPT_FIXTURE = ROOT / "tests/rejected_receipt_producer_fixture.json"
 
 
 def _load(name: str, path: Path):
@@ -612,7 +612,7 @@ def ledger_round(tmp_path, monkeypatch):
         receipts = ()
         if receipt_audit is not None:
             receipt_path = tmp_path / receipt_audit / audit_path.name
-            receipts = (_issue_rejected(work, receipt_path, json.loads(receipt_path.read_bytes())),)
+            receipts = (_rejected_receipt(json.loads(receipt_path.read_bytes())),)
         rc, terminal_path, _ = _run_gate(
             work, monkeypatch, audit_path, head, annotate_rc=rc, run_id=run_id, attempt=attempt,
             receipts=receipts, review_primary_failed=bool(current),
@@ -637,24 +637,36 @@ def ledger_round(tmp_path, monkeypatch):
     return run
 
 
-def _issue_rejected(work, audit_path, audit):
+def _rejected_receipt(audit):
+    """Return the retired producer's ``rejected`` receipt for ``audit``.
+
+    New ``rejected`` receipts are no longer issued (gate-hub#3034), so the
+    consumer is fed the frozen real producer artifact
+    (rejected_receipt_producer_fixture.json, issue_receipt.py @ a7df098) with
+    only the fields that producer bound to the issuing round recomputed the
+    same way: epoch over the audit's Scope, head_sha, audit_digest and the
+    canonical key of the rejected finding. The field set, the disposition and
+    the auth block stay the artifact's own.
+    """
+    fixture_raw = REJECTED_RECEIPT_FIXTURE.read_bytes()
+    fixture = json.loads(fixture_raw)
+    assert fixture_raw == json.dumps(fixture, sort_keys=True, separators=(",", ":")).encode()
+    assert fixture["disposition"] == "rejected"
     head, run_id, attempt = audit["head_sha"], audit["run_id"], audit["run_attempt"]
     scope, missing = AGG._convergence_scope_from_audit(audit, AGG.Identity(123, head, run_id, attempt, 42))
     assert scope is not None and not missing
-    proc = subprocess.run([
-        sys.executable, str(ISSUE_RECEIPT_PATH), "issue", "--disposition", "rejected",
-        "--audit-path", str(audit_path), "--output-dir", str(work / "receipts"),
-        "--repository-id", "123", "--pr-number", "42", "--head-sha", head, "--finding-id", "sol-review-1",
-        "--scope-json", json.dumps(scope.as_dict()), "--reason", "owner rejects verifier finding",
-        "--approver", "owner", "--approver-id", "1", "--approved-at", "2026-11-26T10:00:00Z",
-        "--triggering-actor", "owner",
-    ], check=True, capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
-    raw = Path(json.loads(proc.stdout)["path"]).read_bytes()
-    payload = json.loads(raw)
-    assert raw == json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    assert (payload["disposition"], payload["head_sha"], payload["finding_id"]) == ("rejected", head, "sol-review-1")
-    assert payload["audit_digest"] == AGG._CONVERGENCE.canonical_audit_digest(audit)
-    return AGG._CONVERGENCE.parse_disposition_receipt(payload)
+    finding, = [item for item in audit["result"]["findings"] if item["id"] == "sol-review-1"]
+    raw = json.dumps({
+        **fixture,
+        "epoch": AGG._CONVERGENCE.derive_epoch(scope),
+        "head_sha": head,
+        "audit_digest": AGG._CONVERGENCE.canonical_audit_digest(audit),
+        "finding_id": finding["id"],
+        "finding_key": AGG._CONVERGENCE.canonical_finding_key(finding),
+    }, sort_keys=True, separators=(",", ":")).encode()
+    receipt = AGG._CONVERGENCE.parse_disposition_receipt(json.loads(raw))
+    assert (receipt.disposition, receipt.head_sha, receipt.finding_id) == ("rejected", head, "sol-review-1")
+    return receipt
 
 
 def test_unhandled_sol_finding_survives_same_head_ledger_rerun(tmp_path, ledger_round):
@@ -739,13 +751,11 @@ def test_consumed_inherited_rejection_prunes_both_repeat_ids(tmp_path, ledger_ro
 
 
 @pytest.mark.parametrize("case", ["different-key", "non-sol", "block", "conflict", "still-reported"])
-def test_consumed_rejected_receipt_keeps_uncovered_prior_id(tmp_path, case):
+def test_consumed_rejected_receipt_keeps_uncovered_prior_id(case):
     head = "a" * 40
     audit = _audit(target=head, current_findings=[_finding()])
     audit["blocking_matrix"] = {"version": 1, "tier": "personal"}
-    audit_path = tmp_path / "primary-audit.json"
-    audit_path.write_text(json.dumps(audit), encoding="utf-8")
-    receipt = _issue_rejected(tmp_path, audit_path, audit)
+    receipt = _rejected_receipt(audit)
 
     prior = _finding(**{
         "different-key": {"line": 2}, "non-sol": {"origin": "primary"}, "block": {"gate_action": "block"},

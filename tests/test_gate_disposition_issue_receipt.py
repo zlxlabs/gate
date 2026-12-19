@@ -898,6 +898,15 @@ def test_rejected_producer_rejects_blank_reason(tmp_path, reason):
     assert "disposition must be false-positive or deferred" in result.stderr
     assert not output_dir.exists()
 
+    for disposition in ("false-positive", "deferred"):
+        result, output_dir = _issue(
+            tmp_path / disposition, disposition=disposition, reason=reason,
+            counterevidence=COUNTEREVIDENCE, tracking_issue="https://github.com/example/repo/issues/1",
+        )
+        assert result.returncode != 0
+        assert "reason must be non-empty" in result.stderr
+        assert not output_dir.exists()
+
 
 def test_rejected_producer_rejects_empty_reason(tmp_path):
     """卡 4b：reason 空串 → _required 既有机制拒绝（base 行为不变，回归守卫）。"""
