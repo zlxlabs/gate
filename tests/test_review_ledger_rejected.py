@@ -1,9 +1,10 @@
 """Rejected receipts must survive the full producer→publisher chain.
 
 Cross-boundary contract (gate-hub design 261122 §8.9 card L3 follow-up): a
-real rejected receipt issued by issue_receipt.py must flow through
-convergence parsing/booking, the aggregator's receipt projection, and
-build_ledger's submitter-claim validation without dying on its empty
+real rejected receipt — the frozen artifact issue_receipt.py emitted at
+a7df098, before rejected issuance was retired (gate-hub#3034) — must flow
+through convergence parsing/booking, the aggregator's receipt projection,
+and build_ledger's submitter-claim validation without dying on its empty
 evidence_pointer (rejected carries no evidence pointer by design;
 false-positive/deferred keep rejecting empty pointers, as do unknown
 disposition values).
@@ -77,7 +78,12 @@ def _audit() -> dict:
 
 
 def _issue_rejected(tmp_path: Path):
-    """Run the real producer: issue a rejected receipt for the sol finding."""
+    """Capture record for rejected_receipt_producer_fixture.json, not a live call.
+
+    This is the exact producer invocation (issue_receipt.py @ a7df098) whose
+    output the test below freezes as the fixture; the retired producer now
+    refuses it, so nothing calls this helper.
+    """
     tmp_path.mkdir(parents=True, exist_ok=True)
     audit_path = tmp_path / "audit.json"
     audit_path.write_text(json.dumps(_audit()))
@@ -103,9 +109,8 @@ def test_rejected_receipt_survives_ledger_projection_and_publisher(tmp_path):
     agg = _load("rejected_ledger_aggregate", AGGREGATE)
     ledger = _load("rejected_ledger_build_ledger", LEDGER)
 
-    result, output_dir = _issue_rejected(tmp_path / "issue")
-    assert result.returncode == 0, result.stderr
-    raw_bytes = (output_dir / json.loads(result.stdout)["artifact"]).read_bytes()
+    # Captured from issue_receipt.py at a7df098 using _issue_rejected and _audit.
+    raw_bytes = (ROOT / "tests" / "rejected_receipt_producer_fixture.json").read_bytes()
     receipt = conv.parse_disposition_receipt(json.loads(raw_bytes))
     assert receipt.disposition == "rejected"
 

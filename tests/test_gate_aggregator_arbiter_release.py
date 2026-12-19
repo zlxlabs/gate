@@ -305,6 +305,24 @@ def test_owner_protected_categories_never_release_on_any_tier(tier, category, ga
     assert "p1" in outcome.disposition_audit.remaining_p1_ids
 
 
+@pytest.mark.parametrize("changes,reason", [
+    ({"severity": "blocker"}, "blocker_not_releasable"),
+    ({"trigger_kind": "measured"}, "measured_not_releasable"),
+])
+@pytest.mark.parametrize("companion", [False, True])
+def test_hard_locked_finding_rejects_evidenced_overturn(changes, reason, companion):
+    findings = [_finding("p1", **changes)]
+    decisions = [_overturn("p1", reason="[downgrade_to_p2:已核查]")]
+    if companion:
+        findings.append(_finding("p2"))
+        decisions.append(_overturn("p2", reason="[downgrade_to_p2:已核查]"))
+    audit = _audit(*findings)
+    consumed = _release(audit, _bound_record(audit, *decisions), tier="personal")
+    assert [item["finding_id"] for item in consumed["released"]] == (["p2"] if companion else [])
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": reason}]
+    assert _evaluate(audit, consumed).gate_result == "fail"
+
+
 def test_non_string_category_rejects_instead_of_crashing():
     """An unhashable (list) category must fail closed, not raise TypeError
     out of consume_arbiter_release; the companion finding still releases."""
