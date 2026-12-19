@@ -64,8 +64,6 @@ ENTRY_FILES = {
     ".github/actions/gate-aggregator/counterevidence_argv.py": "被聚合器与回执签发器共享的 argv 契约",
     ".github/actions/gate-aggregator/behavior_counterevidence.py": "G1 并行 behavior_replay 句法契约（尚未接入 workflow，被 actions glob 发现）",
     ".github/actions/gate-aggregator/neighbor_evidence.py": "gate#297 邻域证据采集（subprocess/git/silo I/O 槽）",
-    ".github/actions/gate-aggregator/late_discovery.py": "聚合器后续轮次发现影子分类模块（纯标准库，不改裁决）",
-    ".github/actions/gate-aggregator/fix_delta.py": "聚合器修复范围采集模块（影子分类用，仅标准库与同目录 neighbor_evidence）",
     # quality 槽：非门禁 advisory（缺包时退化，不取包）。
     ".github/actions/diff-coverage-advisory/advisory.py": "quality 槽 advisory 本体",
     ".github/actions/diff-coverage-advisory/action.yml": "quality 槽 advisory 包装器",
@@ -147,8 +145,6 @@ IMPORT_ALLOWLIST_EXTRA = frozenset({
     "gate_aggregate_decision",
     "gate_aggregate_rendering",
     "gate_arbiter_release",
-    "gate_late_discovery",
-    "gate_fix_delta",
     "review_ledger_arbiter_release",
 })
 

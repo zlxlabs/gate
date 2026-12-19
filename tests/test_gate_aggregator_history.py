@@ -807,3 +807,25 @@ def test_previous_history_unknown_problem_names_detail_and_prior_run_ids(tmp_pat
         ) in text
     else:
         assert "previous history stale:" not in text
+
+
+def test_terminal_row_ignores_historical_late_discovery_shadow():
+    """Retired late_discovery_shadow blocks in d30 gate_terminal records stay read-tolerant."""
+    fixture = json.loads(PR9771_FIXTURE.read_text(encoding="utf-8"))
+    record = {
+        **fixture["terminal_envelopes"][0],
+        "late_discovery_shadow": {
+            "status": "classified",
+            "eligible_round": 2,
+            "items": [{"finding_id": "f1", "classification": "late_discovery"}],
+            "counts": {"repeat": 0, "fix_delta": 0, "redline": 0, "late_discovery": 1},
+        },
+    }
+    row = AGG._terminal_row(
+        record,
+        repository=fixture["repository"],
+        repository_id=fixture["repository_id"],
+        pr_number=fixture["pr_number"],
+    )
+    assert row["run_id"] == record["run_id"]
+    assert "late_discovery_shadow" not in row
