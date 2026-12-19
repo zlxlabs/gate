@@ -790,7 +790,7 @@ def test_rejected_producer_refuses_sol_verify_finding(tmp_path):
 
 
 def test_rejected_producer_bytes_consume_against_current_primary():
-    """跨边界：历史 producer 落盘的 rejected 回执字节被现行 gate consumer 解析并覆盖 finding。
+    """跨边界：历史 producer 落盘的 rejected 回执字节可被现行 gate consumer 解析并记录，但不释放 finding。
 
     rejected 签发已退役（gate-hub#3034），字节改取真实 producer 产物的冻结件
     tests/rejected_receipt_producer_fixture.json：issue_receipt.py @ a7df098 针对
@@ -827,7 +827,7 @@ def test_rejected_producer_bytes_consume_against_current_primary():
         primary.p1_ids, (receipt,), scope=scope, primary=primary, audit_digest=audit_digest,
     )
     assert audit.recorded_finding_ids == ("finding-one",)
-    assert audit.remaining_p1_ids == ()
+    assert audit.remaining_p1_ids == ("finding-one",)
 
 
 @pytest.mark.parametrize("tier", ["personal", "internal", "saas"])

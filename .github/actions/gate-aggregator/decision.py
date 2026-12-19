@@ -363,7 +363,6 @@ def evaluate(
     prior_eligible_run_ids: Sequence[int] = (),
     convergence_history_status: str = "history_unavailable",
     neighbor_evidence: Optional[dict[str, Any]] = None,
-    inherited_rejection_matches: Optional[dict[tuple[str, str, str], str]] = None,
     arbiter_release: Any = None,
     late_discovery_context: Any = None,
 ) -> Outcome:
@@ -658,7 +657,6 @@ def evaluate(
             repository=repository,
             neighbor_evidence=neighbor_evidence,
             gate_actions=gate_actions,
-            inherited_rejection_matches=inherited_rejection_matches,
         )
         # Receipt validation above is unchanged. A qualified release only
         # rewrites the remaining id tuple that convergence, the terminal
@@ -712,11 +710,15 @@ def evaluate(
         if recorded_claim_lines:
             outcome.recorded_disposition_claims = recorded_claim_lines
         qualified_release = release_block is not None
+        releasing_receipts = any(
+            r.disposition in ("false-positive", "deferred")
+            for r in disposition_audit.recorded_receipts
+        )
         if (
             outcome.classification == "code_fail"
             and outcome.reason_code == "primary_findings"
             and audit["verdict"] == "fail"
-            and (disposition_audit.recorded_receipts or qualified_release)
+            and (releasing_receipts or qualified_release)
             and not disposition_audit.remaining_p1_ids
         ):
             outcome.classification = "code_pass"

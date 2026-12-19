@@ -130,17 +130,23 @@ def test_rejected_receipt_survives_ledger_projection_and_publisher(tmp_path):
     disposition_audit = conv.record_dispositions(
         primary.p1_ids, (receipt,), scope=scope, primary=primary, audit_digest=audit_digest,
     )
-    assert disposition_audit.remaining_p1_ids == ()
+    assert disposition_audit.remaining_p1_ids == ("finding-one",)
 
     projected = agg.project_disposition_receipt_audit(disposition_audit)
-    resolved = projected["resolved"]
-    assert len(resolved) == 1
-    assert resolved[0]["disposition"] == "rejected"
-    assert resolved[0]["evidence_pointer"] == ""
+    assert len(projected["recorded"]) == 1
+    assert projected["recorded"][0]["disposition_claim"] == "rejected"
+    assert projected["recorded"][0]["evidence_pointer"] == ""
+    assert projected["resolved"] == []
+    assert projected["consumed_count"] == 0
 
     validated = ledger.validate_disposition_receipt_audit(projected)
-    assert validated["resolved"][0]["disposition"] == "rejected"
-    assert validated["consumed_count"] == 1
+    assert validated["resolved"] == []
+    assert validated["consumed_count"] == 0
+
+    # Historical ledger payloads that previously stored rejected in resolved still validate read-only.
+    legacy_validated = ledger.validate_disposition_receipt_audit(_block_with_pointer("rejected", ""))
+    assert legacy_validated["resolved"][0]["disposition"] == "rejected"
+    assert legacy_validated["consumed_count"] == 1
 
 
 def _block_with_pointer(disposition: str, pointer: str) -> dict:

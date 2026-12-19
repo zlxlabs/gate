@@ -65,30 +65,21 @@ def project_disposition_receipt_audit(audit: Any) -> dict[str, Any]:
         if receipt.finding_key:
             item["finding_key"] = receipt.finding_key
         recorded.append(item)
-        resolved_item = {
-            "finding_id": target,
-            "receipt": item["receipt"],
-            "approver": _CONVERGENCE._bounded_disposition_text(receipt.approver),
-            "approver_id": receipt.approver_id,
-            "approved_at": receipt.approved_at,
-            "reason": item["reason"],
-            "disposition": receipt.disposition,
-            "evidence_pointer": evidence_pointer,
-            **({"counterevidence_command": command} if command else {}),
-            **({"counterevidence_output": output} if output else {}),
-            **({"finding_key": receipt.finding_key} if receipt.finding_key else {}),
-        }
-        inherited_status = next((
-            status for status in getattr(audit, "statuses", ())
-            if status.receipt is receipt and status.matched_by == "inherited_rejected"
-        ), None)
-        if inherited_status is not None:
-            resolved_item.update({
-                "matched_by": "inherited_rejected",
-                "receipt_head_sha": receipt.head_sha,
-                "receipt_finding_id": receipt.finding_id,
-            })
-        resolved.append(resolved_item)
+        if receipt.disposition in ("false-positive", "deferred"):
+            resolved_item = {
+                "finding_id": target,
+                "receipt": item["receipt"],
+                "approver": _CONVERGENCE._bounded_disposition_text(receipt.approver),
+                "approver_id": receipt.approver_id,
+                "approved_at": receipt.approved_at,
+                "reason": item["reason"],
+                "disposition": receipt.disposition,
+                "evidence_pointer": evidence_pointer,
+                **({"counterevidence_command": command} if command else {}),
+                **({"counterevidence_output": output} if output else {}),
+                **({"finding_key": receipt.finding_key} if receipt.finding_key else {}),
+            }
+            resolved.append(resolved_item)
     rejected_reasons: dict[str, int] = {}
     for _receipt, reason in audit.rejected_receipts:
         rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1

@@ -946,3 +946,52 @@ def test_silo_objects_under_cli_path_contract(monkeypatch):
     with pytest.raises(ValueError) as exc:
         AGG._silo_objects_under(prefix, AGG.SILO_CLI_CALL_TIMEOUT_SECONDS)
     assert "silo key is not tier/repo_id/artifact_name/path" in str(exc.value)
+
+
+def _relation_fixture_finding(
+    *, finding_id="current-sol-id", file="src/sol.py", line=2,
+    category="correctness", severity="major", origin="sol_verify",
+    gate_action="must_respond", issue="problem A", acceptance="fix A",
+):
+    return {
+        "id": finding_id,
+        "file": file,
+        "line": line,
+        "category": category,
+        "severity": severity,
+        "origin": origin,
+        "gate_action": gate_action,
+        "issue": issue,
+        "acceptance": acceptance,
+        "trigger_kind": "inferred",
+    }
+
+
+def test_primary_relation_uses_released_open_findings_not_raw_previous_findings(tmp_path):
+    previous_finding = _relation_fixture_finding(
+        finding_id="old-primary-id", origin="primary",
+        issue="old requirement", acceptance="old acceptance",
+    )
+    current = _relation_fixture_finding(
+        finding_id="current-primary-id", origin="primary",
+        issue="new requirement", acceptance="new acceptance",
+    )
+    previous_path = tmp_path / "previous.json"
+    previous_path.write_text(json.dumps({
+        "available": True, "head_sha": "a" * 40,
+        "findings": [previous_finding], "open_findings": [],
+    }), encoding="utf-8")
+    audit_path = tmp_path / "audit.json"
+    audit_path.write_text(json.dumps({
+        "verdict": "pass",
+        "result": {"verdict": "pass", "findings": [current]},
+    }), encoding="utf-8")
+
+    assert AGG._annotate_primary_audit_cli([
+        "--audit-path", str(audit_path), "--previous-findings-path", str(previous_path),
+    ]) == 0
+    relation = json.loads(audit_path.read_text(encoding="utf-8"))["finding_relation"]
+
+    assert relation["counts"]["conflict"] == 0
+    assert relation["items"][0]["relation_to_previous"] == "new"
+

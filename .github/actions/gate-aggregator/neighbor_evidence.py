@@ -147,6 +147,21 @@ def _bounded_git_timeout_s(maximum_s: float, deadline: Optional[float]) -> float
     return min(maximum_s, remaining_s)
 
 
+def _literal_tree_lookup(git: list[str], sha: str) -> list[str]:
+    return [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--"]
+
+
+def _ancestors_are_trees(tree_lookup: list[str], path: str, *, timeout_s: float) -> bool:
+    """Missing ancestors can mean deletion; existing ones must be trees."""
+    ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
+    if not ancestors:
+        return True
+    parents = _run_git([*tree_lookup, *ancestors], timeout_s=timeout_s)
+    return parents.returncode == 0 and (not parents.stdout or parents.stdout.endswith(b"\0")) and all(
+        entry.startswith(b"040000 tree ") for entry in parents.stdout.split(b"\0")[:-1]
+    )
+
+
 def collect_anchor_updates(
     *, findings: Sequence[Any], repository: str, previous_head_sha: str,
     current_head_sha: str, token: str,
@@ -678,130 +693,3 @@ def collect_neighbor_evidence(
     )
     collector.set_current_digests(audit_digest, legacy_raw_audit_digest)
     return collector.collect(receipts)
-
-
-def collect_file_blob_oids(
-    *, repository: str, current_head_sha: str,
-    head_paths: Sequence[tuple[str, str]], token: str,
-) -> dict[tuple[str, str], str]:
-    """Shallow-fetch requested commits and return only verified file blob OIDs.
-
-    This is the rejected-receipt evidence path: it does not inspect diffs,
-    nearby lines, or rerun commands. Missing commits/files produce no entry so
-    the caller fails closed rather than treating absent evidence as equality.
-    """
-    return _collect_file_evidence(
-        repository=repository, current_head_sha=current_head_sha, head_paths=head_paths, token=token,
-    )
-
-
-def collect_carry_file_evidence(
-    *, repository: str, current_head_sha: str,
-    head_paths: Sequence[tuple[str, str]], token: str,
-) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]]]:
-    """Return verified blob OIDs and paths proven absent from the current head."""
-    verified_absent: set[tuple[str, str]] = set()
-    blob_oids = _collect_file_evidence(
-        repository=repository, current_head_sha=current_head_sha,
-        head_paths=head_paths, token=token, verified_absent=verified_absent,
-    )
-    return blob_oids, verified_absent
-
-
-def _literal_tree_lookup(git: list[str], sha: str) -> list[str]:
-    return [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--"]
-
-
-def _ancestors_are_trees(tree_lookup: list[str], path: str, *, timeout_s: float) -> bool:
-    """Missing ancestors can mean deletion; existing ones must be trees."""
-    ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
-    if not ancestors:
-        return True
-    parents = _run_git([*tree_lookup, *ancestors], timeout_s=timeout_s)
-    return parents.returncode == 0 and (not parents.stdout or parents.stdout.endswith(b"\0")) and all(
-        entry.startswith(b"040000 tree ") for entry in parents.stdout.split(b"\0")[:-1]
-    )
-
-
-def _collect_file_evidence(
-    *, repository: str, current_head_sha: str,
-    head_paths: Sequence[tuple[str, str]], token: str,
-    verified_absent: Optional[set[tuple[str, str]]] = None,
-) -> dict[tuple[str, str], str]:
-    label = "INHERITED-REJECTION" if verified_absent is None else "CARRY-BLOCKER"
-    unavailable = f"GATE-{label}-EVIDENCE-UNAVAILABLE"
-    collector = _Collector(
-        repository=repository,
-        repository_id=0,
-        pr_number=0,
-        current_head_sha=current_head_sha,
-        terminal_history_rows=(),
-        token=token,
-    )
-    requested = set(head_paths)
-    if not requested:
-        return {}
-    setup_reason = collector._init_caller_repo()
-    if setup_reason is not None:
-        print(f"{unavailable} reason={setup_reason}")
-        return {}
-    caller_dir = collector._caller_dir
-    assert caller_dir is not None
-    result: dict[tuple[str, str], str] = {}
-    try:
-        for sha in sorted({current_head_sha, *(head for head, _path in requested)}):
-            if sha in collector._fetched_heads:
-                continue
-            fetch_reason = collector._fetch_commit_into(caller_dir, sha)
-            if fetch_reason is not None:
-                print(f"{unavailable} reason={fetch_reason}")
-        for sha, path in sorted(requested):
-            if sha not in collector._fetched_heads:
-                continue
-            # Carry evidence never resolves aliases; rejected receipts keep their OID-only lookup.
-            if verified_absent is not None and not is_canonical_path(path):
-                continue
-            check_absence = verified_absent is not None and sha == current_head_sha
-            git = ["git", "-C", str(caller_dir)]
-            if check_absence:
-                tree_lookup = _literal_tree_lookup(git, sha)
-            try:
-                proc = _run_git(
-                    [*tree_lookup, path] if check_absence else [*git, "rev-parse", "--verify", f"{sha}:{path}"],
-                    timeout_s=_GIT_SETUP_TIMEOUT_S,
-                )
-                if proc.returncode != 0:
-                    print(f"{unavailable} reason=blob_missing")
-                    continue
-                if check_absence and not proc.stdout:
-                    if not _ancestors_are_trees(tree_lookup, path, timeout_s=_GIT_SETUP_TIMEOUT_S):
-                        print(f"{unavailable} reason=blob_missing")
-                        continue
-                    assert verified_absent is not None
-                    verified_absent.add((sha, path))
-                    continue
-                oid_bytes = proc.stdout
-                if check_absence:
-                    header, _, name = proc.stdout.partition(b"\t")
-                    fields = header.split()
-                    oid_bytes = fields[2] if (
-                        len(fields) == 3 and fields[1] == b"blob" and name == os.fsencode(path) + b"\0"
-                    ) else b""
-                oid = oid_bytes.decode("ascii", errors="ignore").strip()
-                if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid):
-                    print(f"{unavailable} reason=blob_missing")
-                    continue
-                object_type = _run_git([*git, "cat-file", "-t", oid], timeout_s=_GIT_SETUP_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                print(f"{unavailable} reason=blob_lookup_timeout")
-                continue
-            except OSError:
-                print(f"{unavailable} reason=blob_lookup_failed")
-                continue
-            if object_type.returncode == 0 and object_type.stdout.strip() == b"blob":
-                result[(sha, path)] = oid
-            else:
-                print(f"{unavailable} reason=blob_missing")
-    finally:
-        shutil.rmtree(caller_dir, ignore_errors=True)
-    return result
