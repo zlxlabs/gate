@@ -615,7 +615,9 @@ def record_dispositions(
             recorded_finding_ids.append(target_id)
         elif status.reason_code != "absent_legacy_stub":
             rejected.append((receipt, status.reason_code))
-    covered = set(recorded_finding_ids)
+    # Historical rejected receipts remain recorded for context only, never release.
+    covered = {finding_id for receipt, finding_id in zip(recorded, recorded_finding_ids)
+               if receipt.disposition in ("false-positive", "deferred")}
     remaining = tuple(finding_id for finding_id in primary_ids if finding_id not in covered)
     return DispositionAudit(
         primary_p1_ids=primary_ids,

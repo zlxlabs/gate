@@ -121,3 +121,45 @@ def test_previous_rejected_receipt_is_preserved_as_read_only_context(tmp_path, m
         "counterevidence": None,
     }]
     assert payload["open_findings"] == [finding]
+
+
+def test_rejected_receipt_does_not_release_current_gate(tmp_path, monkeypatch):
+    audit = _audit("pass", "major")
+    finding_id = audit["result"]["findings"][0]["id"]
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir()
+    (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit), encoding="utf-8")
+    summary = tmp_path / "summary.md"
+    receipt = _receipt(audit, disposition="rejected", counterevidence=None, reason="legacy rejection")
+    monkeypatch.setenv("GH_TOKEN", "fixture-token")
+    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (), AGG.HistoryLoad()))
+    monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **_: AGG.DispositionScan((receipt,)))
+    assert AGG.main(_cli_args(audit_dir, summary)) == 1
+    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    assert terminal["gate_result"] == "fail"
+    assert terminal["disposition_receipt_consumption"]["remaining_p1_ids"] == [finding_id]
+
+
+def test_carry_only_finding_cannot_be_released_by_current_false_positive(tmp_path, monkeypatch):
+    old = _audit("fail", "minor")
+    old.update(head_sha="f" * 40, run_id=998)
+    finding = old["result"]["findings"][0]
+    finding.update(origin="sol_verify", gate_action="must_respond")
+    current = _audit("pass", "major")
+    current["result"]["findings"] = []
+    relation = AGG.build_finding_relation([], {"available": True, "head_sha": old["head_sha"], "findings": [finding]})
+    terminal = AGG.build_terminal_envelope(
+        repository=current["repository"], identity=AGG.Identity(123, current["head_sha"], 999, 1, 42),
+        quality_result="success", primary_result="success", review_expected=True, is_draft=False, runner="self",
+        outcome=AGG.Outcome(ok=True, classification="code_pass", reason_code="primary_pass",
+                            gate_result="pass", finding_relation=relation),
+    )
+    proc, ledger_path, _ = _run_live_record_cli(tmp_path / "ledger", audit=current, terminal=terminal)
+    assert proc.returncode == 0, proc.stderr
+    receipt = _false_positive_receipt(
+        _scope_for(current), audit_digest=CONV.canonical_audit_digest(current),
+        finding_id=finding["id"], finding_key=AGG._GATE_ACTION.canonical_finding_key(finding),
+    )
+    payload = _render_previous(tmp_path, monkeypatch, ledger_path.read_bytes(), receipt)
+    assert payload["dispositions"] == []
+    assert payload["open_findings"] == [finding]
