@@ -800,7 +800,7 @@ def test_rejected_producer_issues_receipt_for_sol_verify_finding(tmp_path):
 
 
 def test_rejected_producer_bytes_consume_against_current_primary(tmp_path):
-    """跨边界：producer 落盘回执字节被 required gate consumer 解析并覆盖 finding。"""
+    """跨边界：producer 落盘回执字节可解析、记录，但不释放 finding。"""
     convergence = _convergence_module()
     result, output_dir = _issue(
         tmp_path, disposition="rejected", origin="sol_verify",
@@ -830,7 +830,7 @@ def test_rejected_producer_bytes_consume_against_current_primary(tmp_path):
         primary.p1_ids, (receipt,), scope=scope, primary=primary, audit_digest=audit_digest,
     )
     assert audit.recorded_finding_ids == ("finding-one",)
-    assert audit.remaining_p1_ids == ()
+    assert audit.remaining_p1_ids == ("finding-one",)
 
 
 @pytest.mark.parametrize("tier", ["personal", "internal", "saas"])

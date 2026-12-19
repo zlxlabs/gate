@@ -125,7 +125,7 @@ def test_rejected_receipt_survives_ledger_projection_and_publisher(tmp_path):
     disposition_audit = conv.record_dispositions(
         primary.p1_ids, (receipt,), scope=scope, primary=primary, audit_digest=audit_digest,
     )
-    assert disposition_audit.remaining_p1_ids == ()
+    assert disposition_audit.remaining_p1_ids == ("finding-one",)
 
     projected = agg.project_disposition_receipt_audit(disposition_audit)
     resolved = projected["resolved"]
