@@ -193,9 +193,6 @@ class Outcome:
     # Present only when at least one arbiter overturn was consumed. Absent keeps
     # the terminal envelope byte-identical to a run with the switch off.
     arbiter_release: Optional[dict[str, Any]] = None
-    # Shadow-only per-finding classification (never alters gate verdicts).
-    # Absent when shadow context was not provided so pre-change goldens match.
-    late_discovery_shadow: Optional[dict[str, Any]] = None
 
 @dataclass(frozen=True)
 class DispositionScan:

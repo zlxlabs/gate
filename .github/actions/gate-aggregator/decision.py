@@ -47,16 +47,6 @@ if _GATE_ACTION is None:
     _GATE_ACTION = importlib.util.module_from_spec(_GATE_ACTION_SPEC)
     sys.modules[_GATE_ACTION_NAME] = _GATE_ACTION
     _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
-_LATE_DISCOVERY_NAME = "gate_late_discovery"
-_LATE_DISCOVERY = sys.modules.get(_LATE_DISCOVERY_NAME)
-if _LATE_DISCOVERY is None:
-    _LATE_DISCOVERY_SPEC = importlib.util.spec_from_file_location(
-        _LATE_DISCOVERY_NAME, Path(__file__).with_name("late_discovery.py")
-    )
-    assert _LATE_DISCOVERY_SPEC and _LATE_DISCOVERY_SPEC.loader
-    _LATE_DISCOVERY = importlib.util.module_from_spec(_LATE_DISCOVERY_SPEC)
-    sys.modules[_LATE_DISCOVERY_NAME] = _LATE_DISCOVERY
-    _LATE_DISCOVERY_SPEC.loader.exec_module(_LATE_DISCOVERY)
 
 from gate_aggregate_models import (  # noqa: E402
     CALLER_CHECKS_DOMAIN, CONVERGENCE_ENVELOPE_KIND,
@@ -71,49 +61,6 @@ from gate_aggregate_models import (  # noqa: E402
 from gate_disposition_projection import (  # noqa: E402
     empty_disposition_receipt_audit, project_disposition_receipt_audit,
 )
-
-
-def _record_late_discovery_shadow(
-    outcome: Outcome, audit: Any, context: Any,
-) -> None:
-    """Attach shadow-only classification to ``outcome`` without altering verdicts.
-
-    Intentional shadow-only scope: this intentionally does not alter blocking
-    findings, gate verdicts, reason codes, or round-budget decisions; it only
-    records per-finding shadow classifications for post-hoc evaluation, and any
-    release/enforcement policy is deferred to a follow-up card.
-    """
-    if not isinstance(context, dict) or outcome.disposition_audit is None:
-        return
-    if context.get("status") == "skipped":
-        reason = context.get("skip_reason")
-        if isinstance(reason, str) and reason:
-            outcome.late_discovery_shadow = _LATE_DISCOVERY.skipped_shadow(
-                reason, eligible_round=context.get("eligible_round"),
-            )
-        return
-    findings = (
-        ((audit.get("result") or {}).get("findings") or [])
-        if isinstance(audit, dict) else []
-    )
-    eligible_round = context.get("eligible_round", 0)
-    items, skip_reason = _LATE_DISCOVERY.classify_late_discovery(
-        findings=findings,
-        remaining_p1_ids=outcome.disposition_audit.remaining_p1_ids,
-        prior_open_findings=context.get("prior_open_findings"),
-        fix_delta_hunks=context.get("fix_delta_hunks"),
-        eligible_round=eligible_round,
-        line_tolerance=_CONVERGENCE.NEIGHBOR_LINE_TOLERANCE,
-    )
-    if skip_reason:
-        print(f"GATE-LATE-DISCOVERY-SKIPPED: {skip_reason}", file=sys.stderr)
-        outcome.late_discovery_shadow = _LATE_DISCOVERY.skipped_shadow(
-            skip_reason, eligible_round=eligible_round,
-        )
-        return
-    outcome.late_discovery_shadow = _LATE_DISCOVERY.build_shadow_record(
-        eligible_round=eligible_round, items=items,
-    )
 
 
 def build_terminal_envelope(
@@ -151,8 +98,6 @@ def build_terminal_envelope(
         )
     if outcome.arbiter_release is not None:
         envelope["arbiter_release"] = outcome.arbiter_release
-    if outcome.late_discovery_shadow is not None:
-        envelope["late_discovery_shadow"] = outcome.late_discovery_shadow
     if outcome.primary_verdict is not None:
         envelope["primary_verdict"] = outcome.primary_verdict
     if outcome.convergence is not None:
@@ -364,7 +309,6 @@ def evaluate(
     convergence_history_status: str = "history_unavailable",
     neighbor_evidence: Optional[dict[str, Any]] = None,
     arbiter_release: Any = None,
-    late_discovery_context: Any = None,
 ) -> Outcome:
     """The pure decision core — no I/O, no GitHub API, fully unit-testable.
 
@@ -674,9 +618,6 @@ def evaluate(
         outcome.disposition_audit = disposition_audit
         if release_block is not None:
             outcome.arbiter_release = release_block
-        # Intentional shadow-only telemetry: never mutates disposition_audit,
-        # verdicts, reason_code, or round-budget decisions (policy deferred).
-        _record_late_discovery_shadow(outcome, audit, late_discovery_context)
         state = convergence_state or _CONVERGENCE.initial_state(scope)
         coverage_status = ((audit.get("result") or {}).get("coverage") or {}).get("status")
         round_decision = _CONVERGENCE.evaluate_round(
