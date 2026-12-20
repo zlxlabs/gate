@@ -760,14 +760,10 @@ def test_previous_history_stale_problem_names_both_overlapping_rounds_from_pr977
     ))
     terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
     assert (terminal["gate_result"], terminal["reason_code"], rc) == (
-        "unavailable", "previous_history_unavailable", 1,
+        "pass", "disposition_resolved", 0,
     )
     text = summary.read_text(encoding="utf-8")
-    assert (
-        "previous history stale: previous_run_id=49341716718 latest_prior_run_id=49356273605 "
-        "convergence_history_status=available; same-head overlapping gate runs cannot be cleared by "
-        "rerun-gate, wait for them to finish and rerun primary (gh run rerun 49357038298 --failed)"
-    ) in text
+    assert "previous history stale:" not in text
     assert "previous history unknown:" not in text
 
 

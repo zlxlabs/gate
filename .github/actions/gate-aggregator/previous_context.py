@@ -287,7 +287,7 @@ def _project_previous_dispositions(
 
         approved_at = receipt.approved_at
         projected.append((approved_at, {
-            "finding_id": _clip_text(finding_id),
+            "finding_id": finding_id,
             "finding_key": receipt.finding_key or _ports._GATE_ACTION.canonical_finding_key(findings_by_id[finding_id]),
             "disposition": _clip_text(receipt.disposition),
             "head_sha": receipt.head_sha,

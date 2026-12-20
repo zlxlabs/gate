@@ -2851,6 +2851,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           AUDIT_SOURCE_ATTEMPT: ${{ needs.primary.outputs.audit_attempt }}
           AUDIT_ARTIFACT_NAME: primary-audit-v2-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ needs.primary.outputs.audit_attempt }}
+          ARBITER_ENFORCE_RESULT: ${{ needs.reply_arbiter_enforce.result }}
           ARBITER_RELEASE_B64: ${{ needs.reply_arbiter_enforce.outputs.release_b64 }}
           ARBITER_RELEASE_ATTEMPT: ${{ needs.reply_arbiter_enforce.outputs.release_attempt }}
           ARBITER_RELEASE_MODE: ${{ needs.reply_arbiter_enforce.outputs.release_mode }}
@@ -2866,6 +2867,7 @@ jobs:
             --caller-checks "$QUALITY_CALLER_CHECKS" \
             --caller-signal "$QUALITY_CALLER_SIGNAL" \
             --preflight-result "$QUALITY_PREFLIGHT_RESULT" \
+            --arbiter-enforce-result "${ARBITER_ENFORCE_RESULT:-}" \
             --primary-result "$PRIMARY_RESULT" \
             --runner "$RUNNER_MODE" \
             --is-draft "$IS_DRAFT" \
