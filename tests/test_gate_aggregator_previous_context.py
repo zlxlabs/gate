@@ -711,19 +711,20 @@ def test_render_previous_context_limits_dispositions_and_projects_deferred(tmp_p
     from datetime import datetime, timedelta, timezone
 
     ledger, template, _ = _previous_round_fixture_objects()
-    audit = {**ledger["primary_identity"], **ledger["review"]}
     finding = ledger["review"]["result"]["findings"][-1]
+    long_finding_id = "finding-" + "x" * 260
     ledger["review"]["result"]["findings"] = [
-        {**finding, "id": f"finding-{i:02}", "line": i + 1, "gate_action": "must_respond"}
+        {**finding, "id": long_finding_id if i == 34 else f"finding-{i:02}", "line": i + 1, "gate_action": "must_respond"}
         for i in range(35)
     ]
+    audit = {**ledger["primary_identity"], **ledger["review"]}
     template.update(audit_digest=CONV.canonical_audit_digest(audit), finding_key="")
     repo_id = template["repository_id"]
     receipts = []
     start = datetime(2026, 1, 1, tzinfo=timezone.utc)
     for index in range(35):
         item = json.loads(json.dumps(template))
-        item["finding_id"] = f"finding-{index:02}"
+        item["finding_id"] = long_finding_id if index == 34 else f"finding-{index:02}"
         item["approved_at"] = (start + timedelta(minutes=index)).isoformat().replace("+00:00", "Z")
         item["reason"] = "r" * 300
         item["counterevidence"]["command"] = "c" * 300
@@ -741,10 +742,18 @@ def test_render_previous_context_limits_dispositions_and_projects_deferred(tmp_p
     out = capsys.readouterr().out
 
     assert len(payload["dispositions"]) == 30
-    assert [item["finding_id"] for item in payload["dispositions"]] == [f"finding-{i:02}" for i in range(34, 4, -1)]
+    expected_ids = [long_finding_id] + [f"finding-{i:02}" for i in range(33, 4, -1)]
+    assert [item["finding_id"] for item in payload["dispositions"]] == expected_ids
+    assert payload["dispositions"][0]["finding_id"] == long_finding_id
     assert payload["dispositions"][0]["counterevidence"] is None
     assert payload["dispositions"][0]["tracking_issue"] == "#123"
-    assert all(len(value) <= 240 for item in payload["dispositions"] for value in _string_values(item))
+    assert all(
+        len(value) <= 240
+        for item in payload["dispositions"]
+        for key, value in item.items()
+        if key != "finding_id"
+        for value in _string_values(value)
+    )
     assert "GATE-PREVIOUS-DISPOSITIONS: kept=30 dropped=5" in out
 
 

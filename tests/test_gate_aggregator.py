@@ -177,8 +177,6 @@ def test_convergence_scope_contract_has_six_required_audit_fields():
         "base_sha", "diff_digest", "policy_version", "policy_digest",
         "caller_sha", "reusable_workflow_sha",
     )
-
-
 def _base_kwargs(**overrides):
     kwargs = dict(
         quality_result="success",
@@ -195,8 +193,31 @@ def _base_kwargs(**overrides):
     kwargs.update(overrides)
     return kwargs
 
+def test_cancelled_arbiter_run_is_unavailable_and_not_eligible():
+    audit = _valid_scoped_primary_record(verdict="pass")
+    outcome = AGG.evaluate(
+        **_base_kwargs(
+            audit=audit,
+            scope=AGG._convergence_scope_from_audit(audit, IDENTITY)[0],
+            audit_digest=AGG._CONVERGENCE.canonical_audit_digest(audit),
+            arbiter_enforce_result="cancelled",
+        )
+    )
 
-# ── quality ──────────────────────────────────────────────────────────────
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "review_unavailable", "quality_cancelled", "unavailable",
+    )
+    assert outcome.convergence_shadow["eligible_this_round"] is False
+
+    terminal = AGG.build_terminal_envelope(
+        repository="zlxlabs/gate", identity=IDENTITY, quality_result="success",
+        primary_result="success", review_expected=True, is_draft=False, runner="self",
+        outcome=outcome,
+    )
+    row = AGG._terminal_row(terminal, repository="zlxlabs/gate", repository_id=123, pr_number=42)
+    assert row["_eligible_primary_round"] is False
+
+
 
 def test_quality_failure_fails_the_gate_even_when_primary_passes():
     outcome = AGG.evaluate(**_base_kwargs(quality_result="failure"))
@@ -650,7 +671,7 @@ def test_observed_abandoned_fixture_produces_fail_terminal_and_unreviewed_ledger
 
 
 @pytest.mark.parametrize("kwargs,expected", [
-    ({"quality_result": "failure", "caller_checks": "failed"}, ("ci_failure", "quality_failure", "fail")), ({"quality_result": "cancelled"}, ("ci_failure", "quality_cancelled", "fail")),
+    ({"quality_result": "failure", "caller_checks": "failed"}, ("ci_failure", "quality_failure", "fail")), ({"quality_result": "cancelled"}, ("review_unavailable", "quality_cancelled", "unavailable")),
     ({"quality_result": "skipped"}, ("ci_failure", "quality_skipped", "fail")), ({"primary_result": "skipped", "is_draft": True, "review_expected": False, "audit": None}, ("expected_skip", "review_not_expected", "skipped")),
     ({"primary_result": "skipped", "is_draft": False, "is_fork": False, "classify_review_expected": "false", "review_expected": False, "audit": None}, ("expected_skip", "review_not_expected", "skipped")),
     ({"pr_author": "dependabot[bot]", "primary_result": "skipped", "review_expected": False, "classify_review_expected": "false", "audit": None}, ("review_unavailable", "primary_unavailable", "unavailable")),

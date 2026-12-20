@@ -309,6 +309,7 @@ def evaluate(
     convergence_history_status: str = "history_unavailable",
     neighbor_evidence: Optional[dict[str, Any]] = None,
     arbiter_release: Any = None,
+    arbiter_enforce_result: str = "",
 ) -> Outcome:
     """The pure decision core — no I/O, no GitHub API, fully unit-testable.
 
@@ -333,6 +334,10 @@ def evaluate(
         invalid_inputs.append(f"runner input {runner!r} is not a recognized value (expected one of {RUNNER_DOMAIN!r}) — fail-closed")
     if quality_result not in QUALITY_RESULT_DOMAIN:
         invalid_inputs.append(f"quality job result {quality_result!r} is not a recognized value — fail-closed")
+    if arbiter_enforce_result not in ("",) + PRIMARY_RESULT_DOMAIN:
+        invalid_inputs.append(
+            f"reply_arbiter_enforce job result {arbiter_enforce_result!r} is not a recognized value — fail-closed"
+        )
     if primary_result not in PRIMARY_RESULT_DOMAIN:
         invalid_inputs.append(f"primary job result {primary_result!r} is not a recognized value (expected one of {PRIMARY_RESULT_DOMAIN!r}) — fail-closed")
     if type(is_draft) is not bool or type(review_expected) is not bool:
@@ -544,6 +549,16 @@ def evaluate(
             "treated as an infrastructure problem, not a size decision"
         )
         classification, reason_code = "review_unavailable", "quality_infra"
+
+    # A cancelled upstream control-plane job is a superseded half-run, not a
+    # review round.  Keep it unavailable and explicitly ineligible so its
+    # terminal record cannot poison the next overlapping run's baseline.
+    if quality_result == "cancelled" or arbiter_enforce_result == "cancelled":
+        source = "quality" if quality_result == "cancelled" else "reply_arbiter_enforce"
+        problems.append(f"{source} job was cancelled before completion — superseded run is unavailable")
+        classification = "review_unavailable"
+        if primary_result != "cancelled":
+            reason_code = "quality_cancelled"
     outcome = Outcome(
         ok=False, notes=notes, problems=problems, synthetic_audit=synthetic,
         classification=classification, reason_code=reason_code,
@@ -689,7 +704,9 @@ def evaluate(
         )
     if scope is not None:
         eligible_this_round = (
-            audit_available
+            quality_result != "cancelled"
+            and arbiter_enforce_result != "cancelled"
+            and audit_available
             and audit_source is not None
             and isinstance(audit, dict)
             and audit.get("verdict") in ("pass", "fail")

@@ -825,6 +825,10 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
     parser.add_argument("--summary-path", default=None, help="$GITHUB_STEP_SUMMARY")
     parser.add_argument("--publish-only", action="store_true", help="publish the panel after terminal artifact upload")
     parser.add_argument(
+        "--arbiter-enforce-result", default="",
+        help="needs.reply_arbiter_enforce.result; cancelled means this run was superseded",
+    )
+    parser.add_argument(
         "--arbiter-release-b64", default="",
         help="gzip+base64 arbiter-audit/v1 from reply_arbiter_enforce (empty = no release)",
     )
@@ -1008,6 +1012,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         convergence_history_status=convergence_history_status,
         neighbor_evidence=neighbor_evidence,
         arbiter_release=arbiter_release,
+        arbiter_enforce_result=args.arbiter_enforce_result,
     )
     if isinstance(audit, dict):
         if "finding_relation" in audit:
@@ -1032,11 +1037,33 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         unknown_history = (relation.get("history_status") == "unknown"
                            and not (relation.get("history_detail") == "silo-ledger-latest-absent"
                                     and convergence_history_status == "available" and not _prior_ids))
+        history_rows = silo_terminal_history.rows if silo_terminal_history is not None else ()
+        relation_previous_run_id = relation.get("previous_run_id")
+        late_prior_run_ids = (
+            tuple(run_id for run_id in _prior_ids if run_id > relation_previous_run_id)
+            if type(relation_previous_run_id) is int else ()
+        )
+        same_head_shared_baseline = bool(late_prior_run_ids) and all(
+            run_rows
+            and all(
+                isinstance(row, dict)
+                and row.get("head_sha") == identity.head_sha
+                and (row.get("finding_relation") or {}).get("previous_run_id")
+                == relation_previous_run_id
+                for row in run_rows
+            )
+            for run_id in late_prior_run_ids
+            for run_rows in [[
+                row for row in history_rows
+                if isinstance(row, dict) and row.get("run_id") == run_id
+            ]]
+        )
         stale_history = (convergence_history_status == "available" and bool(_prior_ids)
-                         and (type(relation.get("previous_run_id")) is not int
-                              or (relation["previous_run_id"] != max(_prior_ids)
+                         and (type(relation_previous_run_id) is not int
+                              or (relation_previous_run_id != max(_prior_ids)
+                                  and not same_head_shared_baseline
                                   and not (
-                                      relation["previous_run_id"] == identity.run_id
+                                      relation_previous_run_id == identity.run_id
                                       and any(
                                           isinstance(row, dict)
                                           and row.get("run_id") == identity.run_id
@@ -1044,8 +1071,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
                                           and row["run_attempt"] < identity.run_attempt
                                           and (row.get("finding_relation") or {}).get("previous_run_id")
                                           == max(_prior_ids)
-                                          for row in (silo_terminal_history.rows
-                                                      if silo_terminal_history is not None else ())
+                                          for row in history_rows
                                       )))))
         if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history):
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (

@@ -587,7 +587,7 @@ def test_quality_cancelled_ignores_caller_checks_evidence():
     # 只有 failure 腿读证据；cancelled/skipped 保持原语义。
     outcome = AGG.evaluate(**_base_kwargs(quality_result="cancelled", caller_checks="passed"))
     assert outcome.ok is False
-    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == ("ci_failure", "quality_cancelled", "fail")
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == ("review_unavailable", "quality_cancelled", "unavailable")
 
 def test_quality_infra_panel_renders_infra_action():
     body = AGG.render_status_panel([{
