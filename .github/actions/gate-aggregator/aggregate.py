@@ -1034,10 +1034,22 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         )
         enforce_history = "finding_relation" in audit or _silo_configured()
         _prior_ids = tuple(run_id for run_id in prior_eligible_run_ids if run_id != identity.run_id)
+        history_rows = silo_terminal_history.rows if silo_terminal_history is not None else ()
+        unavailable_prior_ids = {
+            row["run_id"] for row in history_rows
+            if isinstance(row, dict)
+            and row.get("run_id") in _prior_ids
+            and row.get("gate_result") == "unavailable"
+        }
+        # An unavailable terminal is not a primary review round.  Older
+        # history loaders could nevertheless surface its run id as eligible
+        # (for example when the terminal shadow was written before the
+        # artifact became unavailable); it must not make a later clean pass
+        # look stale forever.
+        _prior_ids = tuple(run_id for run_id in _prior_ids if run_id not in unavailable_prior_ids)
         unknown_history = (relation.get("history_status") == "unknown"
                            and not (relation.get("history_detail") == "silo-ledger-latest-absent"
                                     and convergence_history_status == "available" and not _prior_ids))
-        history_rows = silo_terminal_history.rows if silo_terminal_history is not None else ()
         relation_previous_run_id = relation.get("previous_run_id")
         late_prior_run_ids = (
             tuple(run_id for run_id in _prior_ids if run_id > relation_previous_run_id)
