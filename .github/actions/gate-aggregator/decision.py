@@ -700,7 +700,8 @@ def evaluate(
         ]
         outcome.problems.append(
             "quality job was skipped by the primary short-circuit, but primary no longer blocks "
-            "after disposition/release — quality must run (quality_skipped) — fail-closed"
+            "after disposition/release — quality must run (quality_skipped) — fail-closed; "
+            "rerun gate / review_clearance (or use gate_disposition.py rerun-gate) to schedule quality"
         )
     if scope is not None:
         eligible_this_round = (

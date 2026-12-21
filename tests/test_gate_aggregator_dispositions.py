@@ -445,7 +445,11 @@ def test_short_circuited_quality_cannot_ride_disposition_resolved_primary_to_pas
         "ci_failure", "quality_skipped", "fail",
     )
     assert outcome.disposition_audit.remaining_p1_ids == ()
-    assert any("quality" in problem and "skipped" in problem for problem in outcome.problems)
+    assert any(
+        "quality_skipped" in problem and "gate / review_clearance" in problem
+        and "gate_disposition.py rerun-gate" in problem
+        for problem in outcome.problems
+    )
 
 
 def test_digest_mismatch_keeps_finding_active_and_gate_fail():
