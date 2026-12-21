@@ -1085,14 +1085,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
                                           == max(_prior_ids)
                                           for row in history_rows
                                       )))))
-        clean_pass_after_unavailable_history = (
-            outcome.gate_result == "pass"
-            and not findings
-            and isinstance(relation.get("counts"), dict)
-            and relation["counts"].get("conflict") == 0
-            and bool(unavailable_prior_ids)
-        )
-        if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history) and not clean_pass_after_unavailable_history:
+        if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history):
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "unavailable", "review_unavailable", "previous_history_unavailable",
             )
