@@ -805,6 +805,39 @@ def test_previous_history_unknown_problem_names_detail_and_prior_run_ids(tmp_pat
         assert "previous history stale:" not in text
 
 
+def test_clean_pass_drops_unavailable_history_round(tmp_path, monkeypatch):
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir()
+    audit = _valid_scoped_primary_record(
+        verdict="pass", result={"findings": []}, run_id=12, pr=42,
+    )
+    audit.update(repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID)
+    audit_path = audit_dir / "primary-review-audit.json"
+    audit_path.write_text(json.dumps(audit), encoding="utf-8")
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": 10}))
+    unavailable = json.loads(_canary_terminal_bytes("unavailable", run_id=11))
+    history_row = AGG._terminal_row(
+        unavailable, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+    )
+    identity = AGG.Identity(_CANARY_REPO_ID, audit["head_sha"], 12, 1, 42)
+    monkeypatch.setattr(
+        AGG, "_load_pr_convergence_history",
+        lambda **_: ("available", (10, 11), AGG.HistoryLoad(rows=[history_row])),
+    )
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    assert AGG.main([
+        "--annotate-primary-audit", "--audit-path", str(audit_path),
+        "--previous-findings-path", str(previous),
+    ]) == 0
+    summary = tmp_path / "summary.md"
+    assert AGG.main(_cli_args(
+        audit_dir, summary, identity=identity, repository="zlxlabs/gate",
+    )) == 0
+    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
+
+
 def test_terminal_row_ignores_historical_late_discovery_shadow():
     """Retired late_discovery_shadow blocks in d30 gate_terminal records stay read-tolerant."""
     fixture = json.loads(PR9771_FIXTURE.read_text(encoding="utf-8"))

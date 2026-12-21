@@ -537,6 +537,29 @@ def test_full_rerun_pointer_is_stale_when_newer_other_run_exists(tmp_path, monke
     assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
 
 
+def test_clean_pass_ignores_prior_unavailable_terminal(tmp_path, monkeypatch):
+    # Run 11 produced no usable primary result after run 10.  Its unavailable
+    # terminal must not become the latest eligible review round for run 12.
+    from test_gate_aggregator import AGG
+
+    identity = AGG.Identity(123, "a" * 40, 12, 1, 7)
+    unavailable = _terminal_history_row(11, 1, 10)
+    unavailable.update(
+        gate_result="unavailable",
+        primary_verdict=None,
+        classification="review_unavailable",
+        reason_code="primary_unavailable",
+    )
+    rows = [_terminal_history_row(10, 1, 9), unavailable]
+    rc, terminal = _run_aggregate_with_history(
+        tmp_path, monkeypatch, identity=identity, previous_run_id=10,
+        prior_ids=(10, 11), rows=rows,
+    )
+
+    assert rc == 0
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
+
+
 def test_ledger_preserves_strict_integer_previous_run_id():
     import pytest
     from test_gate_aggregator import AGG
