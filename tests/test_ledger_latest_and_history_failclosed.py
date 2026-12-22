@@ -586,6 +586,45 @@ def test_clean_pass_still_fails_with_valid_newer_history_and_unavailable_termina
     )
 
 
+def test_retry_valid_terminal_remains_latest_history(tmp_path, monkeypatch):
+    from test_gate_aggregator import AGG
+
+    identity = AGG.Identity(123, "a" * 40, 12, 1, 7)
+    older = _terminal_history_row(10, 1, 9)
+    older.update(gate_result="fail", head_sha="b" * 40)
+    unavailable = _terminal_history_row(11, 1, 10)
+    unavailable.update(gate_result="unavailable", head_sha="b" * 40)
+    retry = _terminal_history_row(11, 2, 10)
+    retry.update(gate_result="fail", head_sha="b" * 40)
+    rows = [older, unavailable, retry]
+    rc, terminal = _run_aggregate_with_history(
+        tmp_path, monkeypatch, identity=identity, previous_run_id=11,
+        prior_ids=(10, 11), rows=rows,
+    )
+    assert rc == 0
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
+
+
+def test_retry_valid_terminal_makes_older_pointer_stale(tmp_path, monkeypatch):
+    from test_gate_aggregator import AGG
+
+    identity = AGG.Identity(123, "a" * 40, 12, 1, 7)
+    older = _terminal_history_row(10, 1, 9)
+    older.update(gate_result="fail", head_sha="b" * 40)
+    unavailable = _terminal_history_row(11, 1, 10)
+    unavailable.update(gate_result="unavailable", head_sha="b" * 40)
+    retry = _terminal_history_row(11, 2, 10)
+    retry.update(gate_result="fail", head_sha="b" * 40)
+    rc, terminal = _run_aggregate_with_history(
+        tmp_path, monkeypatch, identity=identity, previous_run_id=10,
+        prior_ids=(10, 11), rows=[older, unavailable, retry],
+    )
+    assert rc == 1
+    assert (terminal["gate_result"], terminal["reason_code"]) == (
+        "unavailable", "previous_history_unavailable",
+    )
+
+
 def test_ledger_preserves_strict_integer_previous_run_id():
     import pytest
     from test_gate_aggregator import AGG
