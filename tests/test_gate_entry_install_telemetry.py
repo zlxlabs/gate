@@ -49,7 +49,7 @@ def test_entry_mode_telemetry_brackets_quality_and_uses_ledger_upload_path():
     assert legacy["env"]["INSTALL_RESULT_PATH"] == start["env"]["INSTALL_RESULT_PATH"]
     assert publish["env"]["INSTALL"] == "${{ runner.temp }}/install-result.json"
     assert "scripts/install_result_telemetry.py" in source_checkout["env"]["GATE_CHECKOUT_SPARSE"]
-    assert 'cp "$RUNNER_TEMP/_gate-quality-helper-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py"' in source_checkout["run"]
+    assert 'cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py"' in source_checkout["run"]
 
 
 def test_telemetry_producer_writes_legacy_schema_bytes_for_entry_fixture(tmp_path):

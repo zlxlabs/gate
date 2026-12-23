@@ -40,27 +40,29 @@ from test_gate_v2_contract import (
 
 def test_pr_size_preflight_runs_before_expensive_checks_in_quality():
     raw, _ = _load_workflow()
-    preflight = raw["jobs"]["preflight"]
-    assert not preflight.get("needs")
-    quality_names = [step.get("name") for step in raw["jobs"]["quality"]["steps"]]
-    assert "PR size preflight" not in quality_names
-    step = next(step for step in preflight["steps"] if step.get("id") == "pr-size-preflight")
-    assert step["uses"] == "./_gate-action-src/.github/actions/pr-size-preflight"
-
+    steps = raw["jobs"]["quality"]["steps"]
+    names = [s.get("name") for s in steps]
+    preflight_index = names.index("PR size preflight")
+    assert preflight_index < names.index("Lint / format")
+    preflight = steps[preflight_index]
+    assert preflight["uses"] == "./_gate-action-src/.github/actions/pr-size-preflight"
 def test_quality_preflight_checks_out_the_reusable_workflow_source():
     raw, _ = _load_workflow()
-    steps = raw["jobs"]["preflight"]["steps"]
-    checkout = next(step for step in steps if step.get("name") == "Checkout gate preflight actions at this workflow's own commit")
+    steps = raw["jobs"]["quality"]["steps"]
+    checkout = next(
+        step for step in steps
+        if step.get("name") == "Checkout gate actions at this workflow's own commit"
+    )
     assert_workflow_sha_checkout(
         checkout,
         path="_gate-action-src",
         sparse=[
-            ".github/actions/preflight-secret-scan",
-            ".github/actions/pr-size-preflight",
-            ".github/actions/artifact-retention-lint",
-            "scripts/check_security_contract.py",
+            ".github/actions",
             "scripts/gate_source.py",
             "scripts/scrub_outbound.py",
+            "scripts/install_result_telemetry.py",
+            "scripts/legacy_python_pytest.py",
+            "scripts/quality_reuse.py",
         ],
     )
     names = [step.get("name") for step in steps]
@@ -73,6 +75,7 @@ def test_quality_removes_gate_sources_before_any_caller_check():
     source_checkout = next(
         s for s in steps if s.get("name") == "Checkout gate actions at this workflow's own commit"
     )
+    preflight_index = names.index("PR size preflight")
     cleanup = next(s for s in steps if s.get("name") == "Remove gate action source before caller checks")
     cleanup_index = names.index(cleanup["name"])
     first_caller_check = min(
@@ -86,9 +89,10 @@ def test_quality_removes_gate_sources_before_any_caller_check():
     )
 
     assert names.index(stale_cleanup["name"]) < names.index(source_checkout["name"])
-    assert names.index(source_checkout["name"]) < cleanup_index < first_caller_check
-    assert "Artifact retention lint" not in names
-    assert "PR size preflight" not in names
+    assert names.index(source_checkout["name"]) < preflight_index < cleanup_index < first_caller_check
+    # gate-hub#2419: retention lint runs while _gate-action-src is present.
+    assert preflight_index < names.index("Artifact retention lint") < cleanup_index
+    assert cleanup_index == names.index("Artifact retention lint") + 1
     assert names[cleanup_index + 1] == "Checkout review-ledger consumer source at this workflow's own commit"
     assert names[cleanup_index + 2:cleanup_index + 4] == ["Start entry install-result telemetry", "Run scripts/gate-quality"]
     assert stale_cleanup["if"] == "always()"
@@ -145,7 +149,7 @@ def test_quality_action_sparse_checkout_excludes_tests_tree():
     raw, _ = _load_workflow()
     checkout = next(
         step for step in raw["jobs"]["quality"]["steps"]
-        if step.get("name") == "Checkout gate actions for diff-coverage advisory"
+        if step.get("name") == "Checkout gate actions at this workflow's own commit"
     )
     sparse_paths = _sparse_env_paths(checkout)
     assert ".github/actions" in sparse_paths
@@ -402,8 +406,7 @@ def test_quality_entry_contract_covers_missing_non_executable_and_executable_sta
     names = [step.get("name") for step in steps]
     assert names.count("Run scripts/gate-quality") == 1
     assert sum("gate_run_and_record ./scripts/gate-quality" in str(step.get("run", "")) for step in steps) == 1
-    assert "PR size preflight" not in names
-    assert "preflight" in raw["jobs"]["quality"]["needs"]
+    assert names.index("PR size preflight") < names.index("Run scripts/gate-quality")
 
     legacy_steps = [step for step in steps if step.get("name") in {
         "Lint / format", "Install dependencies", "Tests",
@@ -494,21 +497,21 @@ def test_diff_coverage_advisory_never_gates_quality_job():
 def test_business_steps_carry_ids_for_caller_checks_evidence():
     raw, _ = _load_workflow()
     by_name = {s.get("name"): s for s in _quality_steps(raw)}
-    for name, step_id in CALLER_CHECKS_BUSINESS_STEPS.items():
+    for name, step_id in list(CALLER_CHECKS_BUSINESS_STEPS.items()) + [CALLER_CHECKS_PREFLIGHT_STEP]:
         assert by_name[name].get("id") == step_id, f"{name} must carry id: {step_id}"
 def test_caller_checks_record_step_covers_every_business_step():
     raw, _ = _load_workflow()
     record = next(s for s in _quality_steps(raw) if s.get("id") == "caller-checks-outcome")
     assert record["if"] == "always()"
     env_text = " ".join(str(v) for v in record["env"].values())
-    for _name, step_id in CALLER_CHECKS_BUSINESS_STEPS.items():
+    for _name, step_id in list(CALLER_CHECKS_BUSINESS_STEPS.items()) + [CALLER_CHECKS_PREFLIGHT_STEP]:
         assert f"steps.{step_id}.outcome" in env_text, f"record step must read steps.{step_id}.outcome"
     run = record["run"]
     for value in ("caller_checks=failed", "caller_checks=passed", "caller_checks=not_started"):
         assert value in run
     assert "preflight_result=" in run
     assert "GITHUB_OUTPUT" in run
-    assert record["env"]["PREFLIGHT_STATUS"] == "${{ needs.preflight.outputs.preflight_result }}"
+    assert record["env"]["PREFLIGHT_STATUS"] == "${{ steps.pr-size-preflight.outputs.preflight-result }}"
     assert "success:success" in run
     assert "failure:blocked" in run
     assert "failure:unavailable" in run
@@ -532,7 +535,7 @@ def test_gate_forwards_caller_checks_at_both_call_sites():
     assert len(consumers) == 2, "aggregate + publish-only call sites must both forward the evidence"
     for step in consumers:
         assert step["env"]["QUALITY_CALLER_CHECKS"] == "${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}"
-        assert step["env"]["QUALITY_PREFLIGHT_RESULT"] == "${{ needs.preflight.outputs.preflight_result }}"
+        assert step["env"]["QUALITY_PREFLIGHT_RESULT"] == "${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_preflight_result || needs.quality.outputs.preflight_result }}"
         assert '--caller-checks "$QUALITY_CALLER_CHECKS"' in step["run"]
         assert '--preflight-result "$QUALITY_PREFLIGHT_RESULT"' in step["run"]
 def test_caller_checks_evidence_path_uses_no_log_keyword_matching():
@@ -551,7 +554,7 @@ def test_caller_checks_evidence_path_uses_no_log_keyword_matching():
         )
 def test_preflight_action_publishes_structured_result_output():
     raw, _ = _load_workflow()
-    preflight = next(s for s in raw["jobs"]["preflight"]["steps"] if s.get("id") == "pr-size-preflight")
+    preflight = next(s for s in _quality_steps(raw) if s.get("id") == "pr-size-preflight")
     action = yaml.safe_load((REPO_ROOT / ".github" / "actions" / "pr-size-preflight" / "action.yml").read_text())
     assert action["outputs"]["preflight-result"]["value"] == "${{ steps.measure.outputs.preflight-result }}"
     assert preflight["uses"] == "./_gate-action-src/.github/actions/pr-size-preflight"

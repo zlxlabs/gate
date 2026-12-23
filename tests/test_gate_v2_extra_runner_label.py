@@ -22,10 +22,10 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # GATE_V2_WORKFLOW_PATH is a mutation hook for the red-verification run.
 WORKFLOW = Path(os.environ.get("GATE_V2_WORKFLOW_PATH") or REPO_ROOT / ".github/workflows/gate-v2.yml")
-CI_JOBS = ("quality", "preflight")
+CI_JOBS = ("quality",)
 # 同属 review 类：canary 窗口里 extra_runner_label_review 替换 codex 标签时
 # 它们必须跟着走，否则永远排不上。
-REVIEW_JOBS = ("primary", "ledger", "advisor", "reply_arbiter_enforce")
+REVIEW_JOBS = ("primary", "ledger", "advisor_classify", "advisor", "reply_arbiter_enforce")
 TARGET_JOBS = CI_JOBS + REVIEW_JOBS
 
 # The pre-#1724 runs-on parts, verbatim (base commit ea62830).
@@ -34,8 +34,8 @@ _GUARD_AUTHOR = """(inputs.runner == 'self' && github.event.pull_request.head.re
 _GUARD_CI = """(inputs.runner == 'self' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"')))"""
 PRE_CHANGE = {
     **{job: (_GUARD_CONTROL, ["self-hosted", "linux", "codex"]) for job in ("classify_pr_paths", "gate", "ledger")},
-    **{job: (_GUARD_AUTHOR, ["self-hosted", "linux", "codex"]) for job in ("primary", "advisor", "reply_arbiter_enforce")},
-    **{job: (_GUARD_CI, ["self-hosted", "linux", "ci"]) for job in ("quality", "preflight")},
+    **{job: (_GUARD_AUTHOR, ["self-hosted", "linux", "codex"]) for job in ("primary", "advisor_classify", "advisor", "reply_arbiter_enforce")},
+    "quality": (_GUARD_CI, ["self-hosted", "linux", "ci"]),
 }
 
 _RUNS_ON_RE = re.compile(r"^\$\{\{\s*(?P<guard>\(.*\))\s*&&\s*(?P<slot>\(.*\)|fromJSON\('[^']*'\))\s*\|\|\s*(?P<hosted>fromJSON\('[^']*'\))\s*\}\}$")
@@ -160,7 +160,7 @@ def test_slot_renderer_semantics_selfcheck():
 def _validation_step():
     raw, _ = _workflow()
     job = raw["jobs"]["classify_pr_paths"]
-    assert str(job.get("if")) == "${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}"
+    assert str(job.get("if")) == "always()"
     step = job["steps"][0]
     assert step["name"] == "Validate extra runner label inputs"
     assert step["env"]["EXTRA_RUNNER_LABEL_CI"] == "${{ inputs.extra_runner_label_ci }}"

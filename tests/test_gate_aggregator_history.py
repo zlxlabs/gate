@@ -39,7 +39,6 @@ PR9771_FIXTURE = (Path(__file__).resolve().parent / "fixtures" / "convergence_hi
 
 def test_terminal_reason_domain_lock():
     assert AGG.TERMINAL_REASON_DOMAIN == (
-        "preflight_failed", "preflight_infra",
         "previous_history_unavailable", "primary_pass", "primary_findings", "disposition_resolved", "arbiter_release_resolved", "disposition_scan_incomplete", "review_not_expected", "primary_unavailable", "primary_cancelled",
         "quality_failure", "quality_infra", "quality_cancelled", "quality_skipped", "audit_missing", "audit_invalid",
         "audit_source_mismatch", "job_audit_mismatch", "unexpected_primary_skip",

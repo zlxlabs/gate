@@ -79,7 +79,6 @@ PRIMARY_RESULT_EXPR = (
     "|| needs.primary.result == 'skipped' && 'skipped' "
     "|| 'cancelled' }}"
 )
-PRIMARY_IF = "${{ needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' && " + REVIEW_EXPECTED_IF.removeprefix("${{ ")
 PRIMARY_RESULT_RAW_EXPR = "${{ needs.primary.result }}"
 PRIMARY_RESULT_DOMAIN = ("success", "failure", "cancelled", "skipped")
 ARTIFACT_NAME_EXPR = (
@@ -641,8 +640,8 @@ def test_aggregator_check_name_separates_draft_events():
     gate = raw["jobs"]["gate"]
     assert gate.get("name") == GATE_AGGREGATOR_NAME_EXPRESSION
     assert gate["if"] == "${{ always() && (github.event_name != 'pull_request' || github.event.action != 'converted_to_draft') }}"
-    assert gate["needs"] == ["quality", "preflight", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
-    assert raw["jobs"]["ledger"]["needs"] == ["quality", "preflight", "primary", "gate", "classify_pr_paths"]
+    assert gate["needs"] == ["quality", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
+    assert raw["jobs"]["ledger"]["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
 
 
 @pytest.mark.parametrize("job_name", ["primary"])
@@ -726,8 +725,7 @@ def _assert_expensive_job_cancel_lock(job_name: str, concurrency: dict) -> None:
 # ── quality short-circuits on primary failure unless the shared verdict clears it ──
 
 QUALITY_SHORT_CIRCUIT_IF = (
-    "${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' "
-    "&& !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') "
+    "${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') "
     "&& !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' "
     "&& needs.classify_pr_paths.outputs.quality_reusable == 'true') "
     "&& (needs.primary.result == 'success' || needs.primary.result == 'skipped' "
@@ -751,8 +749,6 @@ def _evaluate_quality_if(
         "cancelled\\(\\)": "False",
         r"github\.event_name": repr(event_name),
         r"github\.event\.action": repr(action),
-        r"needs\.preflight\.result": repr("success"),
-        r"needs\.preflight\.outputs\.preflight_result": repr("success"),
         r"needs\.classify_pr_paths\.outputs\.quality_reusable": repr(quality_reusable),
         r"needs\.primary\.result": repr(primary_result),
         r"needs\.review_clearance\.result": repr(clearance_result),
@@ -767,7 +763,7 @@ def _evaluate_quality_if(
 def test_quality_needs_and_if_lock_clearance_exception():
     raw, _ = _load_workflow()
     quality = raw["jobs"]["quality"]
-    assert quality["needs"] == ["classify_pr_paths", "preflight", "primary", "review_clearance"]
+    assert quality["needs"] == ["classify_pr_paths", "primary", "review_clearance"]
     assert quality["if"] == QUALITY_SHORT_CIRCUIT_IF
 
 
@@ -800,8 +796,8 @@ def test_quality_if_short_circuit_scenarios_preserve_prefix():
 def test_review_clearance_wiring_is_failure_only_read_only_and_non_authoritative():
     jobs = _load_workflow()[0]["jobs"]
     job = jobs["review_clearance"]
-    assert job["needs"] == ["classify_pr_paths", "preflight", "primary", "reply_arbiter_enforce"]
-    assert job["if"] == "${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' && needs.primary.result == 'failure' }}"
+    assert job["needs"] == ["classify_pr_paths", "primary", "reply_arbiter_enforce"]
+    assert job["if"] == "${{ !cancelled() && needs.primary.result == 'failure' }}"
     assert job["permissions"] == {"actions": "read", "contents": "read", "pull-requests": "read"}
     assert job["outputs"] == {"run_quality": "${{ steps.clearance.outputs.run_quality }}"}
     assert job["runs-on"] == jobs["gate"]["runs-on"]
@@ -809,32 +805,11 @@ def test_review_clearance_wiring_is_failure_only_read_only_and_non_authoritative
     assert checkout["env"]["GATE_CHECKOUT_REPOSITORY"] == "${{ job.workflow_repository }}"
     assert checkout["env"]["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
     assert [step.get("id") for step in job["steps"]] == [None, None, "clearance", None]
-    assert job["env"] == {
-        **{key: jobs["gate"]["env"][key] for key in ("SILO_STORE", "SILO_EXEC")},
-        "PREFLIGHT_RESULT": "${{ needs.preflight.outputs.preflight_result }}",
-    }
+    assert job["env"] == {key: jobs["gate"]["env"][key] for key in ("SILO_STORE", "SILO_EXEC")}
     assert 'resolution=$("$SILO_EXEC" magicdns --endpoint "$SILO_ENDPOINT")' in job["steps"][1]["run"]
     assert "review_clearance" not in jobs["gate"]["needs"]
     assert "review_clearance" not in jobs["ledger"]["needs"]
     assert "gate" in jobs["ledger"]["needs"]
-
-
-@pytest.mark.parametrize("job,result,reason,classification,code,gate", [
-    ("failure", "blocked", "secret_found", "ci_failure", "preflight_failed", "fail"),
-    ("cancelled", "", "", "review_unavailable", "preflight_infra", "unavailable"),
-    ("failure", "unavailable", "infra_unavailable", "review_unavailable", "preflight_infra", "unavailable"),
-])
-def test_preflight_failure_precedes_unexpected_primary_skip(job, result, reason, classification, code, gate):
-    from test_gate_aggregator import AGG
-
-    outcome = AGG.evaluate(
-        quality_result="skipped", primary_result="skipped", runner="self",
-        is_draft=False, review_expected=True, audit=None, audit_error=None,
-        identity=AGG.Identity(1, "a" * 40, 1, 1, 1), pr_author="human",
-        preflight_job_result=job, preflight_result=result, preflight_reason=reason,
-    )
-    assert not outcome.ok
-    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (classification, code, gate)
 
 
 @pytest.mark.parametrize("receipt_ids,arbiter_ids,case,reason", [
