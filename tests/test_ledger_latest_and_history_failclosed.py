@@ -223,7 +223,11 @@ def test_history_failure_keeps_latest_then_recovery_reads_it(tmp_path, monkeypat
         output_ledger = work / "ledger.jsonl"
         _module().write_ledger(output_ledger, entry)
         _put(client, "bucket", "key", output_ledger.read_bytes(), "123", str(terminal_path))
-        assert client.data == original
+        if detail == "silo-ledger-latest-absent":
+            assert client.data == output_ledger.read_bytes()
+            client.data = original
+        else:
+            assert client.data == original
     assert AGG.main(["--render-previous-context", "--repository-id", "123", "--pr-number", "7",
                      "--run-id", "12", "--run-attempt", "1", "--previous-json", str(output)]) == 0
     assert json.loads(output.read_bytes())["findings"] == previous["findings"]

@@ -129,6 +129,36 @@ def test_terminal_envelope_publishes_shadow_budget_bytes_without_changing_gate_r
     )
     panel = AGG.render_status_panel([row])
     assert "5/5 · arbitration_required" in panel
+@pytest.mark.parametrize("reason,valid", [("future_preflight_code", True), ("", False), (None, False), ("bad-code", False), ("Upper", False)])
+def test_terminal_history_reason_forward_compatibility(reason, valid):
+    record = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
+        "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 1,
+        "head_sha": "a" * 40, "gate_result": "pass", "classification": "code_pass",
+        "reason_code": reason,
+    }
+    if valid:
+        assert AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)["reason_code"] == reason
+    else:
+        with pytest.raises(ValueError):
+            AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)
+
+
+def test_unavailable_shadow_does_not_count_as_review_round():
+    record = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
+        "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 2,
+        "head_sha": "a" * 40, "gate_result": "unavailable", "classification": "review_unavailable",
+        "reason_code": "previous_history_unavailable", "primary_result": "success",
+        "audit": {"available": True}, "convergence_shadow": {
+            "eligible_this_round": True, "history_status": "available", "terminal_decision": "collecting",
+            "eligible_rounds": 1, "limit": 5,
+        },
+    }
+    row = AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)
+    assert row["_eligible_primary_round"] is False
+
+
 def test_history_loader_skips_other_pr_and_bad_records_individually(monkeypatch):
     valid = {
         "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
