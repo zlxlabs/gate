@@ -159,6 +159,21 @@ def test_unavailable_shadow_does_not_count_as_review_round():
     assert row["_eligible_primary_round"] is False
 
 
+def test_contaminated_fail_shadow_does_not_count_as_review_round():
+    record = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
+        "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 2,
+        "head_sha": "a" * 40, "gate_result": "fail", "classification": "code_fail",
+        "reason_code": "primary_fail", "primary_result": "skipped",
+        "audit": {"available": False}, "convergence_shadow": {
+            "eligible_this_round": True, "history_status": "available", "terminal_decision": "collecting",
+            "eligible_rounds": 1, "limit": 5,
+        },
+    }
+    row = AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)
+    assert row["_eligible_primary_round"] is False
+
+
 def test_history_loader_skips_other_pr_and_bad_records_individually(monkeypatch):
     valid = {
         "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",

@@ -119,7 +119,7 @@ def _terminal_row(record: Any, *, repository: str, repository_id: int, pr_number
             raise ValueError("gate terminal convergence_shadow is not an object")
         if type(shadow.get("eligible_this_round")) is not bool:
             raise ValueError("gate terminal convergence eligibility is invalid")
-        eligible_primary_round = shadow["eligible_this_round"] and record["gate_result"] in ("pass", "fail")
+        eligible_primary_round = eligible_primary_round and shadow["eligible_this_round"]
     row = {
         "schema_version": PANEL_HISTORY_ROW_SCHEMA_VERSION,
         "repository": repository,

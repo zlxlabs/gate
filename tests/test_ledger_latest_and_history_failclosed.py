@@ -86,6 +86,26 @@ def test_latest_conditional_create_stale_and_unreviewed(tmp_path, capsys):
     assert "reason=unverified_terminal" in output
 
 
+def test_stale_baseline_preserves_concurrent_latest(capsys):
+    client = MemoryS3()
+    client.data = ledger(12)
+    original = client.data
+    entry = json.loads(ledger(13))
+    entry["finding_relation"] = {"history_status": "available", "previous_run_id": 10}
+    _put(client, "bucket", "key", json.dumps(entry).encode(), "123")
+    assert client.data == original
+    assert "reason=stale_baseline" in capsys.readouterr().out
+
+
+def test_absent_history_does_not_overwrite_existing(capsys):
+    client = MemoryS3()
+    client.data = ledger(10)
+    original = client.data
+    _put(client, "bucket", "key", ledger(11, detail="silo-ledger-latest-absent"), "123")
+    assert client.data == original
+    assert "reason=unverified_history" in capsys.readouterr().out
+
+
 def test_latest_cas_conflict_never_rolls_back(capsys):
     client = MemoryS3()
     _put(client, "bucket", "key", ledger(10), "123")
@@ -223,11 +243,7 @@ def test_history_failure_keeps_latest_then_recovery_reads_it(tmp_path, monkeypat
         output_ledger = work / "ledger.jsonl"
         _module().write_ledger(output_ledger, entry)
         _put(client, "bucket", "key", output_ledger.read_bytes(), "123", str(terminal_path))
-        if detail == "silo-ledger-latest-absent":
-            assert client.data == output_ledger.read_bytes()
-            client.data = original
-        else:
-            assert client.data == original
+        assert client.data == original
     assert AGG.main(["--render-previous-context", "--repository-id", "123", "--pr-number", "7",
                      "--run-id", "12", "--run-attempt", "1", "--previous-json", str(output)]) == 0
     assert json.loads(output.read_bytes())["findings"] == previous["findings"]
