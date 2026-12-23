@@ -39,7 +39,7 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     upload_index = next(i for i, step in enumerate(steps) if step.get("name") == "Upload v2 review effectiveness ledger")
 
     assert ledger["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
-    assert ledger["if"] == "always()"
+    assert ledger["if"] == "${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}"
     assert ledger["continue-on-error"] is True
     assert not any(step.get("name") == "Build v2 review effectiveness ledger" for step in gate_steps)
     assert not any(step.get("name") == "Upload v2 review effectiveness ledger" for step in gate_steps)

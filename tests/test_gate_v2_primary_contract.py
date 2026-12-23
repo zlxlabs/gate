@@ -44,6 +44,17 @@ from test_gate_v2_contract import (
 
 )
 
+def test_advisor_receives_pr_base_sha():
+    raw, _ = _load_workflow()
+    step = next(s for s in raw["jobs"]["advisor"]["steps"] if s.get("id") == "run-advisor")
+    assert step["env"]["BASE_SHA"] == "${{ github.event.pull_request.base.sha }}"
+
+
+def test_classify_skips_converted_to_draft():
+    raw, _ = _load_workflow()
+    assert raw["jobs"]["classify_pr_paths"]["if"] == "${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}"
+
+
 def test_model_jobs_and_review_expected_copies_need_classify_and_match_primary_if():
     raw, _ = _load_workflow()
     primary_if = raw["jobs"]["primary"]["if"]
