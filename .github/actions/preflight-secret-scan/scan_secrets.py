@@ -75,10 +75,42 @@ def run(command, cwd, timeout):
     return result.stdout
 
 
+def source_path(path):
+    relative = path.removeprefix('./')
+    line, slash, original = relative.partition('/')
+    if slash and line.isdigit() and original:
+        return original
+    return relative
+
+
+def line_tree(root, dest):
+    # detect-secrets 1.5.0 drops later copies of the same secret in one file.
+    # One line per file keeps basename filters and makes each copy countable.
+    for path in Path(root).rglob('*'):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root).as_posix()
+        data = path.read_bytes()
+        try:
+            lines = data.decode('utf-8').splitlines()
+        except UnicodeDecodeError:
+            target = Path(dest) / '0' / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            continue
+        for number, line in enumerate(lines, 1):
+            target = Path(dest) / str(number) / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(line + '\n', encoding='utf-8')
+
+
 def findings(binary, root):
     command = [binary, 'scan', '--no-verify', '--all-files', '--disable-filter', 'detect_secrets.filters.allowlist.is_line_allowlisted', '--disable-plugin', 'HexHighEntropyString', '--disable-plugin', 'Base64HighEntropyString', '--disable-plugin', 'KeywordDetector', '.']
+    with tempfile.TemporaryDirectory(prefix='gate-secret-lines-') as temp:
+        line_tree(root, temp)
+        payload = run(command, temp, 300)
     try:
-        results = json.loads(run(command, root, 300))['results']
+        results = json.loads(payload)['results']
         if not isinstance(results, dict):
             raise ValueError()
         counter = Counter()
@@ -89,7 +121,7 @@ def findings(binary, root):
                 kind, secret = entry['type'], entry['hashed_secret']
                 if not isinstance(kind, str) or not isinstance(secret, str) or not kind or not secret:
                     raise ValueError()
-                counter[(path.removeprefix('./'), kind, secret)] += 1
+                counter[(source_path(path), kind, secret)] += 1
         return counter
     except (ValueError, TypeError, KeyError):
         raise ScanUnavailable('detector_output_invalid') from None

@@ -143,6 +143,35 @@ def test_all_unavailable_reasons_are_safe(monkeypatch, capsys):
     assert str(scanner.ScanUnavailable('secret hash exception')) == 'git_blob_failed'
 
 
+def test_duplicate_credential_survives_detector_dedup(monkeypatch, tmp_path):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=tmp_path).decode().strip()
+    git('init', '-q')
+    git('config', 'user.email', 'test@example.invalid')
+    git('config', 'user.name', 'test')
+    marker = '-----BEGIN RSA PRIVATE KEY-----\n'
+    (tmp_path / 'k').write_text(marker)
+    git('add', 'k')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    (tmp_path / 'k').write_text(marker + marker.rstrip('\n') + ' # pragma: allowlist secret\n')
+    git('add', 'k')
+    git('commit', '-qm', 'head')
+    head = git('rev-parse', 'HEAD')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(scanner, 'detector', lambda: 'fake')
+
+    def deduping_run(command, cwd, timeout):
+        results = {}
+        for path in Path(cwd).rglob('*'):
+            if path.is_file() and b'BEGIN RSA PRIVATE KEY' in path.read_bytes():
+                results[path.relative_to(cwd).as_posix()] = [{'type': 'Private Key', 'hashed_secret': 'opaque'}]
+        return json.dumps({'results': results}).encode()
+
+    monkeypatch.setattr(scanner, 'run', deduping_run)
+    assert scanner.scan(base, head, None) == 1
+
+
 def test_action_script_passes_inputs_and_maps_exit(tmp_path):
     import os
     import yaml
