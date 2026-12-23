@@ -772,9 +772,11 @@ def test_preflight_action_uses_the_service_for_an_absent_base(source_host, monke
     import unittest.mock
     ensure = unittest.mock.Mock(wraps=module.ensure_commits)
     monkeypatch.setattr(module, "ensure_commits", ensure)
-    module.ensure_review_commits(workspace, source_host["head_sha"], base_sha)
-    assert ensure.call_args.args == (workspace, REPOSITORY, source_host["head_sha"], base_sha)
-    assert _git("cat-file", "-e", f"{base_sha}^{{commit}}", cwd=workspace) == ""
+    module.ensure_review_commits(workspace, source_host["head_sha"], base_sha, advanced_base)
+    assert ensure.call_args_list[0].args == (workspace, REPOSITORY, source_host["head_sha"], base_sha)
+    assert ensure.call_args_list[1].args == (workspace, REPOSITORY, advanced_base, source_host["head_sha"])
+    for sha in (base_sha, advanced_base, source_host["head_sha"]):
+        assert _git("cat-file", "-e", f"{sha}^{{commit}}", cwd=workspace) == ""
     assert _network_argv(source_host) == []
 
 
