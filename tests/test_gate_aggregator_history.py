@@ -844,7 +844,8 @@ def test_clean_pass_drops_unavailable_history_round(tmp_path, monkeypatch):
     )
     assert history_row["_eligible_primary_round"] is False
     first = json.loads(_canary_terminal_bytes("fail", run_id=11))
-    first.update(run_attempt=1, classification="ci_failure", reason_code="preflight_failed")
+    first.update(run_attempt=1, classification="ci_failure", reason_code="preflight_failed",
+                 primary_result="skipped", primary_verdict=None, audit={"available": False})
     first_row = AGG._terminal_row(first, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42)
     assert first_row["_eligible_primary_round"] is False
     identity = AGG.Identity(_CANARY_REPO_ID, audit["head_sha"], 12, 1, 42)
