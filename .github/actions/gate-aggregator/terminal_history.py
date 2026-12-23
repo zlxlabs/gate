@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
 import os
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from gate_aggregate_models import (
     MAX_TARGETED_HISTORY_RUNS, Outcome, PANEL_HISTORY_ROW_SCHEMA_VERSION,
     PRIMARY_SKIP_REASON_DOMAIN, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_TERMINAL_TIER,
     TERMINAL_CLASSIFICATION_DOMAIN, TERMINAL_HISTORY_CACHE_SCHEMA_VERSION,
-    TERMINAL_PRIMARY_VERDICT_DOMAIN, TERMINAL_REASON_DOMAIN,
+    TERMINAL_PRIMARY_VERDICT_DOMAIN,
     _ACTIVE_PUBLISH_BUDGET, _PublishBudget, _PublishBudgetExhausted,
     _is_strict_int,
 )
@@ -96,7 +97,9 @@ def _terminal_row(record: Any, *, repository: str, repository_id: int, pr_number
     primary_verdict = record.get("primary_verdict")
     if primary_verdict is not None and primary_verdict not in TERMINAL_PRIMARY_VERDICT_DOMAIN:
         raise ValueError("gate terminal primary_verdict is outside the finite domain")
-    if record.get("classification") not in TERMINAL_CLASSIFICATION_DOMAIN or record.get("reason_code") not in TERMINAL_REASON_DOMAIN:
+    reason = record.get("reason_code")
+    if (record.get("classification") not in TERMINAL_CLASSIFICATION_DOMAIN
+            or not isinstance(reason, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", reason)):
         raise ValueError("gate terminal classification/reason_code is outside the finite domain")
     audit = record.get("audit")
     known_primary_skip = (
@@ -116,7 +119,7 @@ def _terminal_row(record: Any, *, repository: str, repository_id: int, pr_number
             raise ValueError("gate terminal convergence_shadow is not an object")
         if type(shadow.get("eligible_this_round")) is not bool:
             raise ValueError("gate terminal convergence eligibility is invalid")
-        eligible_primary_round = shadow["eligible_this_round"]
+        eligible_primary_round = shadow["eligible_this_round"] and record["gate_result"] in ("pass", "fail")
     row = {
         "schema_version": PANEL_HISTORY_ROW_SCHEMA_VERSION,
         "repository": repository,
