@@ -682,7 +682,6 @@ jobs:
           GATE_CHECKOUT_SPARSE: |
             .github/actions/preflight-secret-scan
             .github/actions/pr-size-preflight
-            .github/actions/artifact-retention-lint
             scripts/check_security_contract.py
             scripts/gate_source.py
             scripts/scrub_outbound.py
@@ -717,12 +716,6 @@ jobs:
           base-sha: ${{ github.event.pull_request.base.sha }}
           head-sha: ${{ github.event.pull_request.head.sha }}
           merge-base-sha: ${{ steps.pr-size-preflight.outputs.merge-base-sha }}
-      - name: Artifact retention lint
-        id: artifact-retention-lint
-        continue-on-error: true
-        uses: ./_gate-action-src/.github/actions/artifact-retention-lint
-        with:
-          scan-root: ${{ github.workspace }}
       - name: Security contract format check
         id: security-contract
         continue-on-error: true
@@ -742,7 +735,6 @@ jobs:
           SECRET_STATUS: ${{ steps.secret-scan.outputs.preflight-result }}
           SIZE_OUTCOME: ${{ steps.pr-size-preflight.outcome }}
           SIZE_STATUS: ${{ steps.pr-size-preflight.outputs.preflight-result }}
-          RETENTION_OUTCOME: ${{ steps.artifact-retention-lint.outcome }}
           SECURITY_OUTCOME: ${{ steps.security-contract.outcome }}
           SECURITY_STATUS: ${{ steps.security-contract.outputs.status }}
         run: |
@@ -751,9 +743,8 @@ jobs:
           reason=none
           if [ "$SECRET_OUTCOME:$SECRET_STATUS" = failure:blocked ]; then result=blocked; reason=secret_found
           elif [ "$SIZE_OUTCOME:$SIZE_STATUS" = failure:blocked ]; then result=blocked; reason=size_blocked
-          elif [ "$RETENTION_OUTCOME" = failure ]; then result=blocked; reason=retention_lint_failed
           elif [ "$SECURITY_OUTCOME:$SECURITY_STATUS" = failure:invalid ]; then result=blocked; reason=security_contract_invalid
-          elif [ "$SECRET_OUTCOME:$SECRET_STATUS" != success:success ] || [ "$SIZE_OUTCOME:$SIZE_STATUS" != success:success ] || [ "$RETENTION_OUTCOME" != success ] || [ "$SECURITY_OUTCOME" != success ]; then result=unavailable; reason=infra_unavailable
+          elif [ "$SECRET_OUTCOME:$SECRET_STATUS" != success:success ] || [ "$SIZE_OUTCOME:$SIZE_STATUS" != success:success ] || [ "$SECURITY_OUTCOME" != success ]; then result=unavailable; reason=infra_unavailable
           fi
           PREFLIGHT_RESULT="$result" PREFLIGHT_REASON="$reason" python3 - <<'PY'
           import json, os
@@ -936,8 +927,9 @@ jobs:
         env:
           GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
           GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
-          GATE_CHECKOUT_PATH: _gate-quality-helper-src
+          GATE_CHECKOUT_PATH: _gate-action-src
           GATE_CHECKOUT_SPARSE: |
+            .github/actions/artifact-retention-lint
             scripts/gate_source.py
             scripts/scrub_outbound.py
             scripts/install_result_telemetry.py
@@ -946,12 +938,25 @@ jobs:
           GATE_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          export GITHUB_WORKSPACE="$RUNNER_TEMP"
           bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
           python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
-          cp "$RUNNER_TEMP/_gate-quality-helper-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py" || echo "::warning::GATE-INSTALL-RESULT-DEGRADED reason=helper-copy-failed"
-          cp "$RUNNER_TEMP/_gate-quality-helper-src/scripts/legacy_python_pytest.py" "$RUNNER_TEMP/legacy_python_pytest.py"
-          cp "$RUNNER_TEMP/_gate-quality-helper-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"
+          cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py" || echo "::warning::GATE-INSTALL-RESULT-DEGRADED reason=helper-copy-failed"
+          cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/legacy_python_pytest.py" "$RUNNER_TEMP/legacy_python_pytest.py"
+          cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"
+
+      # gate-hub#2419: block PRs whose upload-artifact steps lack a positive
+      # integer retention-days literal or declare > 7 days without a matching
+      # `# retention:` exemption comment; must run while _gate-action-src is
+      # still present. continue-on-error so a lint failure does not skip the
+      # caller's own quality steps below (quality-entry / tests) — the outcome
+      # still lands in caller-checks-outcome's failed/other_failed loops, so
+      # the PR goes red AND the author sees their test results in the same run.
+      - name: Artifact retention lint
+        id: artifact-retention-lint
+        continue-on-error: true
+        uses: ./_gate-action-src/.github/actions/artifact-retention-lint
+        with:
+          scan-root: ${{ github.workspace }}
 
       - name: Remove gate action source before caller checks
         if: always()
@@ -1562,6 +1567,7 @@ jobs:
           RUN_QUALITY_SIGNAL: ${{ steps.run-quality.outputs.signal }}
           RUN_QUALITY_EXIT_CODE: ${{ steps.run-quality.outputs.exit_code }}
           LINT_FORMAT_OUTCOME: ${{ steps.lint-format.outcome }}
+          RETENTION_LINT_OUTCOME: ${{ steps.artifact-retention-lint.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           RUN_TESTS_OUTCOME: ${{ steps.run-tests.outcome }}
           RUN_TESTS_TERMINATION: ${{ steps.run-tests.outputs.termination }}
@@ -1582,14 +1588,14 @@ jobs:
           echo "preflight_result=$preflight_result" >> "$GITHUB_OUTPUT"
           failed=0
           passed=0
-          for outcome in "$RUN_QUALITY_OUTCOME" "$LINT_FORMAT_OUTCOME" "$INSTALL_OUTCOME" "$RUN_TESTS_OUTCOME"; do
+          for outcome in "$RUN_QUALITY_OUTCOME" "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$INSTALL_OUTCOME" "$RUN_TESTS_OUTCOME"; do
             case "$outcome" in
               failure) failed=1 ;;
               success) passed=1 ;;
             esac
           done
           other_failed=0
-          for outcome in "$LINT_FORMAT_OUTCOME" "$INSTALL_OUTCOME"; do
+          for outcome in "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$INSTALL_OUTCOME"; do
             case "$outcome" in
               failure) other_failed=1 ;;
             esac

@@ -11,7 +11,6 @@ env vars and the $GITHUB_OUTPUT file stubbed.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import stat
@@ -41,26 +40,6 @@ def _step(step_id: str) -> dict:
 
 def _output_map(path: Path) -> dict[str, str]:
     return dict(line.split("=", 1) for line in path.read_text().splitlines() if "=" in line)
-
-
-def _run_preflight_result(tmp_path: Path, **overrides):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    step = next(s for s in _load()["jobs"]["preflight"]["steps"] if s.get("id") == "result")
-    script = tmp_path / "preflight-result.sh"
-    script.write_text(step["run"])
-    (tmp_path / "pr-size-preflight.json").write_text('{"preflight_result":"success"}\n')
-    output = tmp_path / "github-output"
-    env = os.environ.copy()
-    env.update({
-        "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp_path),
-        "SECRET_OUTCOME": "success", "SECRET_STATUS": "success",
-        "SIZE_OUTCOME": "success", "SIZE_STATUS": "success",
-        "RETENTION_OUTCOME": "success", "SECURITY_OUTCOME": "success", "SECURITY_STATUS": "success",
-    })
-    env.update(overrides)
-    completed = subprocess.run(["bash", "-eo", "pipefail", str(script)], env=env, capture_output=True, text=True)
-    assert completed.returncode == 0, completed.stderr
-    return _output_map(output)
 
 
 def _run_step_as_actions(step_id: str, tmp_path: Path, cwd: Path, env_extra=None):
@@ -338,54 +317,62 @@ def test_entry_failure_without_signal_stays_failed(tmp_path):
     assert record["caller_checks"] == "failed"
 
 
-# ── retention moved from quality into preflight (#600 / #603) ───────────
+# ── artifact retention lint feeds caller checks (gate-hub#2419) ───────────
 
 def test_retention_lint_step_is_wired_into_caller_checks():
-    jobs = _load()["jobs"]
-    steps = jobs["preflight"]["steps"]
+    steps = _load()["jobs"]["quality"]["steps"]
     ids = [s.get("id") for s in steps]
     lint_idx = ids.index("artifact-retention-lint")
-    preflight_idx = ids.index("pr-size-preflight")
-    assert preflight_idx < lint_idx < ids.index("result")
+    source_idx = next(
+        i for i, s in enumerate(steps)
+        if s.get("name") == "Checkout gate actions at this workflow's own commit"
+    )
+    remove_idx = next(
+        i for i, s in enumerate(steps)
+        if str(s.get("name", "")).startswith("Remove gate action source before caller checks")
+    )
+    # Must run while _gate-action-src is still present.
+    assert source_idx < lint_idx < remove_idx
     step = steps[lint_idx]
     assert step["uses"] == "./_gate-action-src/.github/actions/artifact-retention-lint"
     assert step["with"]["scan-root"] == "${{ github.workspace }}"
-    result = steps[ids.index("result")]
-    assert result["env"]["RETENTION_OUTCOME"] == "${{ steps.artifact-retention-lint.outcome }}"
-    assert "reason=retention_lint_failed" in result["run"]
-    assert "artifact-retention-lint" not in [s.get("id") for s in jobs["quality"]["steps"]]
+    record = _step("caller-checks-outcome")
+    assert record["env"]["RETENTION_LINT_OUTCOME"] == "${{ steps.artifact-retention-lint.outcome }}"
+    # The outcome must join BOTH the failed loop and the other_failed loop.
+    assert record["run"].count("$RETENTION_LINT_OUTCOME") == 2
 
 
-def test_retention_lint_failure_blocks_preflight_before_quality(tmp_path):
-    # The former quality caller-check failure is now a preflight block; quality
-    # cannot start, and the ledger retains the structured reason.
-    result = _run_preflight_result(tmp_path / "preflight", RETENTION_OUTCOME="failure")
-    assert result["preflight_result"] == "blocked"
-    assert result["preflight_reason"] == "retention_lint_failed"
-    ledger = json.loads(base64.b64decode(result["preflight_json_b64"]))
-    assert ledger["preflight_result"] == "blocked"
-    assert ledger["preflight_reason"] == "retention_lint_failed"
-    assert ledger["size_preflight_result"] == "success"
+def test_retention_lint_failure_forces_caller_checks_failed(tmp_path):
+    record = _run_record(tmp_path / "record", lint_retention_outcome="failure")
+    assert record["caller_checks"] == "failed"
 
 
-def test_quality_signal_classification_remains_independent_of_preflight(tmp_path):
-    # Retention no longer participates in quality signal classification.
+def test_retention_lint_failure_outranks_test_signal(tmp_path):
     cwd = tmp_path / "src"
     _makefile(cwd, _SIGTERM_MAKE_RECIPE)
-    completed, outputs = _run_tests(tmp_path / "tests", cwd)
-    assert completed.returncode != 0
+    completed, outputs = _run_tests(tmp_path / "out", cwd)
     assert outputs["termination"] == "signal_terminated"
-    record = _run_record(tmp_path / "record", tests_outcome="failure", tests_out=outputs)
-    assert record["caller_checks"] == "signal_terminated"
-    assert record["caller_signal"] == "15"
+    record = _run_record(
+        tmp_path / "record", tests_outcome="failure", tests_out=outputs,
+        lint_retention_outcome="failure",
+    )
+    # A retention violation is other_failed: caller_checks must stay failed,
+    # never reclassify a red PR as quality infra.
+    assert record["caller_checks"] == "failed"
 
 
 def test_retention_lint_step_uses_continue_on_error():
-    steps = _load()["jobs"]["preflight"]["steps"]
-    step = next(s for s in steps if s.get("id") == "artifact-retention-lint")
-    assert step.get("continue-on-error") is True
-    result = next(s for s in steps if s.get("id") == "result")
-    assert result["if"] == "always()"
+    # A lint failure must NOT skip the caller's own quality steps (quality
+    # entry / tests): continue-on-error keeps the job flowing while the step
+    # outcome stays "failure". The PR still goes red because the outcome is
+    # referenced in BOTH loops of caller-checks-outcome (failed + other_failed).
+    step = _step("artifact-retention-lint")
+    assert step.get("continue-on-error") is True, (
+        "retention lint failure would skip every later non-always() quality "
+        "step; the author would never see their test results in the same run"
+    )
+    record = _step("caller-checks-outcome")
+    assert record["run"].count("$RETENTION_LINT_OUTCOME") == 2
 
 
 # ── e2e: SIGTERM'd subprocess → GITHUB_OUTPUT bytes → aggregate.py ───────

@@ -1600,6 +1600,9 @@ def test_ledger_resolver_ignores_silo_listing_and_spoofed_prefix_for_input(tmp_p
 def test_preflight_shallow_checkout_and_merge_base_wiring():
     workflow = yaml.safe_load(WORKFLOW.read_text())
     steps = workflow["jobs"]["preflight"]["steps"]
+    assert [s.get("id") for s in steps if s.get("id")] == [
+        "pr-size-preflight", "secret-scan", "security-contract", "result",
+    ]
     checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"]["fetch-depth"] == 1
     size = next(i for i, s in enumerate(steps) if s.get("id") == "pr-size-preflight")
