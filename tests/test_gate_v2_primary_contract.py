@@ -10,6 +10,7 @@ from test_gate_v2_contract import (
     DRAFT_GUARD,
     FORK_GUARD,
     PANEL_DELIVERY_NAME_EXPR,
+    PRIMARY_IF,
     PRIMARY_RESULT_EXPR,
     PRIMARY_RESULT_RAW_EXPR,
     PR_AUTHOR_HUMAN_GUARD,
@@ -58,8 +59,8 @@ def test_classify_skips_converted_to_draft():
 def test_model_jobs_and_review_expected_copies_need_classify_and_match_primary_if():
     raw, _ = _load_workflow()
     primary_if = raw["jobs"]["primary"]["if"]
-    assert primary_if == REVIEW_EXPECTED_IF
-    assert raw["jobs"]["primary"]["needs"] == [CLASSIFY_JOB_ID]
+    assert primary_if == PRIMARY_IF
+    assert raw["jobs"]["primary"]["needs"] == [CLASSIFY_JOB_ID, "preflight"]
     clearance = raw["jobs"]["review_clearance"]
     assert CLASSIFY_JOB_ID in clearance["needs"]
     evaluate = next(s for s in clearance["steps"] if s.get("id") == "clearance")
@@ -78,7 +79,7 @@ def test_model_jobs_and_review_expected_copies_need_classify_and_match_primary_i
         build["with"]["codex-expected"],
     ]
     for copy in copies:
-        assert copy == primary_if
+        assert copy == REVIEW_EXPECTED_IF
     workflow_text = WORKFLOW.read_text(encoding="utf-8")
     assert workflow_text.count(CLASSIFY_GUARD) == 6
     assert "outputs.review_expected == 'true'" not in workflow_text
@@ -88,7 +89,7 @@ def test_aggregate_passes_skip_reason_facts_from_the_review_expected_atoms():
     aggregate = next(s for s in gate["steps"] if s.get("name") == "Aggregate required verdict")
     env = aggregate["env"]
     assert CLASSIFY_JOB_ID in gate["needs"]
-    assert raw["jobs"]["primary"]["if"] == REVIEW_EXPECTED_IF
+    assert raw["jobs"]["primary"]["if"] == PRIMARY_IF
     assert env["REVIEW_EXPECTED"] == REVIEW_EXPECTED_IF
     assert env["IS_DRAFT"] == "${{ github.event.pull_request.draft }}"
     assert env["IS_FORK"] == "${{ github.event.pull_request.head.repo.full_name != github.repository }}"
@@ -126,7 +127,7 @@ def test_gate_job_id_is_literally_gate_and_runs_always():
     assert str(gate_job.get("if", "")) == "${{ always() && (github.event_name != 'pull_request' || github.event.action != 'converted_to_draft') }}"
     needs = gate_job.get("needs")
     assert set(needs if isinstance(needs, list) else [needs]) == {
-        "quality", "primary", "classify_pr_paths", "reply_arbiter_enforce",
+        "quality", "preflight", "primary", "classify_pr_paths", "reply_arbiter_enforce",
     }
 def test_gate_and_notify_runs_on_use_the_same_guarded_control_plane_route():
     raw, _ = _load_workflow()
@@ -364,8 +365,8 @@ def test_gate_job_review_expected_matches_primary_jobs_own_condition():
 
     aggregate_step = next(s for s in raw["jobs"]["gate"]["steps"] if s.get("name") == "Aggregate required verdict")
     review_expected = str(aggregate_step["env"]["REVIEW_EXPECTED"])
-    assert review_expected == primary_if, (
-        "gate job's REVIEW_EXPECTED must be byte-for-byte identical to primary job's `if:`\n"
+    assert review_expected == REVIEW_EXPECTED_IF, (
+        "gate job's REVIEW_EXPECTED must remain the model-review predicate independent of preflight\n"
         f"primary if:        {primary_if!r}\n"
         f"REVIEW_EXPECTED:   {review_expected!r}"
     )
@@ -494,7 +495,7 @@ def test_primary_job_if_gates_draft_fork_and_runner():
     assert FORK_GUARD in primary_if
     assert RUNNER_GUARD in primary_if
     assert CLASSIFY_GUARD in primary_if
-    assert primary_if == REVIEW_EXPECTED_IF
+    assert primary_if == PRIMARY_IF
 def test_pr_author_source_guards_review_and_reaches_aggregator_as_json():
     raw, _ = _load_workflow()
     assert PR_AUTHOR_HUMAN_GUARD in str(raw["jobs"]["quality"]["runs-on"])

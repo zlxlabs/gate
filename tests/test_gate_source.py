@@ -1484,8 +1484,8 @@ def test_disposition_shares_the_gate_v2_declaration_scripts(source_host):
 
 
 def test_every_workflow_bootstrap_shares_the_one_script():
-    # gate-v2: 8 个既有调用点 + 实权放行 + review_clearance。
-    for path, expected in ((WORKFLOW, 10), (DISPOSITION_WORKFLOW, 1)):
+    # gate-v2: 既有调用点 + 实权放行 + review_clearance + 独立 preflight。
+    for path, expected in ((WORKFLOW, 11), (DISPOSITION_WORKFLOW, 1)):
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         runs = [
             step["run"] for job in raw["jobs"].values()

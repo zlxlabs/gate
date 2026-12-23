@@ -1,0 +1,29 @@
+name: Centralized Git-blob secret scan
+description: Scan PR Git blobs using only trusted default-branch suppressions.
+inputs:
+  base-sha:
+    description: Trusted pull-request base commit.
+    required: true
+outputs:
+  preflight-result:
+    description: success, blocked, or unavailable.
+    value: ${{ steps.scan.outputs.preflight-result }}
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      env:
+        BASE_SHA: ${{ inputs.base-sha }}
+      run: |
+        set +e
+        python3 "$GITHUB_ACTION_PATH/scan_secrets.py" --base-sha "$BASE_SHA"
+        rc=$?
+        set -e
+        case "$rc" in
+          0) result=success ;;
+          1) result=blocked ;;
+          *) result=unavailable ;;
+        esac
+        echo "preflight-result=$result" >> "$GITHUB_OUTPUT"
+        [ "$result" != unavailable ]

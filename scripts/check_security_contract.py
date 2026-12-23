@@ -62,9 +62,12 @@ def check() -> None:
 def main() -> int:
     try:
         check()
-    except (InvalidContract, subprocess.CalledProcessError, OSError):
+    except InvalidContract:
         print("security_contract_invalid", file=sys.stderr)
         return 1
+    except (subprocess.CalledProcessError, OSError):
+        print("security_contract_unavailable", file=sys.stderr)
+        return 2
     print("security_contract_valid")
     return 0
 
