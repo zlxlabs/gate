@@ -39,13 +39,19 @@ def repo(tmp_path, monkeypatch):
 def test_export_uses_regular_git_blobs_and_disables_inline_allowlist(repo, tmp_path):
     path, base = repo
     (path / "ordinary.txt").write_text("token # pragma: allowlist secret\n", encoding="utf-8")
+    (path / ".secrets.baseline").write_text(
+        json.dumps({"results": {"ordinary.txt": [{"type": "Token", "hashed_" + "secret": "a" * 40}]}}) + "\n",
+        encoding="utf-8",
+    )
     os.symlink("/etc/passwd", path / "escape")
     (path / "directory").mkdir()
     (path / "directory" / "nested.txt").write_text("nested", encoding="utf-8")
+    (path / "directory" / ".secrets.baseline").write_text("nested baseline must still be scanned", encoding="utf-8")
     _git(path, "add", "-A")
     exported, patterns = scanner.export_blobs(base, tmp_path / "out")
     assert patterns == ()
-    assert set(exported) == {"ordinary.txt", "directory/nested.txt"}
+    assert set(exported) == {"ordinary.txt", "directory/nested.txt", "directory/.secrets.baseline"}
+    assert not (tmp_path / "out/.secrets.baseline").exists()
     assert (tmp_path / "out/ordinary.txt").read_bytes() == b"token \n"
     assert not (tmp_path / "out/escape").exists()
 

@@ -82,7 +82,7 @@ def export_blobs(base_sha: str, destination: Path) -> tuple[list[str], tuple[str
         if stage != b"0" or mode not in REGULAR_MODES:
             continue
         path = _safe_relative(raw_path)
-        if _excluded(path, patterns):
+        if path == ".secrets.baseline" or _excluded(path, patterns):
             continue
         target = destination.joinpath(*PurePosixPath(path).parts)
         target.parent.mkdir(parents=True, exist_ok=True)
