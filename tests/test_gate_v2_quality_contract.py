@@ -92,7 +92,8 @@ def test_quality_removes_gate_sources_before_any_caller_check():
     assert names.index(source_checkout["name"]) < preflight_index < cleanup_index < first_caller_check
     # gate-hub#2419: retention lint runs while _gate-action-src is present.
     assert preflight_index < names.index("Artifact retention lint") < cleanup_index
-    assert cleanup_index == names.index("Artifact retention lint") + 1
+    assert names.index("Artifact retention lint") < names.index("Docs reference guard") < cleanup_index
+    assert cleanup_index == names.index("Docs reference guard") + 1
     assert names[cleanup_index + 1] == "Checkout review-ledger consumer source at this workflow's own commit"
     assert names[cleanup_index + 2:cleanup_index + 4] == ["Start entry install-result telemetry", "Run scripts/gate-quality"]
     assert stale_cleanup["if"] == "always()"

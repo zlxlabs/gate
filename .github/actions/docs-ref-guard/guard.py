@@ -7,7 +7,6 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
 
-LINK = re.compile(r'\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+["\'][^)]*["\'])?\s*\)')
 REFERENCE = re.compile(r'^\s*\[[^\]]+\]:\s*(?:<([^>]+)>|([^\s]+))', re.MULTILINE)
 INLINE_CODE = re.compile(r'(`+).*?\1')
 EXCLUDED = tuple(f'docs/{name}/' for name in (
@@ -17,13 +16,16 @@ EXCLUDED = tuple(f'docs/{name}/' for name in (
 
 def live(path):
     p = PurePosixPath(path)
-    if path.startswith(EXCLUDED) or path.startswith('tests/fixtures/'):
+    if path.startswith(EXCLUDED) or path.startswith(('tests/fixtures/', 'retro/')):
         return False
-    return (p.name == 'README.md' or
-            len(p.parts) == 1 and (p.name in ('AGENTS.md', 'CLAUDE.md') or
-            p.name.startswith('README') and p.suffix == '.md')) or (
-            len(p.parts) >= 3 and p.parts[:2] in (('docs', 'guides'), ('docs', 'runbooks'))
-            and p.suffix == '.md')
+    if p.name == 'CHANGELOG.md':
+        return False
+    if p.suffix == '.md' and (p.name.startswith('README') or p.name in ('AGENTS.md', 'CLAUDE.md')):
+        return True
+    if len(p.parts) == 1 and p.name == 'CONTRIBUTING.md':
+        return True
+    return p.suffix == '.md' and (len(p.parts) == 2 and p.parts[0] == 'docs' or
+        len(p.parts) >= 3 and p.parts[:2] in (('docs', 'guides'), ('docs', 'runbooks')))
 
 
 def target(doc, raw):
@@ -37,8 +39,45 @@ def target(doc, raw):
 
 
 def links(text):
-    return [m.group(1) or m.group(2) for pattern in (LINK, REFERENCE)
-            for m in pattern.finditer(text)]
+    result = [m.group(1) or m.group(2) for m in REFERENCE.finditer(text)]
+    # Track nested link text and balanced destination parentheses, respecting escapes.
+    for start, char in enumerate(text):
+        if char != '[' or start and text[start - 1] == '\\':
+            continue
+        depth, i = 1, start + 1
+        while i < len(text) and depth:
+            if text[i] == '\\':
+                i += 2
+                continue
+            depth += (text[i] == '[') - (text[i] == ']')
+            i += 1
+        if depth or i >= len(text) or text[i] != '(':
+            continue
+        i += 1
+        while i < len(text) and text[i] in ' \t':
+            i += 1
+        if i < len(text) and text[i] == '<':
+            end = text.find('>', i + 1)
+            if end != -1 and re.match(r'''\s*(?:["'][^\n]*["']\s*)?\)''', text[end + 1:]):
+                result.append(text[i + 1:end])
+            continue
+        begin, depth = i, 0
+        while i < len(text):
+            if text[i] == '\\' and i + 1 < len(text):
+                i += 2
+                continue
+            if text[i] == '(':
+                depth += 1
+            elif text[i] == ')':
+                if not depth:
+                    break
+                depth -= 1
+            elif text[i].isspace() and not depth:
+                break
+            i += 1
+        if i > begin and not depth and re.match(r'''\s*(?:["'][^\n]*["']\s*)?\)''', text[i:]):
+            result.append(text[begin:i])
+    return result
 
 
 def git(*args):
@@ -46,10 +85,15 @@ def git(*args):
 
 
 def main(base, head):
-    for ref in (base, head):
-        if not ref:
-            raise ValueError('base-sha and head-sha are required')
-        git('cat-file', '-e', ref + '^{commit}')
+    if not base or not head:
+        raise ValueError('base-sha and head-sha are required')
+    probe = subprocess.run(['git', 'merge-base', base, head], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if probe.returncode and 'origin' in git('remote').decode().splitlines():
+        for ref in (base, head):
+            git('fetch', '--no-tags', '--depth=50', 'origin', ref)
+        probe = subprocess.run(['git', 'merge-base', base, head], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if probe.returncode and git('rev-parse', '--is-shallow-repository').strip() == b'true':
+            git('fetch', '--no-tags', '--unshallow', 'origin')
     base = git('merge-base', base, head).decode().strip()
     fields = git('diff', '--name-status', '-z', '-M', base, head).decode().split('\0')
     deleted, changed = [], []
@@ -82,6 +126,7 @@ def main(base, head):
         fence = None
         code_lines = set()
         for number, text in enumerate(Path(name).read_text(encoding='utf-8').splitlines(), 1):
+            text = re.sub(r'^(?:\s{0,3}>[ \t]?)+', '', text)
             marker = re.match(r'^\s{0,3}(`{3,}|~{3,})', text)
             if fence:
                 code_lines.add(number)

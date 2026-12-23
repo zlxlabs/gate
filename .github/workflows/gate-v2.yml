@@ -658,7 +658,7 @@ jobs:
           GATE_GITHUB_TOKEN: ${{ github.token }}
         run: bash -euo pipefail -c "$GATE_CHECKOUT_MIRROR_SCRIPT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 1 }
       - name: Record network bytes after checkout (quality-1)
         if: always()
         env:
@@ -1453,14 +1453,14 @@ jobs:
           echo "preflight_result=$preflight_result" >> "$GITHUB_OUTPUT"
           failed=0
           passed=0
-          for outcome in "$RUN_QUALITY_OUTCOME" "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$DOCS_REF_GUARD_OUTCOME" "$INSTALL_OUTCOME" "$RUN_TESTS_OUTCOME"; do
+          for outcome in "$RUN_QUALITY_OUTCOME" "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "${DOCS_REF_GUARD_OUTCOME:-}" "$INSTALL_OUTCOME" "$RUN_TESTS_OUTCOME"; do
             case "$outcome" in
               failure) failed=1 ;;
               success) passed=1 ;;
             esac
           done
           other_failed=0
-          for outcome in "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$DOCS_REF_GUARD_OUTCOME" "$INSTALL_OUTCOME"; do
+          for outcome in "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "${DOCS_REF_GUARD_OUTCOME:-}" "$INSTALL_OUTCOME"; do
             case "$outcome" in
               failure) other_failed=1 ;;
             esac
