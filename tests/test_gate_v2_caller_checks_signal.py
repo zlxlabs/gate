@@ -338,7 +338,7 @@ def test_entry_failure_without_signal_stays_failed(tmp_path):
     assert record["caller_checks"] == "failed"
 
 
-# ── artifact retention lint feeds caller checks (gate-hub#2419) ───────────
+# ── retention moved from quality into preflight (#600 / #603) ───────────
 
 def test_retention_lint_step_is_wired_into_caller_checks():
     jobs = _load()["jobs"]
@@ -356,7 +356,9 @@ def test_retention_lint_step_is_wired_into_caller_checks():
     assert "artifact-retention-lint" not in [s.get("id") for s in jobs["quality"]["steps"]]
 
 
-def test_retention_lint_failure_forces_caller_checks_failed(tmp_path):
+def test_retention_lint_failure_blocks_preflight_before_quality(tmp_path):
+    # The former quality caller-check failure is now a preflight block; quality
+    # cannot start, and the ledger retains the structured reason.
     result = _run_preflight_result(tmp_path / "preflight", RETENTION_OUTCOME="failure")
     assert result["preflight_result"] == "blocked"
     assert result["preflight_reason"] == "retention_lint_failed"
@@ -366,11 +368,16 @@ def test_retention_lint_failure_forces_caller_checks_failed(tmp_path):
     assert ledger["size_preflight_result"] == "success"
 
 
-def test_retention_lint_failure_outranks_test_signal(tmp_path):
-    # Retention is a deterministic platform block and no longer depends on quality's signal classification.
-    result = _run_preflight_result(tmp_path / "preflight", RETENTION_OUTCOME="failure")
-    assert result["preflight_result"] == "blocked"
-    assert result["preflight_reason"] == "retention_lint_failed"
+def test_quality_signal_classification_remains_independent_of_preflight(tmp_path):
+    # Retention no longer participates in quality signal classification.
+    cwd = tmp_path / "src"
+    _makefile(cwd, _SIGTERM_MAKE_RECIPE)
+    completed, outputs = _run_tests(tmp_path / "tests", cwd)
+    assert completed.returncode != 0
+    assert outputs["termination"] == "signal_terminated"
+    record = _run_record(tmp_path / "record", tests_outcome="failure", tests_out=outputs)
+    assert record["caller_checks"] == "signal_terminated"
+    assert record["caller_signal"] == "15"
 
 
 def test_retention_lint_step_uses_continue_on_error():

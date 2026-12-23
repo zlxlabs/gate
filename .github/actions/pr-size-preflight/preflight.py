@@ -467,7 +467,7 @@ def _append_action_outputs(result: dict[str, Any], path: str) -> None:
     with open(path, "a", encoding="utf-8") as output:
         output.write(f"reviewable-lines={result['reviewable_lines'] if result['reviewable_lines'] is not None else ''}\n")
         output.write(f"preflight-result={result['preflight_result']}\n")
-        output.write(f"merge-base-sha={result['merge_base_sha'] or ''}\n")
+        output.write(f"merge-base-sha={result.get('merge_base_sha') or ''}\n")
         output.write(
             "excluded-files="
             + json.dumps(result["excluded_files"], ensure_ascii=True, separators=(",", ":"))

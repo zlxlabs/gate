@@ -253,7 +253,7 @@ def _assert_timeout_outputs_match_http_503(preflight, caller, mode):
     control_rc, control_file, control_outputs, control_summary = preflight("http503", "503")
     result, control = json.loads(file.read_bytes()), json.loads(control_file.read_bytes())
     assert rc == control_rc == 1
-    assert outputs.read_bytes() == control_outputs.read_bytes() == b"reviewable-lines=\npreflight-result=unavailable\nexcluded-files=[]\n"
+    assert outputs.read_bytes() == control_outputs.read_bytes() == b"reviewable-lines=\npreflight-result=unavailable\nmerge-base-sha=\nexcluded-files=[]\n"
     assert summary.read_bytes() == control_summary.read_bytes() and b"Status: `unavailable`" in summary.read_bytes()
     assert result["base_sha"] == caller[1] and result["head_sha"] == caller[2]
     assert result["reviewable"] is False and result["reviewable_lines"] is None
