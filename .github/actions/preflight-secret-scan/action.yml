@@ -26,4 +26,4 @@ runs:
           *) result=unavailable ;;
         esac
         echo "preflight-result=$result" >> "$GITHUB_OUTPUT"
-        [ "$result" != unavailable ]
+        [ "$result" = success ]

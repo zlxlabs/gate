@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish declared_only for the enforcing advisor from trusted base-branch rules."""
 import base64
+import importlib
 import json
 import os
 import subprocess
@@ -17,7 +18,7 @@ def gh_json(endpoint):
 
 def classify(hub_dir):
     sys.path.insert(0, str(Path(hub_dir) / "scripts"))
-    from review.risk_classification import classify_human_required
+    classify_human_required = importlib.import_module("review.risk_classification").classify_human_required
 
     repository = os.environ["REPOSITORY"]
     pr_number = os.environ["PR_NUMBER"]

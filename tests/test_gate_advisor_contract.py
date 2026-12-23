@@ -44,8 +44,7 @@ def _jobs():
 
 def _advisor_classify_step():
     job = _jobs()["classify_pr_paths"]
-    step = next(step for step in job["steps"] if step.get("id") == "classify-declared")
-    return {**step, "run": "python3 scripts/classify_advisor_paths.py"}
+    return next(step for step in job["steps"] if step.get("id") == "classify-declared")
 
 
 def _advisor_step():
@@ -238,6 +237,9 @@ def _run_step(step, tmp_path, *, extra_env, summary, output=None, bin_dir=None,
 def _run_classify(tmp_path, mode, rule_hits="[]"):
     _make_hub(tmp_path / "hub", classifier_mode=mode, rule_hits=rule_hits)
     bin_dir = _make_gh(tmp_path / "bin")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    (work_dir / "_gate-classify-src").symlink_to(REPO_ROOT)
     summary = tmp_path / "summary.md"
     output = tmp_path / "output.txt"
     proc = _run_step(
@@ -249,7 +251,7 @@ def _run_classify(tmp_path, mode, rule_hits="[]"):
             "BASE_SHA": "b" * 40, "HEAD_SHA": HEAD_SHA,
             "GH_TOKEN": "stub-token",
         },
-        summary=summary, output=output, bin_dir=bin_dir,
+        summary=summary, output=output, bin_dir=bin_dir, cwd=work_dir,
     )
     return (
         proc,

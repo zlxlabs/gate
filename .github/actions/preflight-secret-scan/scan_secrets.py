@@ -16,6 +16,7 @@ from pathlib import Path, PurePosixPath
 
 INLINE_ALLOWLIST = re.compile(rb"#\s*pragma:\s*allowlist\s*secret")
 REGULAR_MODES = {b"100644", b"100755"}
+EXPECTED_DETECTOR_VERSION = "1.5.0"
 
 
 class ScanUnavailable(RuntimeError):
@@ -95,13 +96,32 @@ def export_blobs(base_sha: str, destination: Path) -> tuple[list[str], tuple[str
     return exported, patterns
 
 
+def _verify_detector_version(binary: str) -> None:
+    try:
+        completed = subprocess.run(
+            [binary, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            check=False, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ScanUnavailable("detect-secrets version check failed") from exc
+    if completed.returncode != 0:
+        raise ScanUnavailable("detect-secrets version check failed")
+    version = completed.stdout.decode("utf-8", errors="replace").strip()
+    if version != EXPECTED_DETECTOR_VERSION:
+        raise ScanUnavailable("detect-secrets version mismatch")
+
+
 def _detector_command() -> list[str]:
     installed = Path("/opt/gate-hub/preflight-venv/bin/detect-secrets")
     if installed.is_file() and os.access(installed, os.X_OK):
-        return [str(installed)]
-    if shutil.which("uvx") is None:
-        raise ScanUnavailable("detect-secrets unavailable")
-    return ["uvx", "--python", "3.12", "--from", "detect-secrets==1.5.0", "detect-secrets"]
+        binary = str(installed)
+    else:
+        found = shutil.which("detect-secrets")
+        if not found:
+            raise ScanUnavailable("detect-secrets unavailable")
+        binary = found
+    _verify_detector_version(binary)
+    return [binary]
 
 
 def _run_detector(root: Path) -> dict:
@@ -162,15 +182,22 @@ def _write_added_lines(root: Path, base_sha: str, paths: list[str], patterns: tu
             if _excluded(path, patterns):
                 continue
             completed = subprocess.run(
-                ["git", "diff", "--unified=0", "--no-color", base_sha, "--", path],
+                ["git", "diff", "--text", "--unified=0", "--no-color", base_sha, "--", path],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
             )
             if completed.returncode not in (0, 1):
                 raise ScanUnavailable("added-line diff unavailable")
-            for line in completed.stdout.splitlines(keepends=True):
-                if line.startswith(b"+") and not line.startswith(b"+++"):
-                    additions.extend(INLINE_ALLOWLIST.sub(b"", line[1:]))
-        (root / "diff-added-lines").write_bytes(additions)
+            in_hunk = False
+            for line in completed.stdout.split(b"\n"):
+                if line.startswith(b"diff --git "):
+                    in_hunk = False
+                elif line.startswith(b"@@ "):
+                    in_hunk = True
+                elif in_hunk and line.startswith(b"+"):
+                    cleaned = INLINE_ALLOWLIST.sub(b"", line[1:]).replace(b"\x00", b"\n").replace(b"\r", b"\n")
+                    additions.extend(cleaned.decode("utf-8", errors="replace").encode("utf-8"))
+                    additions.extend(b"\n")
+        (root / "diff-added-lines.txt").write_bytes(additions)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ScanUnavailable("added-line diff unavailable") from exc
 

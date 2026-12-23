@@ -639,9 +639,41 @@ jobs:
         run: |
           printf '%s\n' 'preflight_result=unavailable' 'preflight_reason=infra_unavailable' 'preflight_json_b64=' >> "$GITHUB_OUTPUT"
         id: defaults
+      - name: Record network bytes before checkout (preflight-1)
+        env:
+          GATE_CHECKOUT_CONTEXT: workflow=gate-v2 job=preflight step=preflight-1 repo=${{ github.repository }}
+          GATE_CHECKOUT_SEQUENCE: "1"
+          NET_SYSFS_ROOT: ${{ vars.NET_SYSFS_ROOT }}
+        run: |
+          set +e
+          root=${NET_SYSFS_ROOT:-/sys/class/net}; total=0
+          [ -r "$root" ] || total=unavailable
+          for path in "$root"/*; do [ -d "$path" ] || continue; [ "${path##*/}" = lo ] && continue; value=$(cat "$path/statistics/rx_bytes" 2>/dev/null); case "$value" in ''|*[!0-9]*) total=unavailable; break;; esac; [ "$total" = unavailable ] || total=$((total + 10#$value)); done
+          printf 'GATE_CHECKOUT_RX_BYTES_%s=%s\n' "$GATE_CHECKOUT_SEQUENCE" "$total" >> "$GITHUB_ENV"
+          exit 0
+      - name: Prime checkout from host Git mirror
+        env:
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: bash -euo pipefail -c "$GATE_CHECKOUT_MIRROR_SCRIPT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      - name: Record network bytes after checkout (preflight-1)
+        if: always()
+        env:
+          GATE_CHECKOUT_CONTEXT: workflow=gate-v2 job=preflight step=preflight-1 repo=${{ github.repository }}
+          GATE_CHECKOUT_SEQUENCE: "1"
+          NET_SYSFS_ROOT: ${{ vars.NET_SYSFS_ROOT }}
+        run: |
+          set +e
+          root=${NET_SYSFS_ROOT:-/sys/class/net}; total=0
+          [ -r "$root" ] || total=unavailable
+          for path in "$root"/*; do [ -d "$path" ] || continue; [ "${path##*/}" = lo ] && continue; value=$(cat "$path/statistics/rx_bytes" 2>/dev/null); case "$value" in ''|*[!0-9]*) total=unavailable; break;; esac; [ "$total" = unavailable ] || total=$((total + 10#$value)); done
+          variable=GATE_CHECKOUT_RX_BYTES_${GATE_CHECKOUT_SEQUENCE}; before=$(printenv "$variable" 2>/dev/null)
+          case "$before" in ''|unavailable) total=unavailable;; *) [ "$total" = unavailable ] || total=$((total - 10#$before));; esac
+          printf 'GATE-CHECKOUT-BYTES-V1 %s rx_bytes=%s\n' "$GATE_CHECKOUT_CONTEXT" "$total"
+          [ ! -d "$GITHUB_WORKSPACE/.git" ] || git -C "$GITHUB_WORKSPACE" update-ref -d refs/internal/gate-checkout-target >/dev/null 2>&1
+          exit 0
       - name: Checkout gate preflight actions at this workflow's own commit
         env:
           GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
@@ -653,11 +685,19 @@ jobs:
             .github/actions/artifact-retention-lint
             scripts/check_security_contract.py
             scripts/gate_source.py
+            scripts/scrub_outbound.py
           GATE_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
           python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
+      - name: Install pinned detect-secrets on hosted runner
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/preflight-venv"
+          "$RUNNER_TEMP/preflight-venv/bin/pip" install --quiet --no-input "detect-secrets==1.5.0"
+          echo "$RUNNER_TEMP/preflight-venv/bin" >> "$GITHUB_PATH"
       - name: Centralized secret scan
         id: secret-scan
         continue-on-error: true

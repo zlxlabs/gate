@@ -51,7 +51,18 @@ def test_quality_preflight_checks_out_the_reusable_workflow_source():
     raw, _ = _load_workflow()
     steps = raw["jobs"]["preflight"]["steps"]
     checkout = next(step for step in steps if step.get("name") == "Checkout gate preflight actions at this workflow's own commit")
-    assert_workflow_sha_checkout(checkout, path="_gate-action-src")
+    assert_workflow_sha_checkout(
+        checkout,
+        path="_gate-action-src",
+        sparse=[
+            ".github/actions/preflight-secret-scan",
+            ".github/actions/pr-size-preflight",
+            ".github/actions/artifact-retention-lint",
+            "scripts/check_security_contract.py",
+            "scripts/gate_source.py",
+            "scripts/scrub_outbound.py",
+        ],
+    )
     names = [step.get("name") for step in steps]
     assert names.index(checkout["name"]) < names.index("PR size preflight")
 def test_quality_removes_gate_sources_before_any_caller_check():

@@ -99,7 +99,7 @@ def test_no_baseline_scans_only_added_lines(repo, monkeypatch, tmp_path):
     seen = {}
 
     def results(root):
-        seen["payload"] = (root / "diff-added-lines").read_bytes()
+        seen["payload"] = (root / "diff-added-lines.txt").read_bytes()
         return {}
 
     monkeypatch.setattr(scanner, "_run_detector", results)
@@ -139,3 +139,44 @@ def test_detector_failure_is_generic(repo, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "secret-value" not in captured.out + captured.err
     assert "result=unavailable" in captured.err
+
+
+def test_no_baseline_keeps_plus_prefixed_and_binary_added_lines(repo, monkeypatch, tmp_path):
+    path, base = repo
+    scan_root = tmp_path / "scan-root"
+    scan_root.mkdir()
+    (path / "ordinary.txt").write_text("old line\n++plus-prefixed-token\n", encoding="utf-8")
+    (path / "blob.bin").write_bytes(b"\x00header\xff\rcr-hidden-secret\nbinary-secret-line\n")
+    _git(path, "add", "-A")
+    seen = {}
+
+    def results(root):
+        seen["payload"] = (root / "diff-added-lines.txt").read_bytes()
+        return {}
+
+    monkeypatch.setattr(scanner, "_run_detector", results)
+    assert scanner.new_finding_count(base, scan_root, ["ordinary.txt", "blob.bin"], ()) == 0
+    assert b"\x00" not in seen["payload"]
+    assert b"\r" not in seen["payload"]
+    seen["payload"].decode("utf-8")
+    assert b"++plus-prefixed-token\n" in seen["payload"]
+    assert b"cr-hidden-secret\n" in seen["payload"]
+    assert b"binary-secret-line\n" in seen["payload"]
+
+
+def test_action_exits_nonzero_on_blocked_so_preflight_classifies_blocked():
+    action_text = (MODULE_PATH.parent / "action.yml").read_text(encoding="utf-8")
+    assert '[ "$result" = success ]' in action_text
+
+
+def test_detector_command_enforces_pinned_version(tmp_path, monkeypatch):
+    fake_bin = tmp_path / "detect-secrets"
+    fake_bin.write_text("#!/bin/sh\necho 1.4.0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.setattr(scanner, "Path", lambda _p: tmp_path / "missing")
+    monkeypatch.setattr(scanner.shutil, "which", lambda _name: str(fake_bin))
+    with pytest.raises(scanner.ScanUnavailable, match="version mismatch"):
+        scanner._detector_command()
+
+    fake_bin.write_text("#!/bin/sh\necho 1.5.0\n", encoding="utf-8")
+    assert scanner._detector_command() == [str(fake_bin)]
