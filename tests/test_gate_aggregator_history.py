@@ -835,15 +835,22 @@ def test_clean_pass_drops_unavailable_history_round(tmp_path, monkeypatch):
     audit_path = audit_dir / "primary-review-audit.json"
     audit_path.write_text(json.dumps(audit), encoding="utf-8")
     previous = tmp_path / "previous.json"
-    previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": 10}))
+    previous.write_text(json.dumps({"available": False, "detail": "silo-ledger-latest-absent"}))
     unavailable = json.loads(_canary_terminal_bytes("unavailable", run_id=11))
+    unavailable["run_attempt"] = 2
+    unavailable["convergence_shadow"] = {"eligible_this_round": True, "history_status": "available", "terminal_decision": "collecting", "eligible_rounds": 1, "limit": 5}
     history_row = AGG._terminal_row(
         unavailable, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
+    assert history_row["_eligible_primary_round"] is False
+    first = json.loads(_canary_terminal_bytes("fail", run_id=11))
+    first.update(run_attempt=1, classification="ci_failure", reason_code="preflight_failed")
+    first_row = AGG._terminal_row(first, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42)
+    assert first_row["_eligible_primary_round"] is False
     identity = AGG.Identity(_CANARY_REPO_ID, audit["head_sha"], 12, 1, 42)
     monkeypatch.setattr(
         AGG, "_load_pr_convergence_history",
-        lambda **_: ("available", (10, 11), AGG.HistoryLoad(rows=[history_row])),
+        lambda **_: ("available", (), AGG.HistoryLoad(rows=[first_row, history_row])),
     )
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     assert AGG.main([
