@@ -77,6 +77,8 @@ ENTRY_FILES = {
     # quality 槽：仅调 git，无网络取包。
     ".github/actions/pr-size-preflight/preflight.py": "quality 槽 preflight 本体",
     ".github/actions/pr-size-preflight/action.yml": "quality 槽 preflight 包装器",
+    ".github/actions/preflight-secret-scan/action.yml": "preflight 槽增量密钥扫描包装器（只调同目录 scan_secrets.py，无运行期装包）",
+    ".github/actions/preflight-secret-scan/scan_secrets.py": "preflight 槽增量密钥扫描本体（标准库，外部调固定版本 detect-secrets）",
     # quality 槽：caller 仓 upload-artifact 寿命 lint（gate-hub#2419），
     # 仅纯标准库文本扫描，无网络、无取包。
     ".github/actions/artifact-retention-lint/lint_retention.py": "quality 槽 retention lint 本体（纯标准库文本状态机）",
@@ -105,6 +107,8 @@ ENTRY_FILES = {
     "scripts/legacy_python_pytest.py": "quality 槽 legacy Python 调用方 pytest 执行助手（纯标准库，不负责门禁运行时依赖安装）",
     # quality/primary 入口判定（review-expected 分类）。
     "scripts/classify_pr_reviewable_paths.py": "quality/primary 入口分类",
+    "scripts/check_security_contract.py": "preflight 槽安全契约校验（只读 git index，标准库）",
+    "scripts/classify_advisor_paths.py": "preflight 槽 advisor 路径分类（标准库，动态加载 gate-hub 分类器）",
     # 本仓 CI 入口：同属“运行期装包计费”相邻面，纳入防漂移。
     "scripts/check_pinned_uses.py": "本仓 CI pin 检查",
     "scripts/red_on_base_result.py": "red-on-base result 槽：合成 artifact JSON，纯标准库",

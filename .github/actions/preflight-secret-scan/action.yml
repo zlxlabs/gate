@@ -1,0 +1,40 @@
+name: Incremental Git-blob secret scan
+description: Scan changed committed blobs using trusted exclusions.
+inputs:
+  base-sha:
+    description: Trusted base commit
+    required: true
+  head-sha:
+    description: Pull request head commit
+    required: true
+  merge-base-sha:
+    description: Optional merge base
+    required: false
+    default: ""
+outputs:
+  preflight-result:
+    description: success, blocked, or unavailable
+    value: ${{ steps.scan.outputs.preflight-result }}
+runs:
+  using: composite
+  steps:
+    - id: scan
+      shell: bash
+      env:
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        MERGE_BASE_SHA: ${{ inputs.merge-base-sha }}
+      run: |
+        args=(--base-sha "$BASE_SHA" --head-sha "$HEAD_SHA")
+        if [[ -n "$MERGE_BASE_SHA" ]]; then args+=(--merge-base-sha "$MERGE_BASE_SHA"); fi
+        set +e
+        python3 "$GITHUB_ACTION_PATH/scan_secrets.py" "${args[@]}"
+        rc=$?
+        set -e
+        case "$rc" in
+          0) result=success ;;
+          1) result=blocked ;;
+          *) result=unavailable ;;
+        esac
+        echo "preflight-result=$result" >> "$GITHUB_OUTPUT"
+        [ "$result" = success ]
