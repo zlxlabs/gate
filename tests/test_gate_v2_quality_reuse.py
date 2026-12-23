@@ -110,7 +110,7 @@ def test_receipt_uses_trusted_workflow_source_and_upload_fails_open():
     checkout = next(step for step in quality["steps"] if step.get("name") == "Checkout gate actions at this workflow's own commit")
     sparse = checkout["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
     assert "scripts/quality_reuse.py" in [path.strip() for path in sparse]
-    assert 'cp "$RUNNER_TEMP/_gate-quality-helper-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"' in checkout["run"]
+    assert 'cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"' in checkout["run"]
 
     build = next(step for step in quality["steps"] if step.get("id") == "build-quality-reuse-receipt")
     assert build["if"] == (
