@@ -20,10 +20,7 @@ QUALITY_CALLER_CHECKS = (
     f"${{{{ {REUSE_GATE} && needs.classify_pr_paths.outputs.reuse_caller_checks "
     "|| needs.quality.outputs.caller_checks }}"
 )
-QUALITY_PREFLIGHT_RESULT = (
-    f"${{{{ {REUSE_GATE} && needs.classify_pr_paths.outputs.reuse_preflight_result "
-    "|| needs.quality.outputs.preflight_result }}"
-)
+QUALITY_PREFLIGHT_RESULT = "${{ needs.preflight.outputs.preflight_result }}"
 
 
 def _workflow() -> dict:
@@ -77,9 +74,10 @@ def test_classify_lookup_is_ready_same_repo_only_and_fail_closed():
 def test_quality_skip_and_all_aggregator_consumers_translate_reused_evidence():
     jobs = _workflow()["jobs"]
     quality = jobs["quality"]
-    assert quality["needs"] == ["classify_pr_paths", "primary", "review_clearance"]
+    assert quality["needs"] == ["classify_pr_paths", "preflight", "primary", "review_clearance"]
     assert quality["if"] == (
-        "${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') "
+        "${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' "
+        "&& !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') "
         "&& !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' "
         "&& needs.classify_pr_paths.outputs.quality_reusable == 'true') "
         "&& (needs.primary.result == 'success' || needs.primary.result == 'skipped' "
@@ -112,7 +110,7 @@ def test_receipt_uses_trusted_workflow_source_and_upload_fails_open():
     checkout = next(step for step in quality["steps"] if step.get("name") == "Checkout gate actions at this workflow's own commit")
     sparse = checkout["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
     assert "scripts/quality_reuse.py" in [path.strip() for path in sparse]
-    assert 'cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"' in checkout["run"]
+    assert 'cp "$RUNNER_TEMP/_gate-quality-helper-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"' in checkout["run"]
 
     build = next(step for step in quality["steps"] if step.get("id") == "build-quality-reuse-receipt")
     assert build["if"] == (
