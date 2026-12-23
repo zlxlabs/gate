@@ -1478,14 +1478,15 @@ jobs:
         continue-on-error: true
         env:
           PREFLIGHT: ${{ runner.temp }}/pr-size-preflight.json
+          PREFLIGHT_JSON_B64: ${{ needs.preflight.outputs.preflight_json_b64 }}
           INSTALL: ${{ runner.temp }}/install-result.json
-          PREFLIGHT_OUTCOME: success
+          PREFLIGHT_OUTCOME: ${{ needs.preflight.outputs.preflight_json_b64 != '' && 'success' || 'skipped' }}
           ENTRY_INSTALL_RESULT_OUTCOME: ${{ steps.entry-install-result-finish.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, sys
+          import base64, json, os, sys
           from pathlib import Path
           producer_outcomes = (
               os.environ.get("PREFLIGHT_OUTCOME", ""),
@@ -1497,6 +1498,10 @@ jobs:
               path = Path(os.environ[env_name])
               if path.is_file():
                   bundle[key] = path.read_text(encoding="utf-8")
+          if "preflight" not in bundle:
+              raw_b64 = os.environ.get("PREFLIGHT_JSON_B64", "").strip()
+              if raw_b64:
+                  bundle["preflight"] = base64.b64decode(raw_b64).decode("utf-8")
           if not bundle:
               # gate-hub#2498: when every ledger input producer was skipped
               # (upstream checkout failed first), an empty bundle is expected;
@@ -1518,7 +1523,7 @@ jobs:
         env:
           LEDGER_INPUT_UPLOAD: ${{ steps.ledger-input-upload.outcome }}
           LEDGER_INPUT_BUNDLE: ${{ steps.ledger-input-upload.outputs.bundle }}
-          PREFLIGHT_OUTCOME: success
+          PREFLIGHT_OUTCOME: ${{ needs.preflight.outputs.preflight_json_b64 != '' && 'success' || 'skipped' }}
           ENTRY_INSTALL_RESULT_OUTCOME: ${{ steps.entry-install-result-finish.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
         run: |

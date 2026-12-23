@@ -146,6 +146,7 @@ def test_no_baseline_keeps_plus_prefixed_and_binary_added_lines(repo, monkeypatc
     scan_root = tmp_path / "scan-root"
     scan_root.mkdir()
     (path / "ordinary.txt").write_text("old line\n++plus-prefixed-token\n", encoding="utf-8")
+    (path / "secret[1].txt").write_text("pathspec-glob-secret\n", encoding="utf-8")
     (path / "blob.bin").write_bytes(b"\x00header\xff\rcr-hidden-secret\nbinary-secret-line\n")
     _git(path, "add", "-A")
     seen = {}
@@ -155,11 +156,12 @@ def test_no_baseline_keeps_plus_prefixed_and_binary_added_lines(repo, monkeypatc
         return {}
 
     monkeypatch.setattr(scanner, "_run_detector", results)
-    assert scanner.new_finding_count(base, scan_root, ["ordinary.txt", "blob.bin"], ()) == 0
+    assert scanner.new_finding_count(base, scan_root, ["ordinary.txt", "secret[1].txt", "blob.bin"], ()) == 0
     assert b"\x00" not in seen["payload"]
     assert b"\r" not in seen["payload"]
     seen["payload"].decode("utf-8")
     assert b"++plus-prefixed-token\n" in seen["payload"]
+    assert b"pathspec-glob-secret\n" in seen["payload"]
     assert b"cr-hidden-secret\n" in seen["payload"]
     assert b"binary-secret-line\n" in seen["payload"]
 

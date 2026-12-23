@@ -182,7 +182,7 @@ def _write_added_lines(root: Path, base_sha: str, paths: list[str], patterns: tu
             if _excluded(path, patterns):
                 continue
             completed = subprocess.run(
-                ["git", "diff", "--text", "--unified=0", "--no-color", base_sha, "--", path],
+                ["git", "--literal-pathspecs", "diff", "--text", "--unified=0", "--no-color", base_sha, "--", path],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False,
             )
             if completed.returncode not in (0, 1):
