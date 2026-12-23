@@ -10,10 +10,17 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 
 
 class ScanUnavailable(Exception):
-    pass
+    CODES = frozenset({'invalid_sha', 'invalid_exclude_file', 'git_merge_base_failed',
+                       'git_diff_failed', 'git_blob_failed', 'detector_missing',
+                       'detector_version_mismatch', 'detector_timeout',
+                       'detector_exec_failed', 'detector_output_invalid'})
+
+    def __init__(self, code):
+        super().__init__(code if code in self.CODES else 'git_blob_failed')
 
 
 def git(args, reason):
@@ -26,8 +33,8 @@ def git(args, reason):
     return result.stdout
 
 
-def tree(revision):
-    data = git(['ls-tree', '-r', '-z', '--full-tree', revision], 'git_blob_failed')
+def tree(revision, paths):
+    data = git(['--literal-pathspecs', 'ls-tree', '-r', '-z', revision, '--', *paths], 'git_blob_failed')
     result = {}
     for record in data.split(b'\0'):
         if record:
@@ -99,7 +106,10 @@ def scan(base, head, merge):
     paths = [os.fsdecode(p) for p in paths if p and p != b'.secrets.baseline']
     if not paths:
         return 0
-    base_tree = tree(base)
+    for path in paths:
+        if os.path.isabs(path) or '..' in path.split('/') or '\x00' in path:
+            raise ScanUnavailable('git_blob_failed')
+    base_tree = tree(base, ['.gate/secret-scan-exclude'])
     patterns = []
     if '.gate/secret-scan-exclude' in base_tree:
         try:
@@ -109,11 +119,11 @@ def scan(base, head, merge):
             patterns = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
         except (UnicodeDecodeError, ValueError):
             raise ScanUnavailable('invalid_exclude_file') from None
-    after_tree = tree(head)
+    after_tree = tree(head, paths)
     paths = [p for p in paths if p in after_tree and not any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
     if not paths:
         return 0
-    before_tree = tree(merge)
+    before_tree = tree(merge, paths)
     binary = detector()
     with tempfile.TemporaryDirectory(prefix='gate-secret-scan-') as temp:
         roots = [Path(temp) / 'before', Path(temp) / 'after']
@@ -124,7 +134,7 @@ def scan(base, head, merge):
                     target = root / path
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(re.sub(rb'#\s*pragma:\s*allowlist\s*secret', b'', blob(objects[path])))
-        before = findings(binary, roots[0])
+        before = findings(binary, roots[0]) if before_tree else Counter()
         after = findings(binary, roots[1])
         return sum((after - before).values())
 
@@ -138,13 +148,13 @@ def main():
     try:
         count = scan(args.base_sha, args.head_sha, args.merge_base_sha)
     except ScanUnavailable as exc:
-        print(f'PREFLIGHT-SECRET-SCAN result=unavailable reason={exc}')
+        print(f'PREFLIGHT-SECRET-SCAN result=unavailable reason={exc}', file=sys.stderr)
         return 2
     except OSError:
-        print('PREFLIGHT-SECRET-SCAN result=unavailable reason=git_blob_failed')
+        print('PREFLIGHT-SECRET-SCAN result=unavailable reason=git_blob_failed', file=sys.stderr)
         return 2
     if count:
-        print(f'PREFLIGHT-SECRET-SCAN result=blocked findings={count}')
+        print(f'PREFLIGHT-SECRET-SCAN result=blocked findings={count}', file=sys.stderr)
         return 1
     print('PREFLIGHT-SECRET-SCAN result=success')
     return 0
