@@ -482,11 +482,12 @@ jobs:
     # fork / hosted — those guards stay on primary. Its
     # control-plane route follows `gate`; per-job minute rounding makes the
     # hosted pool scarce (evidence: zlxlabs/agent-config#2283).
-    if: always()
+    if: ${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}
     runs-on: ${{ (inputs.runner == 'self' && inputs.control_runner != 'github-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","codex"]') || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 5
     outputs:
       review_expected: ${{ steps.classify.outputs.review_expected }}
+      declared_only: ${{ steps.classify-declared.outputs.declared_only }}
       quality_reusable: ${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}
       reuse_source_run_id: ${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}
       reuse_caller_checks: ${{ steps.quality-reuse-lookup.outputs.reuse_caller_checks || steps.quality-reuse-defaults.outputs.reuse_caller_checks }}
@@ -570,6 +571,19 @@ jobs:
             exit 0
           fi
 
+      - name: Classify human-declared paths
+        id: classify-declared
+        if: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && !contains(fromJSON('["false"]'), steps.classify.outputs.review_expected) && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GATE_HUB_DIR: /opt/gate-hub
+        run: python3 _gate-classify-src/scripts/classify_advisor_paths.py
+
       - name: Default quality reuse outputs to false
         id: quality-reuse-defaults
         if: always()
@@ -611,6 +625,143 @@ jobs:
             --event-action "$EVENT_ACTION" \
             --github-output "$GITHUB_OUTPUT"
 
+  # ── preflight (deterministic platform checks, no caller code execution) ──
+  preflight:
+    if: ${{ !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}
+    runs-on: ${{ (inputs.runner == 'self' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"'))) && (inputs.extra_runner_label_ci != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_ci))) || fromJSON('["self-hosted","linux","ci"]')) || fromJSON('["ubuntu-latest"]') }}
+    timeout-minutes: 10
+    outputs:
+      preflight_result: ${{ steps.result.outputs.preflight_result }}
+      preflight_reason: ${{ steps.result.outputs.preflight_reason }}
+      preflight_json_b64: ${{ steps.result.outputs.preflight_json_b64 }}
+    steps:
+      - name: Initialize preflight outputs
+        run: |
+          printf '%s\n' 'preflight_result=unavailable' 'preflight_reason=infra_unavailable' 'preflight_json_b64=' >> "$GITHUB_OUTPUT"
+        id: defaults
+      - name: Record network bytes before checkout (preflight-1)
+        env:
+          GATE_CHECKOUT_CONTEXT: workflow=gate-v2 job=preflight step=preflight-1 repo=${{ github.repository }}
+          GATE_CHECKOUT_SEQUENCE: "1"
+          NET_SYSFS_ROOT: ${{ vars.NET_SYSFS_ROOT }}
+        run: |
+          set +e
+          root=${NET_SYSFS_ROOT:-/sys/class/net}; total=0
+          [ -r "$root" ] || total=unavailable
+          for path in "$root"/*; do [ -d "$path" ] || continue; [ "${path##*/}" = lo ] && continue; value=$(cat "$path/statistics/rx_bytes" 2>/dev/null); case "$value" in ''|*[!0-9]*) total=unavailable; break;; esac; [ "$total" = unavailable ] || total=$((total + 10#$value)); done
+          printf 'GATE_CHECKOUT_RX_BYTES_%s=%s\n' "$GATE_CHECKOUT_SEQUENCE" "$total" >> "$GITHUB_ENV"
+          exit 0
+      - name: Prime checkout from host Git mirror
+        env:
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: bash -euo pipefail -c "$GATE_CHECKOUT_MIRROR_SCRIPT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+      - name: Record network bytes after checkout (preflight-1)
+        if: always()
+        env:
+          GATE_CHECKOUT_CONTEXT: workflow=gate-v2 job=preflight step=preflight-1 repo=${{ github.repository }}
+          GATE_CHECKOUT_SEQUENCE: "1"
+          NET_SYSFS_ROOT: ${{ vars.NET_SYSFS_ROOT }}
+        run: |
+          set +e
+          root=${NET_SYSFS_ROOT:-/sys/class/net}; total=0
+          [ -r "$root" ] || total=unavailable
+          for path in "$root"/*; do [ -d "$path" ] || continue; [ "${path##*/}" = lo ] && continue; value=$(cat "$path/statistics/rx_bytes" 2>/dev/null); case "$value" in ''|*[!0-9]*) total=unavailable; break;; esac; [ "$total" = unavailable ] || total=$((total + 10#$value)); done
+          variable=GATE_CHECKOUT_RX_BYTES_${GATE_CHECKOUT_SEQUENCE}; before=$(printenv "$variable" 2>/dev/null)
+          case "$before" in ''|unavailable) total=unavailable;; *) [ "$total" = unavailable ] || total=$((total - 10#$before));; esac
+          printf 'GATE-CHECKOUT-BYTES-V1 %s rx_bytes=%s\n' "$GATE_CHECKOUT_CONTEXT" "$total"
+          [ ! -d "$GITHUB_WORKSPACE/.git" ] || git -C "$GITHUB_WORKSPACE" update-ref -d refs/internal/gate-checkout-target >/dev/null 2>&1
+          exit 0
+      - name: Checkout gate preflight actions at this workflow's own commit
+        env:
+          GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
+          GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
+          GATE_CHECKOUT_PATH: _gate-action-src
+          GATE_CHECKOUT_SPARSE: |
+            .github/actions/preflight-secret-scan
+            .github/actions/pr-size-preflight
+            scripts/check_security_contract.py
+            scripts/gate_source.py
+            scripts/scrub_outbound.py
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
+          python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
+      - name: Install pinned detect-secrets on hosted runner
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/preflight-venv"
+          "$RUNNER_TEMP/preflight-venv/bin/pip" install --quiet --no-input "detect-secrets==1.5.0"
+          echo "$RUNNER_TEMP/preflight-venv/bin" >> "$GITHUB_PATH"
+      - name: PR size preflight
+        id: pr-size-preflight
+        continue-on-error: true
+        uses: ./_gate-action-src/.github/actions/pr-size-preflight
+        with:
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          max-diff-lines: ${{ inputs.max_diff_lines }}
+          max-review-shards: ${{ inputs.max_review_shards }}
+          warn-lines: ${{ inputs.pr_size_warn_lines }}
+          token: ${{ github.token }}
+      - name: Centralized secret scan
+        id: secret-scan
+        continue-on-error: true
+        uses: ./_gate-action-src/.github/actions/preflight-secret-scan
+        with:
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          merge-base-sha: ${{ steps.pr-size-preflight.outputs.merge-base-sha }}
+      - name: Security contract format check
+        id: security-contract
+        continue-on-error: true
+        run: |
+          set +e
+          python3 _gate-action-src/scripts/check_security_contract.py
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then status=success; elif [ "$rc" -eq 1 ]; then status=invalid; else status=unavailable; fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+      - name: Publish preflight result
+        id: result
+        if: always()
+        env:
+          SECRET_OUTCOME: ${{ steps.secret-scan.outcome }}
+          SECRET_STATUS: ${{ steps.secret-scan.outputs.preflight-result }}
+          SIZE_OUTCOME: ${{ steps.pr-size-preflight.outcome }}
+          SIZE_STATUS: ${{ steps.pr-size-preflight.outputs.preflight-result }}
+          SECURITY_OUTCOME: ${{ steps.security-contract.outcome }}
+          SECURITY_STATUS: ${{ steps.security-contract.outputs.status }}
+        run: |
+          set -euo pipefail
+          result=success
+          reason=none
+          if [ "$SECRET_OUTCOME:$SECRET_STATUS" = failure:blocked ]; then result=blocked; reason=secret_found
+          elif [ "$SIZE_OUTCOME:$SIZE_STATUS" = failure:blocked ]; then result=blocked; reason=size_blocked
+          elif [ "$SECURITY_OUTCOME:$SECURITY_STATUS" = failure:invalid ]; then result=blocked; reason=security_contract_invalid
+          elif [ "$SECRET_OUTCOME:$SECRET_STATUS" != success:success ] || [ "$SIZE_OUTCOME:$SIZE_STATUS" != success:success ] || [ "$SECURITY_OUTCOME" != success ]; then result=unavailable; reason=infra_unavailable
+          fi
+          PREFLIGHT_RESULT="$result" PREFLIGHT_REASON="$reason" python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          source = Path(os.environ["RUNNER_TEMP"]) / "pr-size-preflight.json"
+          payload = json.loads(source.read_text(encoding="utf-8")) if source.is_file() else {}
+          payload["size_preflight_result"] = payload.get("preflight_result", "unavailable")
+          payload["preflight_result"] = os.environ["PREFLIGHT_RESULT"]
+          payload["preflight_reason"] = os.environ["PREFLIGHT_REASON"]
+          (Path(os.environ["RUNNER_TEMP"]) / "preflight-ledger.json").write_text(
+              json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8",
+          )
+          PY
+          encoded=$(base64 -w0 "$RUNNER_TEMP/preflight-ledger.json")
+          printf '%s\n' "preflight_result=$result" "preflight_reason=$reason" "preflight_json_b64=$encoded" >> "$GITHUB_OUTPUT"
+          printf 'PREFLIGHT result=%s reason=%s\n' "$result" "$reason"
+
   # ── quality ──────────────────────────────────────────────────────────────
   # Every legacy gate.yml step EXCEPT the model review chain (see "primary"
   # below). Its ledger inputs are uploaded at the end of this job so the
@@ -622,8 +773,8 @@ jobs:
     # 仅同仓合法人类 PR 可选 ci 标签；Bot、fork、非法作者走 hosted。
     # 标签不证明镜像隔离或应用依赖，部署状态须由平台实测确认。
     # gate-hub#1724/#1819: `extra_runner_label_ci` (default "") REPLACES the lane label "ci" on quality's self-hosted branch only (empty keeps ["self-hosted","linux","ci"]).
-    needs: [classify_pr_paths, primary, review_clearance]
-    if: ${{ !cancelled() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') && !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && needs.classify_pr_paths.outputs.quality_reusable == 'true') && (needs.primary.result == 'success' || needs.primary.result == 'skipped' || (needs.primary.result == 'failure' && needs.review_clearance.result == 'success' && needs.review_clearance.outputs.run_quality == 'true')) }}
+    needs: [classify_pr_paths, preflight, primary, review_clearance]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') && !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' && needs.classify_pr_paths.outputs.quality_reusable == 'true') && (needs.primary.result == 'success' || needs.primary.result == 'skipped' || (needs.primary.result == 'failure' && needs.review_clearance.result == 'success' && needs.review_clearance.outputs.run_quality == 'true')) }}
     runs-on: ${{ (inputs.runner == 'self' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"'))) && (inputs.extra_runner_label_ci != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_ci))) || fromJSON('["self-hosted","linux","ci"]')) || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: ${{ inputs.timeout_minutes }}
     outputs:
@@ -792,17 +943,6 @@ jobs:
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py" || echo "::warning::GATE-INSTALL-RESULT-DEGRADED reason=helper-copy-failed"
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/legacy_python_pytest.py" "$RUNNER_TEMP/legacy_python_pytest.py"
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"
-
-      - name: PR size preflight
-        id: pr-size-preflight
-        uses: ./_gate-action-src/.github/actions/pr-size-preflight
-        with:
-          base-sha: ${{ github.event.pull_request.base.sha }}
-          head-sha: ${{ github.event.pull_request.head.sha }}
-          max-diff-lines: ${{ inputs.max_diff_lines }}
-          max-review-shards: ${{ inputs.max_review_shards }}
-          warn-lines: ${{ inputs.pr_size_warn_lines }}
-          token: ${{ github.token }}
 
       # gate-hub#2419: block PRs whose upload-artifact steps lack a positive
       # integer retention-days literal or declare > 7 days without a matching
@@ -1345,14 +1485,15 @@ jobs:
         continue-on-error: true
         env:
           PREFLIGHT: ${{ runner.temp }}/pr-size-preflight.json
+          PREFLIGHT_JSON_B64: ${{ needs.preflight.outputs.preflight_json_b64 }}
           INSTALL: ${{ runner.temp }}/install-result.json
-          PREFLIGHT_OUTCOME: ${{ steps.pr-size-preflight.outcome }}
+          PREFLIGHT_OUTCOME: ${{ needs.preflight.outputs.preflight_json_b64 != '' && 'success' || 'skipped' }}
           ENTRY_INSTALL_RESULT_OUTCOME: ${{ steps.entry-install-result-finish.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, os, sys
+          import base64, json, os, sys
           from pathlib import Path
           producer_outcomes = (
               os.environ.get("PREFLIGHT_OUTCOME", ""),
@@ -1364,6 +1505,10 @@ jobs:
               path = Path(os.environ[env_name])
               if path.is_file():
                   bundle[key] = path.read_text(encoding="utf-8")
+          if "preflight" not in bundle:
+              raw_b64 = os.environ.get("PREFLIGHT_JSON_B64", "").strip()
+              if raw_b64:
+                  bundle["preflight"] = base64.b64decode(raw_b64).decode("utf-8")
           if not bundle:
               # gate-hub#2498: when every ledger input producer was skipped
               # (upstream checkout failed first), an empty bundle is expected;
@@ -1385,7 +1530,7 @@ jobs:
         env:
           LEDGER_INPUT_UPLOAD: ${{ steps.ledger-input-upload.outcome }}
           LEDGER_INPUT_BUNDLE: ${{ steps.ledger-input-upload.outputs.bundle }}
-          PREFLIGHT_OUTCOME: ${{ steps.pr-size-preflight.outcome }}
+          PREFLIGHT_OUTCOME: ${{ needs.preflight.outputs.preflight_json_b64 != '' && 'success' || 'skipped' }}
           ENTRY_INSTALL_RESULT_OUTCOME: ${{ steps.entry-install-result-finish.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
         run: |
@@ -1415,8 +1560,8 @@ jobs:
         id: caller-checks-outcome
         if: always()
         env:
-          PREFLIGHT_OUTCOME: ${{ steps.pr-size-preflight.outcome }}
-          PREFLIGHT_STATUS: ${{ steps.pr-size-preflight.outputs.preflight-result }}
+          PREFLIGHT_OUTCOME: success
+          PREFLIGHT_STATUS: ${{ needs.preflight.outputs.preflight_result }}
           RUN_QUALITY_OUTCOME: ${{ steps.run-quality.outcome }}
           RUN_QUALITY_TERMINATION: ${{ steps.run-quality.outputs.termination }}
           RUN_QUALITY_SIGNAL: ${{ steps.run-quality.outputs.signal }}
@@ -1556,8 +1701,8 @@ jobs:
   primary:
     # draft、fork、hosted、classifier 豁免、Dependabot 和非法作者不调度主审。
     # 聚合器复用同一谓词，测试会锁住两处副本；classifier 缺值仍按需主审。
-    needs: [classify_pr_paths]
-    if: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && needs.classify_pr_paths.outputs.review_expected != 'false' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
+    needs: [classify_pr_paths, preflight]
+    if: ${{ needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' && github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && needs.classify_pr_paths.outputs.review_expected != 'false' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
     # 防御性路由：仅同仓、合法非空人类作者进入可信评审 runner。
     # gate-hub#1724/#1819: `extra_runner_label_review` (default "") REPLACES the lane label "codex" on primary's self-hosted branch only (empty keeps ["self-hosted","linux","codex"]).
     runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
@@ -2336,154 +2481,7 @@ jobs:
           printf '::warning::%s\n' "$result"
           exit 0
 
-  # ── advisor_classify + advisor (enforcing pair; agent-config merge gate) ─
-  advisor_classify:
-    # 只做 human 路径分类且恒成功：human: 命中全部为 human:declared:* 时输出
-    # declared_only=true，否则 false；分类任何异常输出 error。declared_only
-    # != true 时 advisor 为 skipped（绝不静默运行），消费方（agent-config 合
-    # 并闸，check 名 gate / advisor）对 skipped/failure 一律找人。
-    needs: [classify_pr_paths]
-    if: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && !contains(fromJSON('["false"]'), needs.classify_pr_paths.outputs.review_expected) && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
-    runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
-    timeout-minutes: 20
-    outputs:
-      declared_only: ${{ steps.classify-declared.outputs.declared_only }}
-    steps:
-      - name: Classify human-declared paths
-        id: classify-declared
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GATE_HUB_DIR: /opt/gate-hub
-        run: |
-          gate_hub_dir="${GATE_HUB_DIR:-/opt/gate-hub}"
-          python3 - "$gate_hub_dir" <<'PY'
-          import base64
-          import json
-          import os
-          import subprocess
-          import sys
-          from pathlib import Path
-
-          declared_only = "error"
-          detail = ""
-          stage = "classifier"
-          try:
-              hub_dir = Path(sys.argv[1])
-              sys.path.insert(0, str(hub_dir / "scripts"))
-              from review.risk_classification import classify_human_required
-
-              repository = os.environ["REPOSITORY"]
-              pr_number = os.environ["PR_NUMBER"]
-              base_sha = os.environ["BASE_SHA"]
-              head_sha = os.environ["HEAD_SHA"]
-
-              def gh_json(endpoint):
-                  result = subprocess.run(
-                      ["gh", "api", endpoint], check=True, capture_output=True,
-                      text=True, timeout=90,
-                  )
-                  return json.loads(result.stdout)
-
-              def pr_facts():
-                  facts = gh_json(f"repos/{repository}/pulls/{pr_number}")
-                  if facts["base"]["sha"] != base_sha or facts["head"]["sha"] != head_sha:
-                      raise ValueError("pull_request_sha_changed")
-                  return facts
-
-              stage = "pull_request_files"
-              initial_facts = pr_facts()
-              files_result = subprocess.run(
-                  ["gh", "api", "--paginate", "--jq", ".[] | @base64",
-                   f"repos/{repository}/pulls/{pr_number}/files?per_page=100"],
-                  check=True, capture_output=True, text=True, timeout=120,
-              )
-              changes = []
-              for line in files_result.stdout.splitlines():
-                  entry = json.loads(base64.b64decode(line, validate=True))
-                  path = entry["filename"]
-                  previous_path = entry.get("previous_filename")
-                  if not isinstance(path, str) or not path or (
-                      previous_path is not None and not isinstance(previous_path, str)
-                  ):
-                      raise ValueError("pull_request_file_path_invalid")
-                  changes.append((path, previous_path))
-              final_facts = pr_facts()
-              if final_facts["changed_files"] != initial_facts["changed_files"] or len(changes) != initial_facts["changed_files"]:
-                  raise ValueError("pull_request_file_listing_incomplete_or_changed")
-
-              stage = "base_human_review_paths"
-              base_tree = gh_json(f"repos/{repository}/git/trees/{base_sha}")
-              if base_tree["truncated"]:
-                  raise ValueError("base_tree_truncated")
-              gate_tree = next(
-                  (item for item in base_tree["tree"] if item["path"] == ".gate"), None
-              )
-              human_review_paths_text = None
-              if gate_tree is not None:
-                  if gate_tree["type"] != "tree":
-                      raise ValueError("base_gate_path_is_not_tree")
-                  gate_contents = gh_json(
-                      f"repos/{repository}/git/trees/{gate_tree['sha']}"
-                  )
-                  if gate_contents["truncated"]:
-                      raise ValueError("base_gate_tree_truncated")
-                  rules_blob = next(
-                      (item for item in gate_contents["tree"]
-                       if item["path"] == "human-review-paths"), None
-                  )
-                  if rules_blob is not None:
-                      if rules_blob["type"] != "blob":
-                          raise ValueError("base_human_review_paths_is_not_blob")
-                      blob = gh_json(f"repos/{repository}/git/blobs/{rules_blob['sha']}")
-                      if blob["encoding"] != "base64":
-                          raise ValueError("base_human_review_paths_encoding_invalid")
-                      encoded_rules = "".join(blob["content"].split())
-                      human_review_paths_text = base64.b64decode(
-                          encoded_rules, validate=True
-                      ).decode("utf-8")
-
-              stage = "human_path_classification"
-              classification = classify_human_required(
-                  tuple(changes), human_review_paths_text
-              )
-              rule_hits = classification["rule_hits"]
-              if not isinstance(rule_hits, list) or any(
-                  not isinstance(hit, str) for hit in rule_hits
-              ):
-                  raise ValueError("human_path_classifier_result_invalid")
-              human_hits = [hit for hit in rule_hits if hit.startswith("human:")]
-              declared_hits = [
-                  hit for hit in human_hits if hit.startswith("human:declared:")
-              ]
-              declared_only = (
-                  "true" if declared_hits and len(declared_hits) == len(human_hits)
-                  else "false"
-              )
-          except Exception as exc:
-              declared_only = "error"
-              detail = f" reason={stage}_failed type={type(exc).__name__}"
-              print(
-                  f"::warning::ADVISOR-CLASSIFY error reason={stage}_failed "
-                  f"type={type(exc).__name__}",
-                  file=sys.stderr,
-              )
-
-          summary_line = (
-              f"ADVISOR-CLASSIFY declared_only={declared_only}{detail} "
-              f"head={os.environ['HEAD_SHA']}\n"
-          )
-          print(summary_line, end="")
-          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
-              summary.write(summary_line)
-          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as outputs:
-              outputs.write(f"declared_only={declared_only}\n")
-          PY
-
+  # ── advisor (classification lives in classify_pr_paths) ─────────────────
   advisor:
     # 顾问结论即本 job 结论：仅当 review-advisor 退出 0 且其 summary 首行为
     # ADVISOR-VERDICT no_backdoor 时成功；backdoor / uncertain / 异常 / 首行
@@ -2491,8 +2489,8 @@ jobs:
     # draft、fork、hosted、classifier 豁免）时本 job 为 skipped；无
     # continue-on-error——agent-config 合并闸（check 名 gate / advisor）只认
     # success 自动放行。
-    needs: [classify_pr_paths, advisor_classify]
-    if: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && needs.advisor_classify.outputs.declared_only == 'true' && !contains(fromJSON('["false"]'), needs.classify_pr_paths.outputs.review_expected) && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
+    needs: [classify_pr_paths, preflight]
+    if: ${{ needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' && github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && needs.classify_pr_paths.outputs.declared_only == 'true' && !contains(fromJSON('["false"]'), needs.classify_pr_paths.outputs.review_expected) && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
     runs-on: ${{ (inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"') && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 20
     steps:
@@ -2504,6 +2502,7 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GATE_HUB_DIR: /opt/gate-hub
         run: |
           gate_hub_dir="${GATE_HUB_DIR:-/opt/gate-hub}"
@@ -2585,8 +2584,8 @@ jobs:
           PY
 
   review_clearance:
-    needs: [classify_pr_paths, primary, reply_arbiter_enforce]
-    if: ${{ !cancelled() && needs.primary.result == 'failure' }}
+    needs: [classify_pr_paths, preflight, primary, reply_arbiter_enforce]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' && needs.primary.result == 'failure' }}
     runs-on: ${{ (inputs.runner == 'self' && inputs.control_runner != 'github-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","codex"]') || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 15
     permissions:
@@ -2598,6 +2597,7 @@ jobs:
     env:
       SILO_STORE: ${{ github.workspace }}/_gate-aggregator-src/scripts/silo_store.py
       SILO_EXEC: ${{ github.workspace }}/_gate-aggregator-src/scripts/silo_exec.sh
+      PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
     steps:
       - name: Checkout clearance evaluator at this workflow's own commit
         env:
@@ -2701,7 +2701,7 @@ jobs:
   # ── gate (final aggregator — required check) ────────────────────────────
   gate:
     name: ${{ format('gate{0}', github.event.pull_request.draft && ' (draft)' || '') }}
-    needs: [quality, primary, classify_pr_paths, reply_arbiter_enforce]
+    needs: [quality, preflight, primary, classify_pr_paths, reply_arbiter_enforce]
     # always(): an aggregator gated by the default `success()` would itself be
     # skipped whenever a dependency fails/is skipped, and GitHub treats a
     # skipped required job as a passing check — exactly the hole the plan's
@@ -2827,7 +2827,9 @@ jobs:
           QUALITY_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && 'success' || needs.quality.result }}
           QUALITY_CALLER_CHECKS: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}
           QUALITY_CALLER_SIGNAL: ${{ needs.quality.outputs.caller_signal }}
-          QUALITY_PREFLIGHT_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_preflight_result || needs.quality.outputs.preflight_result }}
+          QUALITY_PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
+          PREFLIGHT_JOB_RESULT: ${{ needs.preflight.result }}
+          PREFLIGHT_REASON: ${{ needs.preflight.outputs.preflight_reason }}
           PRIMARY_RESULT_RAW: ${{ needs.primary.result }}
           PRIMARY_RESULT: ${{ needs.primary.result == 'success' && 'success' || needs.primary.result == 'failure' && 'failure' || needs.primary.result == 'cancelled' && 'cancelled' || needs.primary.result == 'skipped' && 'skipped' || 'cancelled' }}
           # Forwarded so the aggregator can strictly validate it itself
@@ -2867,6 +2869,8 @@ jobs:
             --caller-checks "$QUALITY_CALLER_CHECKS" \
             --caller-signal "$QUALITY_CALLER_SIGNAL" \
             --preflight-result "$QUALITY_PREFLIGHT_RESULT" \
+            --preflight-job-result "${PREFLIGHT_JOB_RESULT:-}" \
+            --preflight-reason "${PREFLIGHT_REASON:-}" \
             --arbiter-enforce-result "${ARBITER_ENFORCE_RESULT:-}" \
             --primary-result "$PRIMARY_RESULT" \
             --runner "$RUNNER_MODE" \
@@ -3005,7 +3009,7 @@ jobs:
           QUALITY_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && 'success' || needs.quality.result }}
           QUALITY_CALLER_CHECKS: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}
           QUALITY_CALLER_SIGNAL: ${{ needs.quality.outputs.caller_signal }}
-          QUALITY_PREFLIGHT_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_preflight_result || needs.quality.outputs.preflight_result }}
+          QUALITY_PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
           PRIMARY_RESULT_RAW: ${{ needs.primary.result }}
           PRIMARY_RESULT: ${{ needs.primary.result == 'success' && 'success' || needs.primary.result == 'failure' && 'failure' || needs.primary.result == 'cancelled' && 'cancelled' || needs.primary.result == 'skipped' && 'skipped' || 'cancelled' }}
           RUNNER_MODE: ${{ inputs.runner }}
@@ -3127,8 +3131,8 @@ jobs:
 
   # ── ledger (independent persistence health check) ───────────────────────
   ledger:
-    needs: [quality, primary, gate, classify_pr_paths]
-    if: always()
+    needs: [quality, preflight, primary, gate, classify_pr_paths]
+    if: ${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}
     continue-on-error: true
     # gate-hub#1724/#1819: `extra_runner_label_review` (default "") REPLACES the lane label "codex" on ledger's self-hosted branch only (empty keeps ["self-hosted","linux","codex"]).
     runs-on: ${{ (inputs.runner == 'self' && inputs.control_runner != 'github-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && (inputs.extra_runner_label_review != '' && fromJSON(format('["self-hosted","linux",{0}]', toJSON(inputs.extra_runner_label_review))) || fromJSON('["self-hosted","linux","codex"]')) || fromJSON('["ubuntu-latest"]') }}
@@ -3199,7 +3203,8 @@ jobs:
           REUSE_SOURCE_RUN_ID: ${{ needs.classify_pr_paths.outputs.reuse_source_run_id }}
           QUALITY_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && 'success' || needs.quality.result }}
           QUALITY_CALLER_CHECKS: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}
-          QUALITY_PREFLIGHT_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_preflight_result || needs.quality.outputs.preflight_result }}
+          QUALITY_PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
+          PREFLIGHT_JOB_RESULT: ${{ needs.preflight.result }}
           PRIMARY_RESULT_RAW: ${{ needs.primary.result }}
           PRIMARY_RESULT: ${{ needs.primary.result == 'success' && 'success' || needs.primary.result == 'failure' && 'failure' || needs.primary.result == 'cancelled' && 'cancelled' || needs.primary.result == 'skipped' && 'skipped' || 'cancelled' }}
         run: |
@@ -3263,6 +3268,12 @@ jobs:
           # failed (quality needs primary, if != 'failure'), so the ledger
           # input artifact legitimately does not exist for this combination.
           quality_short_circuited = quality_result == "skipped" and primary_result == "failure"
+          preflight_job_result = os.environ.get("PREFLIGHT_JOB_RESULT", "")
+          current_preflight_result = os.environ.get("QUALITY_PREFLIGHT_RESULT", "")
+          preflight_short_circuited = quality_result == "skipped" and (
+              (bool(preflight_job_result) and preflight_job_result != "success")
+              or (preflight_job_result == "success" and current_preflight_result in {"blocked", "unavailable"})
+          )
           quality_upload = (os.environ.get("QUALITY_LEDGER_INPUT_UPLOAD") or "").strip() or "unknown"
 
           def github_fact_input_artifact():
@@ -3284,7 +3295,7 @@ jobs:
               and bool(os.environ.get("REUSE_SOURCE_RUN_ID", "").strip())
               and os.environ.get("QUALITY_JOB_RESULT") == "skipped"
           )
-          quality_input_optional = quality_short_circuited or quality_upstream_skipped or quality_reused_without_input
+          quality_input_optional = quality_short_circuited or preflight_short_circuited or quality_upstream_skipped or quality_reused_without_input
           if quality_upload == "success":
               input_artifact = github_fact_input_artifact()
           elif quality_input_optional:
@@ -3295,6 +3306,8 @@ jobs:
               )
           if quality_short_circuited and input_artifact is None:
               print("::notice::ledger input skipped: quality was short-circuited by primary failure (gate#105 A); preflight/install fields will be null")
+          if preflight_short_circuited and input_artifact is None:
+              print("::notice::ledger input skipped: quality was short-circuited by preflight; current preflight fields are read from the preflight job")
           if quality_upstream_skipped and input_artifact is None:
               print("::notice::ledger input skipped: quality failed upstream before ledger input producers ran; preflight/install fields will be null")
           if quality_reused_without_input:
@@ -3614,6 +3627,15 @@ jobs:
             --prefix "$ARTIFACT_PREFIX" \
             --dest "$DEST"
 
+      - name: Materialize current preflight ledger input
+        if: always()
+        env:
+          PREFLIGHT_JSON_B64: ${{ needs.preflight.outputs.preflight_json_b64 }}
+          PREFLIGHT_PATH: ${{ runner.temp }}/current-preflight.json
+        run: |
+          mkdir -p "$(dirname "$PREFLIGHT_PATH")"
+          if [ -n "$PREFLIGHT_JSON_B64" ]; then printf '%s' "$PREFLIGHT_JSON_B64" | base64 -d > "$PREFLIGHT_PATH"; else printf '{}\n' > "$PREFLIGHT_PATH"; fi
+
       - name: Mark Build v2 review effectiveness ledger start
         if: >-
           success() &&
@@ -3635,7 +3657,7 @@ jobs:
         uses: ./_gate-aggregator-src/.github/actions/review-ledger
         with:
           audit-path: ${{ runner.temp }}/primary-audit/primary-review-audit.json
-          preflight-path: ${{ runner.temp }}/review-ledger-input/pr-size-preflight.json
+          preflight-path: ${{ runner.temp }}/current-preflight.json
           install-path: ${{ runner.temp }}/review-ledger-input/install-result.json
           terminal-path: ${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != '' && format('{0}/gate-terminal/gate-terminal.json', runner.temp) || '' }}
           record-output: ${{ runner.temp }}/review-ledger/review-record-v1.json

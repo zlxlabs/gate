@@ -323,13 +323,16 @@ def test_retention_lint_step_is_wired_into_caller_checks():
     steps = _load()["jobs"]["quality"]["steps"]
     ids = [s.get("id") for s in steps]
     lint_idx = ids.index("artifact-retention-lint")
-    preflight_idx = ids.index("pr-size-preflight")
+    source_idx = next(
+        i for i, s in enumerate(steps)
+        if s.get("name") == "Checkout gate actions at this workflow's own commit"
+    )
     remove_idx = next(
         i for i, s in enumerate(steps)
         if str(s.get("name", "")).startswith("Remove gate action source before caller checks")
     )
     # Must run while _gate-action-src is still present.
-    assert preflight_idx < lint_idx < remove_idx
+    assert source_idx < lint_idx < remove_idx
     step = steps[lint_idx]
     assert step["uses"] == "./_gate-action-src/.github/actions/artifact-retention-lint"
     assert step["with"]["scan-root"] == "${{ github.workspace }}"

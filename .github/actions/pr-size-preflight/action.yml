@@ -16,6 +16,9 @@ outputs:
   excluded-files:
     description: JSON array of files excluded by the size filter contract.
     value: ${{ steps.measure.outputs.excluded-files }}
+  merge-base-sha:
+    description: Resolved PR merge base commit.
+    value: ${{ steps.measure.outputs.merge-base-sha }}
   preflight-result:
     description: success, blocked, or unavailable measurement result.
     value: ${{ steps.measure.outputs.preflight-result }}

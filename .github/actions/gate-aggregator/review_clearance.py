@@ -44,7 +44,7 @@ def main(argv: list[str]) -> int:
         Path(audit_dir, "primary-review-audit.json").write_bytes(audit)
         return aggregate.main([
             *argv, "--audit-dir", audit_dir, "--quality-result", "success",
-            "--caller-checks", "passed", "--preflight-result", "success",
+            "--caller-checks", "passed", "--preflight-result", os.environ.get("PREFLIGHT_RESULT", "success"),
         ], finish=_finish_clearance)
 
 
