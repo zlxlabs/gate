@@ -812,6 +812,24 @@ def test_review_clearance_wiring_is_failure_only_read_only_and_non_authoritative
     assert "gate" in jobs["ledger"]["needs"]
 
 
+@pytest.mark.parametrize("job,result,reason,classification,code,gate", [
+    ("failure", "blocked", "secret_found", "ci_failure", "preflight_failed", "fail"),
+    ("cancelled", "", "", "review_unavailable", "preflight_infra", "unavailable"),
+    ("failure", "unavailable", "infra_unavailable", "review_unavailable", "preflight_infra", "unavailable"),
+])
+def test_preflight_failure_precedes_unexpected_primary_skip(job, result, reason, classification, code, gate):
+    from test_gate_aggregator import AGG
+
+    outcome = AGG.evaluate(
+        quality_result="skipped", primary_result="skipped", runner="self",
+        is_draft=False, review_expected=True, audit=None, audit_error=None,
+        identity=AGG.Identity(1, "a" * 40, 1, 1, 1), pr_author="human",
+        preflight_job_result=job, preflight_result=result, preflight_reason=reason,
+    )
+    assert not outcome.ok
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (classification, code, gate)
+
+
 @pytest.mark.parametrize("receipt_ids,arbiter_ids,case,reason", [
     ("ab", "", "rerun", "disposition_resolved"),
     ("", "ab", "rerun", "arbiter_release_resolved"),

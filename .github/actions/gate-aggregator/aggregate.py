@@ -789,6 +789,8 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
     parser.add_argument("--quality-result", required=True, help="needs.quality.result")
     parser.add_argument("--caller-checks", default="", help="needs.quality.outputs.caller_checks (not_started|passed|failed|signal_terminated; empty when the evidence step never ran)")
     parser.add_argument("--caller-signal", default="", help="needs.quality.outputs.caller_signal (signal number when caller_checks=signal_terminated)")
+    parser.add_argument("--preflight-job-result", default="")
+    parser.add_argument("--preflight-reason", default="")
     parser.add_argument("--preflight-result", default="", help="structured PR size preflight result (blocked means the measured PR exceeds the single-review budget; unavailable means measurement failed)")
     parser.add_argument("--primary-result", required=True, help="needs.primary.result")
     parser.add_argument("--runner", required=True, help="inputs.runner ('self'/'hosted') — validated strictly")
@@ -990,6 +992,8 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         caller_checks=args.caller_checks,
         caller_signal=args.caller_signal,
         preflight_result=args.preflight_result,
+        preflight_job_result=args.preflight_job_result,
+        preflight_reason=args.preflight_reason,
         primary_result=args.primary_result,
         runner=args.runner,
         is_draft=is_draft,
