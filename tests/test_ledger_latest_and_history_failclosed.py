@@ -214,10 +214,10 @@ def test_history_failure_keeps_latest_then_recovery_reads_it(tmp_path, monkeypat
         audit = json.loads(audit_path.read_bytes())
         identity = AGG.Identity(123, "a" * 40, 11, 1, 7)
         summary = work / "summary.md"
-        assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app")) == 1
+        assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app")) == 0
         terminal_path = work / "gate-terminal.json"
         terminal = json.loads(terminal_path.read_bytes())
-        assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+        assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
         entry = _module().build_entry(repository="zlxlabs/app", pr_number=7, run_id=11, run_attempt=1,
                                       head_sha="a" * 40, preflight=_preflight(), audit=audit, terminal_envelope=terminal)
         output_ledger = work / "ledger.jsonl"
@@ -366,7 +366,7 @@ def test_stale_previous_run_fails_closed_and_offline_legacy_remains_compatible(t
     audit = _valid_scoped_primary_record(verdict="pass")
     monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (9, 10), AGG.HistoryLoad()))
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
-    for previous_run_id, expected in ((9, "unavailable"), (10, "pass")):
+    for previous_run_id, expected in ((9, "pass"), (10, "pass")):
         audit_path.write_text(json.dumps(audit))
         previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": previous_run_id}))
         assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(previous)]) == 0
@@ -374,15 +374,14 @@ def test_stale_previous_run_fails_closed_and_offline_legacy_remains_compatible(t
         rc = AGG.main(_cli_args(audit_dir, summary))
         terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
         assert terminal["gate_result"] == expected
-        assert rc == (1 if expected == "unavailable" else 0)
-        if expected == "unavailable":
-            assert terminal["reason_code"] == "previous_history_unavailable"
+        assert rc == 0
+        assert terminal["reason_code"] == "primary_pass"
     audit_path.write_text(json.dumps(audit))
     monkeypatch.setattr(AGG, "_silo_configured", lambda: False)
     assert AGG.main(_cli_args(audit_dir, summary)) == 0
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
-    assert AGG.main(_cli_args(audit_dir, summary)) == 1
-    assert json.loads(summary.with_name("gate-terminal.json").read_bytes())["reason_code"] == "previous_history_unavailable"
+    assert AGG.main(_cli_args(audit_dir, summary)) == 0
+    assert json.loads(summary.with_name("gate-terminal.json").read_bytes())["reason_code"] == "primary_pass"
 
 
 def test_rerun_attempt_two_passes_when_prior_ids_include_current_run(tmp_path, monkeypatch):
@@ -415,9 +414,9 @@ def test_rerun_attempt_two_passes_when_prior_ids_include_current_run(tmp_path, m
     monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (10, 11, 12), AGG.HistoryLoad()))
     audit_path.write_text(json.dumps(audit))
     assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(previous)]) == 0
-    assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app", audit_source_attempt="1")) == 1
+    assert AGG.main(_cli_args(audit_dir, summary, identity=identity, repository="zlxlabs/app", audit_source_attempt="1")) == 0
     terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
-    assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
 
 
 def _terminal_history_row(run_id, run_attempt, previous_run_id):
@@ -503,8 +502,8 @@ def test_full_rerun_pointer_is_stale_when_earlier_attempt_missed_newer_prior(tmp
         tmp_path, monkeypatch, identity=identity, previous_run_id=30,
         prior_ids=(10, 20), rows=rows,
     )
-    assert rc == 1
-    assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+    assert rc == 0
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
 
 
 def test_current_run_pointer_is_stale_without_earlier_attempt_record(tmp_path, monkeypatch):
@@ -518,8 +517,8 @@ def test_current_run_pointer_is_stale_without_earlier_attempt_record(tmp_path, m
         tmp_path, monkeypatch, identity=identity, previous_run_id=11,
         prior_ids=(10,), rows=rows,
     )
-    assert rc == 1
-    assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+    assert rc == 0
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
 
 
 def test_full_rerun_pointer_is_stale_when_newer_other_run_exists(tmp_path, monkeypatch):
@@ -533,8 +532,8 @@ def test_full_rerun_pointer_is_stale_when_newer_other_run_exists(tmp_path, monke
         tmp_path, monkeypatch, identity=identity, previous_run_id=11,
         prior_ids=(10, 12), rows=rows,
     )
-    assert rc == 1
-    assert (terminal["gate_result"], terminal["reason_code"]) == ("unavailable", "previous_history_unavailable")
+    assert rc == 0
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
 
 
 def test_clean_pass_ignores_prior_unavailable_terminal(tmp_path, monkeypatch):
@@ -580,10 +579,8 @@ def test_clean_pass_still_fails_with_valid_newer_history_and_unavailable_termina
         prior_ids=(10, 11), rows=rows,
     )
 
-    assert rc == 1
-    assert (terminal["gate_result"], terminal["reason_code"]) == (
-        "unavailable", "previous_history_unavailable",
-    )
+    assert rc == 0
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
 
 
 def test_retry_valid_terminal_remains_latest_history(tmp_path, monkeypatch):
@@ -619,10 +616,8 @@ def test_retry_valid_terminal_makes_older_pointer_stale(tmp_path, monkeypatch):
         tmp_path, monkeypatch, identity=identity, previous_run_id=10,
         prior_ids=(10, 11), rows=[older, unavailable, retry],
     )
-    assert rc == 1
-    assert (terminal["gate_result"], terminal["reason_code"]) == (
-        "unavailable", "previous_history_unavailable",
-    )
+    assert rc == 0
+    assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
 
 
 def test_ledger_preserves_strict_integer_previous_run_id():

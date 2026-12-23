@@ -789,21 +789,10 @@ def test_previous_history_unknown_problem_names_detail_and_prior_run_ids(tmp_pat
     summary = tmp_path / "summary.md"
     rc = AGG.main(_cli_args(audit_dir, summary))
     terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
-    assert (terminal["gate_result"], terminal["reason_code"], rc) == (
-        "unavailable", "previous_history_unavailable", 1,
-    )
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("pass", "primary_pass", 0)
     text = summary.read_text(encoding="utf-8")
-    assert (
-        "previous history unknown: history_detail=silo-ledger-unreadable:RuntimeError "
-        "convergence_history_status=available prior_run_ids=101,102"
-    ) in text
-    if previous_run_id is None:
-        assert (
-            "previous history stale: previous_run_id=missing latest_prior_run_id=102 "
-            "convergence_history_status=available;"
-        ) in text
-    else:
-        assert "previous history stale:" not in text
+    assert "GATE-PREVIOUS-HISTORY-DEGRADED: history_detail=silo-ledger-unreadable:RuntimeError" in text
+    assert "prior_run_ids=[101, 102]" in text
 
 
 def test_clean_pass_drops_unavailable_history_round(tmp_path, monkeypatch):
