@@ -56,7 +56,7 @@ def test_export_uses_regular_git_blobs_and_disables_inline_allowlist(repo, tmp_p
     assert (tmp_path / "out/ordinary.txt").read_bytes() == b"token \n"
     assert not (tmp_path / "out/escape").exists()
 
-    # Modifying the root baseline must still export non-hash fields so smuggled secrets are scanned.
+    # Modifying the root baseline must export the raw blob untouched so any smuggled content is scanned.
     tampered = json.dumps(
         {"results": {"ordinary.txt": [{"type": "Token", "hashed_" + "secret": "a" * 40, "smuggled": "raw-token-value"}]}}
     ) + "\n"
@@ -64,9 +64,7 @@ def test_export_uses_regular_git_blobs_and_disables_inline_allowlist(repo, tmp_p
     _git(path, "add", ".secrets.baseline")
     exported2, _ = scanner.export_blobs(base, tmp_path / "out2")
     assert ".secrets.baseline" in exported2
-    exported_baseline = (tmp_path / "out2/.secrets.baseline").read_text(encoding="utf-8")
-    assert "raw-token-value" in exported_baseline
-    assert "a" * 40 not in exported_baseline
+    assert (tmp_path / "out2/.secrets.baseline").read_text(encoding="utf-8") == tampered
 
 
 def test_export_supports_non_utf8_git_paths(repo, tmp_path):
