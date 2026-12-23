@@ -1601,7 +1601,7 @@ def test_preflight_shallow_checkout_and_merge_base_wiring():
     workflow = yaml.safe_load(WORKFLOW.read_text())
     steps = workflow["jobs"]["preflight"]["steps"]
     assert [s.get("id") for s in steps if s.get("id")] == [
-        "pr-size-preflight", "secret-scan", "security-contract", "result",
+        "defaults", "pr-size-preflight", "secret-scan", "security-contract", "result",
     ]
     checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
     assert checkout["with"]["fetch-depth"] == 1

@@ -929,7 +929,7 @@ jobs:
           GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
           GATE_CHECKOUT_PATH: _gate-action-src
           GATE_CHECKOUT_SPARSE: |
-            .github/actions/artifact-retention-lint
+            .github/actions
             scripts/gate_source.py
             scripts/scrub_outbound.py
             scripts/install_result_telemetry.py
