@@ -420,3 +420,9 @@ def test_docs_ref_guard_wiring(tmp_path):
     assert record["env"]["DOCS_REF_GUARD_OUTCOME"] == "${{ steps.docs-ref-guard.outcome }}"
     assert record["run"].count("$DOCS_REF_GUARD_OUTCOME") == 2
     assert _run_record(tmp_path, docs_ref_outcome="failure")["caller_checks"] == "failed"
+
+
+def test_quality_checkout_has_history_for_docs_merge_base():
+    steps = _load()["jobs"]["quality"]["steps"]
+    checkout = next(step for step in steps if str(step.get("uses", "")).startswith("actions/checkout@"))
+    assert checkout["with"]["fetch-depth"] == 0
