@@ -207,6 +207,9 @@ def test_legacy_workflow_records_uv_exit_after_copy_and_cleanup(tmp_path, uv_stu
     (workspace / "uv-stderr").write_bytes(b"uv test stderr\n")
     runner_temp = tmp_path / "runner temp"
     runner_temp.mkdir()
+    (workspace / checkout["env"]["GATE_CHECKOUT_PATH"]).rename(
+        runner_temp / checkout["env"]["GATE_CHECKOUT_PATH"]
+    )
     (runner_temp / "gate_bounded_retry.py").touch()
     output = tmp_path / "github-output"
     env = {

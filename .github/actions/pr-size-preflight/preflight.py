@@ -46,10 +46,10 @@ class MergeBaseUnavailableError(ValueError):
     """GitHub or shallow object retrieval could not provide the PR merge base."""
 
 
-def ensure_review_commits(repo: Path, head_sha: str, merge_base_sha: str) -> None:
-    """Make the two diff commits available through the declared source path."""
+def ensure_review_commits(repo: Path, head_sha: str, merge_base_sha: str, base_sha: str | None = None) -> None:
+    """Make diff commits and the scan configuration commit available."""
     missing = []
-    for sha in (head_sha, merge_base_sha):
+    for sha in dict.fromkeys((head_sha, merge_base_sha, base_sha or merge_base_sha)):
         present = subprocess.run(
             ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
             cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
@@ -69,6 +69,8 @@ def ensure_review_commits(repo: Path, head_sha: str, merge_base_sha: str) -> Non
             ensure_commits(
                 repo, os.environ.get("GITHUB_REPOSITORY", ""), head_sha, merge_base_sha
             )
+            if base_sha:
+                ensure_commits(repo, os.environ.get("GITHUB_REPOSITORY", ""), base_sha, head_sha)
         except SourceError as error:
             raise MergeBaseUnavailableError(
                 f"merge-base-unavailable: source service failed: {error}"
@@ -465,6 +467,7 @@ def _append_action_outputs(result: dict[str, Any], path: str) -> None:
     with open(path, "a", encoding="utf-8") as output:
         output.write(f"reviewable-lines={result['reviewable_lines'] if result['reviewable_lines'] is not None else ''}\n")
         output.write(f"preflight-result={result['preflight_result']}\n")
+        output.write(f"merge-base-sha={result['merge_base_sha'] or ''}\n")
         output.write(
             "excluded-files="
             + json.dumps(result["excluded_files"], ensure_ascii=True, separators=(",", ":"))
@@ -506,7 +509,7 @@ def main() -> int:
                 token=os.environ.get("GH_TOKEN", ""),
                 repository=repository,
             )
-        ensure_review_commits(Path.cwd(), args.head_sha, merge_base_sha)
+        ensure_review_commits(Path.cwd(), args.head_sha, merge_base_sha, args.base_sha)
         result = measure(
             Path.cwd(), args.base_sha, args.head_sha,
             merge_base_sha=merge_base_sha,

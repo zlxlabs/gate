@@ -304,6 +304,8 @@ def evaluate(
     caller_checks: str = "",
     caller_signal: str = "",
     preflight_result: str = "",
+    preflight_job_result: str = "",
+    preflight_reason: str = "",
     repository: str | None = None,
     prior_eligible_run_ids: Sequence[int] = (),
     convergence_history_status: str = "history_unavailable",
@@ -325,6 +327,13 @@ def evaluate(
     notes: list[str] = []
     problems: list[str] = []
     synthetic: Optional[dict[str, Any]] = None
+    # A deterministic preflight block takes precedence over review and over
+    # any disposition receipt.  A failed job without a block is infrastructure.
+    if preflight_job_result:
+        if preflight_result == "blocked" and preflight_job_result in ("success", "failure"):
+            return Outcome(ok=False, problems=["preflight blocked"], classification="ci_failure", reason_code="preflight_failed", gate_result="fail")
+        if preflight_job_result != "success" or preflight_result != "success" or preflight_reason != "none":
+            return Outcome(ok=False, problems=["preflight unavailable or inconsistent"], classification="review_unavailable", reason_code="preflight_infra", gate_result="unavailable")
     if not isinstance(pr_author, str) or not pr_author:
         return Outcome(ok=False, problems=["PR author missing or is not a non-empty string — fail-closed"], classification="review_unavailable", reason_code="primary_unavailable", gate_result="unavailable")
     if pr_author == "dependabot[bot]" and not (is_draft is True and primary_result == "skipped"):

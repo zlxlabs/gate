@@ -1,5 +1,5 @@
 """Domain-specific Required Gate v2 contract tests."""
-from test_gate_v2_contract import ABANDONED_FIXTURE, GATE_AGGREGATOR_JOB_NAMES, ISSUE_101_RUN_STARTED_AT, PRIMARY_RESULT_EXPR, PRIMARY_RESULT_RAW_EXPR, _assert_ledger_scheduling_contract, _evaluate_ledger_if, _evaluate_primary_result_expr, _issue_101_attempt2_jobs, _jobs, _ledger_resolver_python, _load_workflow, _prior_terminal_artifacts, _run_ledger_resolver, _silo_prefix, _write_ledger_gh_stub, ast, json, os, pytest, subprocess, time
+from test_gate_v2_contract import ABANDONED_FIXTURE, GATE_AGGREGATOR_JOB_NAMES, ISSUE_101_RUN_STARTED_AT, PRIMARY_RESULT_EXPR, PRIMARY_RESULT_RAW_EXPR, REVIEW_EXPECTED_IF, _assert_ledger_scheduling_contract, _evaluate_ledger_if, _evaluate_primary_result_expr, _issue_101_attempt2_jobs, _jobs, _ledger_resolver_python, _load_workflow, _prior_terminal_artifacts, _run_ledger_resolver, _silo_prefix, _write_ledger_gh_stub, ast, json, os, pytest, subprocess, time
 
 @pytest.mark.parametrize("raw_result", ["", "abandoned", "weird_future_value"])
 def test_ledger_resolver_records_out_of_domain_primary_as_cancelled(tmp_path, raw_result):
@@ -25,6 +25,24 @@ def test_ledger_resolver_records_out_of_domain_primary_as_cancelled(tmp_path, ra
     assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-1')}" in output
     assert f"::warning::PRIMARY_RESULT normalized from {raw_result!r} to 'cancelled'" in combined
 
+def test_ledger_resolver_allows_quality_skipped_by_current_preflight(tmp_path):
+    artifacts = [{"name": "gate-terminal-v1-1", "expired": False, "id": 201}]
+    result, output = _run_ledger_resolver(
+        tmp_path, artifacts=artifacts, current=1, review_expected="true",
+        extra_env={
+            "QUALITY_LEDGER_INPUT_UPLOAD": "",
+            "QUALITY_RESULT": "skipped", "QUALITY_JOB_RESULT": "skipped",
+            "PRIMARY_RESULT": "skipped", "PRIMARY_RESULT_RAW": "skipped",
+            "PREFLIGHT_JOB_RESULT": "success", "QUALITY_PREFLIGHT_RESULT": "blocked",
+        },
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    fields = dict(line.split("=", 1) for line in output.splitlines())
+    assert fields["input_artifact_id"] == ""
+    assert fields["input_short_circuited"] == "true"
+    assert "current preflight fields are read from the preflight job" in result.stdout
+
+
 def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     raw, _ = _load_workflow()
     quality_steps = raw["jobs"]["quality"]["steps"]
@@ -38,8 +56,8 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     build_index = next(i for i, step in enumerate(steps) if step.get("name") == "Build v2 review effectiveness ledger")
     upload_index = next(i for i, step in enumerate(steps) if step.get("name") == "Upload v2 review effectiveness ledger")
 
-    assert ledger["needs"] == ["quality", "primary", "gate", "classify_pr_paths"]
-    assert ledger["if"] == "always()"
+    assert ledger["needs"] == ["quality", "preflight", "primary", "gate", "classify_pr_paths"]
+    assert ledger["if"] == "${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}"
     assert ledger["continue-on-error"] is True
     assert not any(step.get("name") == "Build v2 review effectiveness ledger" for step in gate_steps)
     assert not any(step.get("name") == "Upload v2 review effectiveness ledger" for step in gate_steps)
@@ -87,7 +105,10 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     assert build["id"] == "build-review-ledger"
     assert build["uses"] == "./_gate-aggregator-src/.github/actions/review-ledger"
     assert build["with"]["audit-path"] == "${{ runner.temp }}/primary-audit/primary-review-audit.json"
-    assert build["with"]["codex-expected"] == raw["jobs"]["primary"]["if"]
+    materialize = next(step for step in steps if step.get("name") == "Materialize current preflight ledger input")
+    assert materialize["env"]["PREFLIGHT_JSON_B64"] == "${{ needs.preflight.outputs.preflight_json_b64 }}"
+    assert build["with"]["preflight-path"] == "${{ runner.temp }}/current-preflight.json"
+    assert build["with"]["codex-expected"] == REVIEW_EXPECTED_IF
     assert build["with"]["codex-waived"] is False
     assert build["with"]["expected-repository-id"] == "${{ github.repository_id }}"
     assert build["with"]["expected-base-sha"] == "${{ github.event.pull_request.base.sha }}"
@@ -254,7 +275,7 @@ def test_ledger_resolver_is_strict_about_current_run_artifact_attempts():
     resolver = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Resolve v2 ledger artifacts")
     assert resolver["if"] == "always()"
     assert resolver["env"]["CURRENT_ATTEMPT"] == "${{ github.run_attempt }}"
-    assert resolver["env"]["REVIEW_EXPECTED"] == raw["jobs"]["primary"]["if"]
+    assert resolver["env"]["REVIEW_EXPECTED"] == REVIEW_EXPECTED_IF
     run = resolver["run"]
     for marker in (
         "$SILO_EXEC", "resolve", "--attempt",
