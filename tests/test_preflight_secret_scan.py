@@ -38,11 +38,12 @@ def repo(tmp_path, monkeypatch):
 
 def test_export_uses_regular_git_blobs_and_disables_inline_allowlist(repo, tmp_path):
     path, base = repo
+    baseline_body = json.dumps(
+        {"results": {"ordinary.txt": [{"type": "Token", "hashed_" + "secret": "a" * 40}]}}
+    ) + "\n"
+    (path / ".secrets.baseline").write_text(baseline_body, encoding="utf-8")
+    base = _commit(path, "add trusted baseline")
     (path / "ordinary.txt").write_text("token # pragma: allowlist secret\n", encoding="utf-8")
-    (path / ".secrets.baseline").write_text(
-        json.dumps({"results": {"ordinary.txt": [{"type": "Token", "hashed_" + "secret": "a" * 40}]}}) + "\n",
-        encoding="utf-8",
-    )
     os.symlink("/etc/passwd", path / "escape")
     (path / "directory").mkdir()
     (path / "directory" / "nested.txt").write_text("nested", encoding="utf-8")
@@ -54,6 +55,18 @@ def test_export_uses_regular_git_blobs_and_disables_inline_allowlist(repo, tmp_p
     assert not (tmp_path / "out/.secrets.baseline").exists()
     assert (tmp_path / "out/ordinary.txt").read_bytes() == b"token \n"
     assert not (tmp_path / "out/escape").exists()
+
+    # Modifying the root baseline must still export non-hash fields so smuggled secrets are scanned.
+    tampered = json.dumps(
+        {"results": {"ordinary.txt": [{"type": "Token", "hashed_" + "secret": "a" * 40, "smuggled": "raw-token-value"}]}}
+    ) + "\n"
+    (path / ".secrets.baseline").write_text(tampered, encoding="utf-8")
+    _git(path, "add", ".secrets.baseline")
+    exported2, _ = scanner.export_blobs(base, tmp_path / "out2")
+    assert ".secrets.baseline" in exported2
+    exported_baseline = (tmp_path / "out2/.secrets.baseline").read_text(encoding="utf-8")
+    assert "raw-token-value" in exported_baseline
+    assert "a" * 40 not in exported_baseline
 
 
 def test_export_supports_non_utf8_git_paths(repo, tmp_path):

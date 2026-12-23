@@ -15,6 +15,7 @@ from collections import Counter
 from pathlib import Path, PurePosixPath
 
 INLINE_ALLOWLIST = re.compile(rb"#\s*pragma:\s*allowlist\s*secret")
+HEX40 = re.compile(r"^[0-9a-f]{40}$")
 REGULAR_MODES = {b"100644", b"100755"}
 EXPECTED_DETECTOR_VERSION = "1.5.0"
 
@@ -63,6 +64,26 @@ def _exclude_patterns(base_sha: str) -> tuple[str, ...]:
     )
 
 
+def _sanitize_modified_baseline(blob: bytes) -> bytes:
+    """Strip only valid 40-hex hashed_secret values so modified baselines stay scannable."""
+    try:
+        payload = json.loads(blob.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return blob
+    if not isinstance(payload, dict) or not isinstance(payload.get("results"), dict):
+        return blob
+    for entries in payload["results"].values():
+        if not isinstance(entries, list):
+            return blob
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return blob
+            hs = entry.get("hashed_secret")
+            if isinstance(hs, str) and HEX40.fullmatch(hs):
+                entry["hashed_secret"] = ""
+    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
 def export_blobs(base_sha: str, destination: Path) -> tuple[list[str], tuple[str, ...]]:
     """Export index stage-zero regular blobs; symlinks and gitlinks are never opened."""
     try:
@@ -70,6 +91,7 @@ def export_blobs(base_sha: str, destination: Path) -> tuple[list[str], tuple[str
     except (OSError, subprocess.CalledProcessError) as exc:
         raise ScanUnavailable("git index unavailable") from exc
     patterns = _exclude_patterns(base_sha)
+    trusted_baseline = _trusted_blob(base_sha, ".secrets.baseline")
     exported: list[str] = []
     for record in listing.split(b"\0"):
         if not record:
@@ -82,12 +104,19 @@ def export_blobs(base_sha: str, destination: Path) -> tuple[list[str], tuple[str
         if stage != b"0" or mode not in REGULAR_MODES:
             continue
         path = _safe_relative(raw_path)
-        if path == ".secrets.baseline" or _excluded(path, patterns):
+        if _excluded(path, patterns):
             continue
+        try:
+            blob = _git([b"cat-file", b"blob", oid]).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ScanUnavailable("git blob unavailable") from exc
+        if path == ".secrets.baseline":
+            if trusted_baseline is not None and blob == trusted_baseline:
+                continue
+            blob = _sanitize_modified_baseline(blob)
         target = destination.joinpath(*PurePosixPath(path).parts)
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            blob = _git([b"cat-file", b"blob", oid]).stdout
             # detect-secrets otherwise honours this PR-controlled inline bypass.
             target.write_bytes(INLINE_ALLOWLIST.sub(b"", blob))
         except (OSError, subprocess.CalledProcessError) as exc:
