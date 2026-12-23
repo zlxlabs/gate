@@ -155,12 +155,11 @@ def test_shadow_retirement_preserves_required_gate_classifier_routing_and_output
     assert "REVIEW_RESOLVED_POLICY_JSON" not in required_text
 
     required_job = required_raw["jobs"]["classify_pr_paths"]
-    assert required_job.get("if") == "${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}"
+    assert required_job.get("if") == "always()"
     assert "needs" not in required_job
     assert required_job["runs-on"] == required_raw["jobs"]["gate"]["runs-on"]
     assert required_job["outputs"] == {
         "review_expected": "${{ steps.classify.outputs.review_expected }}",
-        "declared_only": "${{ steps.classify-declared.outputs.declared_only }}",
         "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
         "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",
         "reuse_caller_checks": "${{ steps.quality-reuse-lookup.outputs.reuse_caller_checks || steps.quality-reuse-defaults.outputs.reuse_caller_checks }}",
@@ -170,11 +169,9 @@ def test_shadow_retirement_preserves_required_gate_classifier_routing_and_output
 
     # Canonical locks also live in test_gate_v2_primary_contract.py:50 and test_gate_v2_extra_runner_label.py:113.
     primary_job = required_raw["jobs"]["primary"]
-    assert primary_job["needs"] == ["classify_pr_paths", "preflight"]
+    assert primary_job["needs"] == ["classify_pr_paths"]
     assert primary_job["if"] == (
-        "${{ needs.preflight.result == 'success' && "
-        "needs.preflight.outputs.preflight_result == 'success' && "
-        "github.event.pull_request.draft != true && "
+        "${{ github.event.pull_request.draft != true && "
         "github.event.pull_request.head.repo.full_name == github.repository && "
         "inputs.runner == 'self' && "
         "needs.classify_pr_paths.outputs.review_expected != 'false' && "

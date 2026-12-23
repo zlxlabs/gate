@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from test_gate_v2_contract import PRIMARY_RESULT_EXPR, REVIEW_EXPECTED_IF, _evaluate_ledger_if
+from test_gate_v2_contract import PRIMARY_RESULT_EXPR, _evaluate_ledger_if
 from test_gate_v2_quality_reuse import QUALITY_CALLER_CHECKS, QUALITY_PREFLIGHT_RESULT, QUALITY_RESULT
 from test_review_ledger import _aggregator
 from test_silo_store import _start_record_server
@@ -68,9 +68,7 @@ def ledger_replay(tmp_path):
         "github.token": "fixture", "github.repository": REPO, "github.repository_id": REPO_ID,
         "github.event.pull_request.head.sha": HEAD, "github.event.pull_request.number": PR,
         "github.run_id": RUN, "github.run_attempt": ATTEMPT, "runner.temp": tmp_path,
-        REVIEW_EXPECTED_IF[4:-3]: "true",  # observed REVIEW_EXPECTED and codex-expected
-        "needs.preflight.result": "success",
-        "needs.preflight.outputs.preflight_result": "success",
+        jobs["primary"]["if"][4:-3]: "true",  # observed REVIEW_EXPECTED and codex-expected
     }
     try:
         yield jobs, steps, env, values, server

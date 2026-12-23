@@ -216,7 +216,7 @@ def test_enforce_budget_locks_two_legs_plus_reserve_and_gate_reads_the_output():
     assert publish["env"]["AUTHOR_SOURCE"] == "${{ steps.enforce_legs.outputs.author_source }}"
     assert 'echo "release_mode=${AUTHOR_SOURCE:-}"' in publish["run"]
     gate = _raw()["jobs"]["gate"]
-    assert gate["needs"] == ["quality", "preflight", "primary", "classify_pr_paths", JOB]
+    assert gate["needs"] == ["quality", "primary", "classify_pr_paths", JOB]
     aggregate = next(
         step for step in gate["steps"] if step.get("name") == "Aggregate required verdict"
     )

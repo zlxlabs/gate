@@ -74,9 +74,6 @@ ENTRY_FILES = {
     # 无运行时安装；发送失败由调用方 continue-on-error 维持 fail-open。
     ".github/actions/notify/action.yml": "notify 槽通知包装器（跨仓共用，composite 调同目录 notify.py）",
     ".github/actions/notify/notify.py": "notify 槽通知发送本体（仅标准库，无运行时安装）",
-    # preflight 槽：零运行期装包，仅调用预装 detect-secrets 与纯标准库。
-    ".github/actions/preflight-secret-scan/action.yml": "preflight 槽集中密钥扫描包装器",
-    ".github/actions/preflight-secret-scan/scan_secrets.py": "preflight 槽集中 Git-blob 密钥扫描本体（仅调用预装 detect-secrets，纯标准库）",
     # quality 槽：仅调 git，无网络取包。
     ".github/actions/pr-size-preflight/preflight.py": "quality 槽 preflight 本体",
     ".github/actions/pr-size-preflight/action.yml": "quality 槽 preflight 包装器",
@@ -106,10 +103,7 @@ ENTRY_FILES = {
     ".github/actions/review-ledger/arbiter_release_ledger.py": "ledger 槽 arbiter_release 校验（仅标准库，由 build_ledger.py 加载）",
     "scripts/install_result_telemetry.py": "quality 槽共享 install-result 遥测（标准库 + du）",
     "scripts/legacy_python_pytest.py": "quality 槽 legacy Python 调用方 pytest 执行助手（纯标准库，不负责门禁运行时依赖安装）",
-    # preflight 槽：纯标准库安全契约格式校验。
-    "scripts/check_security_contract.py": "preflight 槽安全契约格式校验（纯标准库 + git）",
-    # quality/primary/advisor 入口判定（review-expected / declared_only 分类）。
-    "scripts/classify_advisor_paths.py": "classify_pr_paths 槽 human-review-paths 分类（纯标准库 + gh + 预装 gate-hub 模块）",
+    # quality/primary 入口判定（review-expected 分类）。
     "scripts/classify_pr_reviewable_paths.py": "quality/primary 入口分类",
     # 本仓 CI 入口：同属“运行期装包计费”相邻面，纳入防漂移。
     "scripts/check_pinned_uses.py": "本仓 CI pin 检查",

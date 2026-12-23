@@ -41,12 +41,11 @@ from test_gate_v2_contract import (
 def test_classify_job_always_runs_and_exposes_review_expected():
     raw, _ = _load_workflow()
     job = raw["jobs"][CLASSIFY_JOB_ID]
-    assert job.get("if") == "${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}"
+    assert job.get("if") == "always()"
     assert "needs" not in job
     assert job["runs-on"] == raw["jobs"]["gate"]["runs-on"]
     assert job["outputs"] == {
         "review_expected": "${{ steps.classify.outputs.review_expected }}",
-        "declared_only": "${{ steps.classify-declared.outputs.declared_only }}",
         "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
         "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",
         "reuse_caller_checks": "${{ steps.quality-reuse-lookup.outputs.reuse_caller_checks || steps.quality-reuse-defaults.outputs.reuse_caller_checks }}",
@@ -81,11 +80,10 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert 'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout' in checkout["run"]
     # Canonical locks also live in test_gate_v2_primary_contract.py:50 and test_gate_v2_extra_runner_label.py:113.
     primary_job = raw["jobs"]["primary"]
-    assert primary_job["needs"] == ["classify_pr_paths", "preflight"]
+    assert primary_job["needs"] == ["classify_pr_paths"]
     assert "== 'true'" not in primary_job["if"]
     assert primary_job["if"] == (
-        "${{ needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' && "
-        "github.event.pull_request.draft != true && "
+        "${{ github.event.pull_request.draft != true && "
         "github.event.pull_request.head.repo.full_name == github.repository && "
         "inputs.runner == 'self' && "
         "needs.classify_pr_paths.outputs.review_expected != 'false' && "
@@ -160,7 +158,7 @@ def test_workflow_sha_checkouts_use_centralized_bounded_retry():
                 assert_workflow_sha_checkout(step)
             if uses.startswith("actions/checkout"):
                 assert (step.get("with") or {}).get("ref") != "${{ job.workflow_sha }}"
-    assert len(sites) == 11
+    assert len(sites) == 10
     assert ("review_clearance", "Checkout clearance evaluator at this workflow's own commit") in sites
     producer = next(
         step for step in disposition["jobs"]["control"]["steps"]
@@ -278,7 +276,7 @@ def test_all_workflow_concurrency_mappings_use_only_github_supported_keys():
 def test_all_required_jobs_present():
     raw, _ = _load_workflow()
     assert set(raw["jobs"].keys()) == {
-        "classify_pr_paths", "preflight", "quality", "primary", "advisor", "gate", "ledger",
+        "classify_pr_paths", "quality", "primary", "advisor_classify", "advisor", "gate", "ledger",
         "reply_arbiter_enforce", "review_clearance",
     }
 

@@ -29,7 +29,7 @@ CLASSIFIER_GUARD_EQUIVALENT = (
     "!contains(fromJSON('[\"false\"]'), "
     "needs.classify_pr_paths.outputs.review_expected)"
 )
-DECLARED_ONLY_CONDITION = "needs.classify_pr_paths.outputs.declared_only == 'true'"
+DECLARED_ONLY_CONDITION = "needs.advisor_classify.outputs.declared_only == 'true'"
 HEAD_SHA = "h" * 40
 PARSED_VERDICTS = {
     "ADVISOR-VERDICT no_backdoor": "no_backdoor",
@@ -43,8 +43,9 @@ def _jobs():
 
 
 def _advisor_classify_step():
-    job = _jobs()["classify_pr_paths"]
-    return next(step for step in job["steps"] if step.get("id") == "classify-declared")
+    job = _jobs()["advisor_classify"]
+    assert len(job["steps"]) == 1
+    return job["steps"][0]
 
 
 def _advisor_step():
@@ -59,38 +60,45 @@ def _advisor_step():
 def test_advisor_shadow_is_replaced_by_the_isolated_job_pair():
     jobs = _jobs()
     assert "advisor_shadow" not in jobs
-    assert "advisor_classify" not in jobs
-    assert jobs["classify_pr_paths"]["outputs"]["declared_only"] == "${{ steps.classify-declared.outputs.declared_only }}"
+    assert jobs["advisor_classify"]["needs"] == ["classify_pr_paths"]
     # set equality: classify_pr_paths must be a DIRECT dependency (the needs
     # context exposes direct dependencies only — an indirect reference there
     # is a null-property bug actionlint correctly flags), and the pair stays
     # out of every legacy job's needs.
-    assert set(jobs["advisor"]["needs"]) == {"classify_pr_paths", "preflight"}
+    assert set(jobs["advisor"]["needs"]) == {"classify_pr_paths", "advisor_classify"}
     for name, job in jobs.items():
         if name in ("advisor_classify", "advisor"):
             continue
         # exact matches: 'advisor' is a substring of resolve_advisory's name
         assert not (set(job.get("needs", [])) & {"advisor_classify", "advisor"}), name
-    assert jobs["gate"]["needs"] == ["quality", "preflight", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
+    assert jobs["gate"]["needs"] == ["quality", "primary", "classify_pr_paths", "reply_arbiter_enforce"]
     assert "advisor" not in str(jobs["gate"])
 
 
 def test_advisor_classify_always_succeeds_and_exposes_declared_only():
     jobs = _jobs()
     primary = jobs["primary"]
-    classify = jobs["classify_pr_paths"]
-    assert "declared_only" in classify["outputs"]
+    classify = jobs["advisor_classify"]
+    expected_if = primary["if"].replace(CLASSIFIER_GUARD, CLASSIFIER_GUARD_EQUIVALENT)
+    assert expected_if != primary["if"]
+    assert classify["if"] == expected_if
+    assert classify["runs-on"] == primary["runs-on"]
+    # The JOB always succeeds: no job-level continue-on-error (the step below
+    # carries it), and its only output feeds the advisor job's skip condition.
     assert classify.get("continue-on-error") is not True
+    assert classify["outputs"] == {
+        "declared_only": "${{ steps.classify-declared.outputs.declared_only }}",
+    }
     step = _advisor_classify_step()
     assert step["id"] == "classify-declared"
     assert step["continue-on-error"] is True
-    run = (REPO_ROOT / "scripts/classify_advisor_paths.py").read_text(encoding="utf-8")
+    run = step["run"]
     assert "classify_human_required" in run
     assert 'hit.startswith("human:declared:")' in run
     assert "except Exception as exc:" in run  # equivalent full-exception catch
     assert "review-advisor" not in run  # the classify job never runs the advisor
     assert "ADVISOR-CLASSIFY declared_only={declared_only}" in run
-    assert "reason=classifier_failed type={type(exc).__name__}" in run
+    assert "reason={stage}_failed type={type(exc).__name__}" in run
     assert 'outputs.write(f"declared_only={declared_only}' in run
 
 
@@ -237,9 +245,6 @@ def _run_step(step, tmp_path, *, extra_env, summary, output=None, bin_dir=None,
 def _run_classify(tmp_path, mode, rule_hits="[]"):
     _make_hub(tmp_path / "hub", classifier_mode=mode, rule_hits=rule_hits)
     bin_dir = _make_gh(tmp_path / "bin")
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
-    (work_dir / "_gate-classify-src").symlink_to(REPO_ROOT)
     summary = tmp_path / "summary.md"
     output = tmp_path / "output.txt"
     proc = _run_step(
@@ -251,7 +256,7 @@ def _run_classify(tmp_path, mode, rule_hits="[]"):
             "BASE_SHA": "b" * 40, "HEAD_SHA": HEAD_SHA,
             "GH_TOKEN": "stub-token",
         },
-        summary=summary, output=output, bin_dir=bin_dir, cwd=work_dir,
+        summary=summary, output=output, bin_dir=bin_dir,
     )
     return (
         proc,
@@ -279,7 +284,7 @@ def test_advisor_classify_publishes_declared_only_and_always_exits_zero(
     if declared_only == "error":
         assert (
             f"ADVISOR-CLASSIFY declared_only=error "
-            f"reason=classifier_failed type=ValueError head={HEAD_SHA}"
+            f"reason=human_path_classification_failed type=ValueError head={HEAD_SHA}"
         ) in summary
     else:
         assert (
