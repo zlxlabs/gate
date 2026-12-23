@@ -25,6 +25,17 @@ def put(repo, name, content):
     ({'README.md': 'old\n'}, {'README.md': '[web](https://example.com) [anchor](#x)\n'}, 0),
     ({'README.md': 'old\n', 'ok.md': 'x'}, {'README.md': '[ok](ok.md#part)\n'}, 0),
     ({'docs/guides/a.md': '[file](../../docs/file.txt)', 'docs/file.txt': 'x'}, {'docs/file.txt': None}, 1),
+    ({'README.md': 'docs/archive/old.md', 'docs/archive/old.md': 'x'}, {'docs/archive/old.md': None}, 1),
+    ({'README.md': 'old'}, {'README.md': '++[bad](absent.md)'}, 1),
+    ({'docs/README.md': 'old'}, {'docs/README.md': '[bad](absent.md)'}, 1),
+    ({'component/README.md': 'old'}, {'component/README.md': '[bad](absent.md)'}, 1),
+    ({'tests/fixtures/README.md': 'old'}, {'tests/fixtures/README.md': '[bad](absent.md)'}, 0),
+    ({'README.md': 'old'}, {'README.md': '[bad](<space path.md>)'}, 1),
+    ({'README.md': 'old'}, {'README.md': '[bad](absent.md "title")'}, 1),
+    ({'README.md': 'old'}, {'README.md': '[id]: absent.md'}, 1),
+    ({'README.md': 'docs/file.txt.backup', 'docs/file.txt': 'x'}, {'docs/file.txt': None}, 0),
+    ({'README.md': 'old'}, {'README.md': '`[bad](absent.md)`\n```md\n[bad](missing.md)\n```\n~~~\n[bad](missing.md)\n~~~\n'}, 0),
+    ({'docs/guides/old.md': '[old](missing.md)\n' * 10}, {'docs/guides/old.md': None, 'docs/guides/new.md': '[old](missing.md)\n' * 10}, 0),
 ])
 def test_incremental_references(tmp_path, initial, changes, expected):
     git(tmp_path, 'init', '-q')
@@ -54,3 +65,23 @@ def test_missing_commit_fails(tmp_path):
     result = subprocess.run(['python3', str(GUARD), 'missing', 'also-missing'], cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode != 0
     assert '::error::docs-ref-guard:' in result.stderr
+
+
+def test_diverged_base_uses_merge_base(tmp_path):
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "config", "user.email", "test@example.com")
+    git(tmp_path, "config", "user.name", "Test")
+    put(tmp_path, "README.md", "start\n")
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-qm", "root")
+    git(tmp_path, "checkout", "-qb", "feature")
+    put(tmp_path, "README.md", "start\nfeature\n")
+    git(tmp_path, "commit", "-qam", "feature")
+    head = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "checkout", "-q", "--detach", "HEAD~1")
+    put(tmp_path, "README.md", "[old](missing.md)\nstart\n")
+    git(tmp_path, "commit", "-qam", "base")
+    base = git(tmp_path, "rev-parse", "HEAD")
+    git(tmp_path, "checkout", "-q", "feature")
+    result = subprocess.run(["python3", str(GUARD), base, head], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
