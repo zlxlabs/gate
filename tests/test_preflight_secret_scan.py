@@ -21,6 +21,7 @@ def test_findings_counter_and_detector_flags(monkeypatch, tmp_path):
     for name in ('HexHighEntropyString', 'Base64HighEntropyString', 'KeywordDetector'):
         assert ['--disable-plugin', name] == seen[0][seen[0].index(name)-1:seen[0].index(name)+1]
     assert '--no-verify' in seen[0] and '--all-files' in seen[0]
+    assert ['--disable-filter', 'detect_secrets.filters.allowlist.is_line_allowlisted'] == seen[0][seen[0].index('--disable-filter'):seen[0].index('--disable-filter') + 2]
 
 
 def test_delete_only_never_needs_detector(tmp_path):
@@ -81,7 +82,7 @@ def test_changed_blobs_baseline_pragma_and_duplicates(monkeypatch, tmp_path):
 
 
 def test_empty_before_is_not_scanned(monkeypatch, tmp_path):
-    monkeypatch.setattr(scanner, 'git', lambda args, reason: b'new\0' if 'diff' in args else b'')
+    monkeypatch.setattr(scanner, 'git', lambda args, reason: b'A\0new\0' if 'diff' in args else b'')
     monkeypatch.setattr(scanner, 'tree', lambda rev, paths: {'new': 'abc'} if rev == 'b' * 40 else {})
     monkeypatch.setattr(scanner, 'blob', lambda oid: b'content')
     monkeypatch.setattr(scanner, 'detector', lambda: 'fake')
@@ -94,9 +95,38 @@ def test_empty_before_is_not_scanned(monkeypatch, tmp_path):
 def test_unsafe_paths_rejected(monkeypatch):
     import pytest
     for path in (b'/outside', b'../outside'):
-        monkeypatch.setattr(scanner, 'git', lambda args, reason: path + b'\0')
+        monkeypatch.setattr(scanner, 'git', lambda args, reason: b'A\0' + path + b'\0')
         with pytest.raises(scanner.ScanUnavailable, match='git_blob_failed'):
             scanner.scan('a' * 40, 'b' * 40, 'c' * 40)
+
+
+def test_type_change_and_rename_compare_real_git_blobs(monkeypatch, tmp_path):
+    def git(*args):
+        return subprocess.check_output(['git', *args], cwd=tmp_path).decode().strip()
+    git('init', '-q')
+    git('config', 'user.email', 'test@example.invalid')
+    git('config', 'user.name', 'test')
+    (tmp_path / 'link').symlink_to('target')
+    (tmp_path / 'old').write_text('credential sample\n')
+    git('add', '.')
+    git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    (tmp_path / 'link').unlink()
+    (tmp_path / 'link').write_text('credential sample\n')
+    git('mv', 'old', 'new')
+    git('add', '.')
+    git('commit', '-qm', 'head')
+    head = git('rev-parse', 'HEAD')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(scanner, 'detector', lambda: 'fake')
+    seen = []
+    def fake_findings(binary, root):
+        files = {p.relative_to(root).as_posix(): p.read_text() for p in root.rglob('*') if p.is_file()}
+        seen.append(files)
+        return scanner.Counter({(path, 'kind', 'opaque'): text.count('credential') for path, text in files.items()})
+    monkeypatch.setattr(scanner, 'findings', fake_findings)
+    assert scanner.scan(base, head, None) == 1
+    assert seen == [{'new': 'credential sample\n'}, {'link': 'credential sample\n', 'new': 'credential sample\n'}]
 
 
 def test_all_unavailable_reasons_are_safe(monkeypatch, capsys):

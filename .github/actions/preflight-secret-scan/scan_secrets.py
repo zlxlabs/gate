@@ -76,7 +76,7 @@ def run(command, cwd, timeout):
 
 
 def findings(binary, root):
-    command = [binary, 'scan', '--no-verify', '--all-files', '--disable-plugin', 'HexHighEntropyString', '--disable-plugin', 'Base64HighEntropyString', '--disable-plugin', 'KeywordDetector', '.']
+    command = [binary, 'scan', '--no-verify', '--all-files', '--disable-filter', 'detect_secrets.filters.allowlist.is_line_allowlisted', '--disable-plugin', 'HexHighEntropyString', '--disable-plugin', 'Base64HighEntropyString', '--disable-plugin', 'KeywordDetector', '.']
     try:
         results = json.loads(run(command, root, 300))['results']
         if not isinstance(results, dict):
@@ -102,11 +102,22 @@ def scan(base, head, merge):
         merge = git(['merge-base', base, head], 'git_merge_base_failed').decode('ascii').strip()
         if not re.fullmatch('[0-9a-fA-F]{40}', merge):
             raise ScanUnavailable('git_merge_base_failed')
-    paths = git(['diff', '--name-only', '-z', '--diff-filter=ACMR', merge, head], 'git_diff_failed').split(b'\0')
-    paths = [os.fsdecode(p) for p in paths if p and p != b'.secrets.baseline']
+    records = iter(git(['diff', '--name-status', '-z', '-M', '--diff-filter=ACMRT', merge, head], 'git_diff_failed').split(b'\0'))
+    changes = {}
+    try:
+        for status in records:
+            if not status:
+                continue
+            first = os.fsdecode(next(records))
+            path = os.fsdecode(next(records)) if status[:1] in (b'R', b'C') else first
+            if path != '.secrets.baseline':
+                changes[path] = first
+    except StopIteration:
+        raise ScanUnavailable('git_diff_failed') from None
+    paths = list(changes)
     if not paths:
         return 0
-    for path in paths:
+    for path in [*paths, *changes.values()]:
         if os.path.isabs(path) or '..' in path.split('/') or '\x00' in path:
             raise ScanUnavailable('git_blob_failed')
     base_tree = tree(base, ['.gate/secret-scan-exclude'])
@@ -123,7 +134,8 @@ def scan(base, head, merge):
     paths = [p for p in paths if p in after_tree and not any(fnmatch.fnmatchcase(p, pattern) for pattern in patterns)]
     if not paths:
         return 0
-    before_tree = tree(merge, paths)
+    old_tree = tree(merge, [changes[p] for p in paths])
+    before_tree = {p: old_tree[changes[p]] for p in paths if changes[p] in old_tree}
     binary = detector()
     with tempfile.TemporaryDirectory(prefix='gate-secret-scan-') as temp:
         roots = [Path(temp) / 'before', Path(temp) / 'after']
