@@ -818,6 +818,15 @@ jobs:
         with:
           scan-root: ${{ github.workspace }}
 
+      - name: Docs reference guard
+        id: docs-ref-guard
+        if: ${{ github.event_name == 'pull_request' }}
+        continue-on-error: true
+        uses: ./_gate-action-src/.github/actions/docs-ref-guard
+        with:
+          base-sha: ${{ github.event.pull_request.base.sha }}
+          head-sha: ${{ github.event.pull_request.head.sha }}
+
       - name: Remove gate action source before caller checks
         if: always()
         run: |
@@ -1423,6 +1432,7 @@ jobs:
           RUN_QUALITY_EXIT_CODE: ${{ steps.run-quality.outputs.exit_code }}
           LINT_FORMAT_OUTCOME: ${{ steps.lint-format.outcome }}
           RETENTION_LINT_OUTCOME: ${{ steps.artifact-retention-lint.outcome }}
+          DOCS_REF_GUARD_OUTCOME: ${{ steps.docs-ref-guard.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
           RUN_TESTS_OUTCOME: ${{ steps.run-tests.outcome }}
           RUN_TESTS_TERMINATION: ${{ steps.run-tests.outputs.termination }}
@@ -1443,14 +1453,14 @@ jobs:
           echo "preflight_result=$preflight_result" >> "$GITHUB_OUTPUT"
           failed=0
           passed=0
-          for outcome in "$RUN_QUALITY_OUTCOME" "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$INSTALL_OUTCOME" "$RUN_TESTS_OUTCOME"; do
+          for outcome in "$RUN_QUALITY_OUTCOME" "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$DOCS_REF_GUARD_OUTCOME" "$INSTALL_OUTCOME" "$RUN_TESTS_OUTCOME"; do
             case "$outcome" in
               failure) failed=1 ;;
               success) passed=1 ;;
             esac
           done
           other_failed=0
-          for outcome in "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$INSTALL_OUTCOME"; do
+          for outcome in "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$DOCS_REF_GUARD_OUTCOME" "$INSTALL_OUTCOME"; do
             case "$outcome" in
               failure) other_failed=1 ;;
             esac

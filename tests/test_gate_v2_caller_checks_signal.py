@@ -101,7 +101,7 @@ def _run_entry(tmp_path: Path, cwd: Path, env_extra=None):
 def _run_record(tmp_path: Path, *, tests_outcome="success", tests_out=None,
                 quality_outcome="success", quality_out=None,
                 lint_outcome="success", install_outcome="success",
-                lint_retention_outcome="success"):
+                lint_retention_outcome="success", docs_ref_outcome="success"):
     tmp_path.mkdir(parents=True, exist_ok=True)
     tests_out = tests_out or {}
     quality_out = quality_out or {}
@@ -117,6 +117,7 @@ def _run_record(tmp_path: Path, *, tests_outcome="success", tests_out=None,
             "RUN_QUALITY_EXIT_CODE": quality_out.get("exit_code", ""),
             "LINT_FORMAT_OUTCOME": lint_outcome,
             "RETENTION_LINT_OUTCOME": lint_retention_outcome,
+            "DOCS_REF_GUARD_OUTCOME": docs_ref_outcome,
             "INSTALL_OUTCOME": install_outcome,
             "RUN_TESTS_OUTCOME": tests_outcome,
             "RUN_TESTS_TERMINATION": tests_out.get("termination", ""),
@@ -409,3 +410,13 @@ def test_e2e_entry_sigterm_reaches_quality_infra(tmp_path):
     assert terminal["gate_result"] == "unavailable"
     assert (terminal["classification"], terminal["reason_code"]) == ("review_unavailable", "quality_infra")
     assert "signal 15" in summary and "quality_infra" in summary
+
+
+def test_docs_ref_guard_wiring(tmp_path):
+    step = _step("docs-ref-guard")
+    assert step["continue-on-error"] is True
+    assert step["uses"] == "./_gate-action-src/.github/actions/docs-ref-guard"
+    record = _step("caller-checks-outcome")
+    assert record["env"]["DOCS_REF_GUARD_OUTCOME"] == "${{ steps.docs-ref-guard.outcome }}"
+    assert record["run"].count("$DOCS_REF_GUARD_OUTCOME") == 2
+    assert _run_record(tmp_path, docs_ref_outcome="failure")["caller_checks"] == "failed"

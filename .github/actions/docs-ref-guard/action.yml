@@ -1,0 +1,17 @@
+name: Docs reference guard
+description: Check incremental live documentation references
+inputs:
+  base-sha:
+    description: PR base commit
+    required: true
+  head-sha:
+    description: PR head commit
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+      run: python3 "$GITHUB_ACTION_PATH/guard.py" "$BASE_SHA" "$HEAD_SHA"
