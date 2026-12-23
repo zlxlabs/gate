@@ -860,10 +860,17 @@ def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes, 
             condition = {"IfNoneMatch": "*"}
         else:
             old = json.loads(_body_bytes(existing["Body"]).splitlines()[0])
+            if relation.get("history_status") == "unknown":
+                print("GATE-LEDGER-LATEST-SKIPPED reason=unverified_history")
+                return
             if not isinstance(old, dict) or any(type(old.get(field)) is not int for field in ("run_id", "run_attempt")):
                 raise ValueError("existing latest ledger requires integer run_id and run_attempt")
             if new <= (old["run_id"], old["run_attempt"]):
                 print("GATE-LEDGER-LATEST-SKIPPED reason=stale_run")
+                return
+            if (relation.get("history_status") == "available" and entry["run_id"] > old["run_id"]
+                    and relation.get("previous_run_id") != old["run_id"]):
+                print("GATE-LEDGER-LATEST-SKIPPED reason=stale_baseline")
                 return
             if not existing.get("ETag"):
                 raise ValueError("latest ledger missing ETag")

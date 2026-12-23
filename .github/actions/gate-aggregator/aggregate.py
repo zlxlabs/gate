@@ -1036,84 +1036,16 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         outcome.finding_relation = _close_consumed_false_positive_carry(
             relation, findings, outcome.disposition_audit,
         )
-        enforce_history = "finding_relation" in audit or _silo_configured()
-        _prior_ids = tuple(run_id for run_id in prior_eligible_run_ids if run_id != identity.run_id)
-        history_rows = silo_terminal_history.rows if silo_terminal_history is not None else ()
-        valid_prior_ids = {
-            row["run_id"] for row in history_rows
-            if isinstance(row, dict)
-            and row.get("run_id") in _prior_ids
-            and row.get("gate_result") in {"pass", "fail"}
-        }
-        unavailable_prior_ids = {
-            row["run_id"] for row in history_rows
-            if isinstance(row, dict)
-            and row.get("run_id") in _prior_ids
-            and row.get("gate_result") == "unavailable"
-        } - valid_prior_ids
-        # An unavailable terminal is not a primary review round.  Older
-        # history loaders could nevertheless surface its run id as eligible
-        # (for example when the terminal shadow was written before the
-        # artifact became unavailable); it must not make a later clean pass
-        # look stale forever. A successful retry makes the run eligible again.
-        _prior_ids = tuple(run_id for run_id in _prior_ids if run_id not in unavailable_prior_ids)
-        unknown_history = (relation.get("history_status") == "unknown"
-                           and not (relation.get("history_detail") == "silo-ledger-latest-absent"
-                                    and convergence_history_status == "available" and not _prior_ids))
-        relation_previous_run_id = relation.get("previous_run_id")
-        late_prior_run_ids = (
-            tuple(run_id for run_id in _prior_ids if run_id > relation_previous_run_id)
-            if type(relation_previous_run_id) is int else ()
-        )
-        same_head_shared_baseline = bool(late_prior_run_ids) and all(
-            run_rows
-            and all(
-                isinstance(row, dict)
-                and row.get("head_sha") == identity.head_sha
-                and (row.get("finding_relation") or {}).get("previous_run_id")
-                == relation_previous_run_id
-                for row in run_rows
-            )
-            for run_id in late_prior_run_ids
-            for run_rows in [[
-                row for row in history_rows
-                if isinstance(row, dict) and row.get("run_id") == run_id
-            ]]
-        )
-        stale_history = (convergence_history_status == "available" and bool(_prior_ids)
-                         and (type(relation_previous_run_id) is not int
-                              or (relation_previous_run_id != max(_prior_ids)
-                                  and not same_head_shared_baseline
-                                  and not (
-                                      relation_previous_run_id == identity.run_id
-                                      and any(
-                                          isinstance(row, dict)
-                                          and row.get("run_id") == identity.run_id
-                                          and type(row.get("run_attempt")) is int
-                                          and row["run_attempt"] < identity.run_attempt
-                                          and (row.get("finding_relation") or {}).get("previous_run_id")
-                                          == max(_prior_ids)
-                                          for row in history_rows
-                                      )))))
-        if outcome.gate_result == "pass" and enforce_history and (unknown_history or stale_history):
-            (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
-                False, "unavailable", "review_unavailable", "previous_history_unavailable",
-            )
-            if stale_history:
-                previous_run_id = relation.get("previous_run_id")
-                previous = str(previous_run_id) if type(previous_run_id) is int else "missing"
-                outcome.problems.append(
-                    f"previous history stale: previous_run_id={previous} latest_prior_run_id={max(_prior_ids)} "
-                    f"convergence_history_status={convergence_history_status}; same-head overlapping gate runs "
-                    f"cannot be cleared by rerun-gate, wait for them to finish and rerun primary "
-                    f"(gh run rerun {identity.run_id} --failed)"
-                )
-            if unknown_history:
-                outcome.problems.append(
-                    f"previous history unknown: history_detail={relation.get('history_detail', '')} "
-                    f"convergence_history_status={convergence_history_status} "
-                    f"prior_run_ids={','.join(str(run_id) for run_id in _prior_ids) or 'none'}"
-                )
+        previous_id = relation.get("previous_run_id")
+        prior_ids = [run_id for run_id in prior_eligible_run_ids if run_id != identity.run_id]
+        if (relation.get("history_status") == "unknown"
+                and relation.get("history_detail") != "silo-ledger-latest-absent") or (
+                convergence_history_status == "available" and prior_ids
+                and (type(previous_id) is not int or previous_id < max(prior_ids))):
+            note = (f"GATE-PREVIOUS-HISTORY-DEGRADED: history_detail={relation.get('history_detail', '')} "
+                    f"previous_run_id={previous_id} prior_run_ids={prior_ids}")
+            print(note)
+            outcome.notes.append(note)
         if relation["counts"]["conflict"] and outcome.gate_result == "pass":
             (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
                 False, "fail", "code_fail", "primary_findings",

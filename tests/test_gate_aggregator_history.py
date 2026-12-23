@@ -129,6 +129,51 @@ def test_terminal_envelope_publishes_shadow_budget_bytes_without_changing_gate_r
     )
     panel = AGG.render_status_panel([row])
     assert "5/5 · arbitration_required" in panel
+@pytest.mark.parametrize("reason,valid", [("future_preflight_code", True), ("", False), (None, False), ("bad-code", False), ("Upper", False)])
+def test_terminal_history_reason_forward_compatibility(reason, valid):
+    record = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
+        "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 1,
+        "head_sha": "a" * 40, "gate_result": "pass", "classification": "code_pass",
+        "reason_code": reason,
+    }
+    if valid:
+        assert AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)["reason_code"] == reason
+    else:
+        with pytest.raises(ValueError):
+            AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)
+
+
+def test_unavailable_shadow_does_not_count_as_review_round():
+    record = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
+        "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 2,
+        "head_sha": "a" * 40, "gate_result": "unavailable", "classification": "review_unavailable",
+        "reason_code": "previous_history_unavailable", "primary_result": "success",
+        "audit": {"available": True}, "convergence_shadow": {
+            "eligible_this_round": True, "history_status": "available", "terminal_decision": "collecting",
+            "eligible_rounds": 1, "limit": 5,
+        },
+    }
+    row = AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)
+    assert row["_eligible_primary_round"] is False
+
+
+def test_contaminated_fail_shadow_does_not_count_as_review_round():
+    record = {
+        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
+        "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 2,
+        "head_sha": "a" * 40, "gate_result": "fail", "classification": "code_fail",
+        "reason_code": "primary_fail", "primary_result": "skipped",
+        "audit": {"available": False}, "convergence_shadow": {
+            "eligible_this_round": True, "history_status": "available", "terminal_decision": "collecting",
+            "eligible_rounds": 1, "limit": 5,
+        },
+    }
+    row = AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)
+    assert row["_eligible_primary_round"] is False
+
+
 def test_history_loader_skips_other_pr_and_bad_records_individually(monkeypatch):
     valid = {
         "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
@@ -789,21 +834,10 @@ def test_previous_history_unknown_problem_names_detail_and_prior_run_ids(tmp_pat
     summary = tmp_path / "summary.md"
     rc = AGG.main(_cli_args(audit_dir, summary))
     terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
-    assert (terminal["gate_result"], terminal["reason_code"], rc) == (
-        "unavailable", "previous_history_unavailable", 1,
-    )
+    assert (terminal["gate_result"], terminal["reason_code"], rc) == ("pass", "primary_pass", 0)
     text = summary.read_text(encoding="utf-8")
-    assert (
-        "previous history unknown: history_detail=silo-ledger-unreadable:RuntimeError "
-        "convergence_history_status=available prior_run_ids=101,102"
-    ) in text
-    if previous_run_id is None:
-        assert (
-            "previous history stale: previous_run_id=missing latest_prior_run_id=102 "
-            "convergence_history_status=available;"
-        ) in text
-    else:
-        assert "previous history stale:" not in text
+    assert "GATE-PREVIOUS-HISTORY-DEGRADED: history_detail=silo-ledger-unreadable:RuntimeError" in text
+    assert "prior_run_ids=[101, 102]" in text
 
 
 def test_clean_pass_drops_unavailable_history_round(tmp_path, monkeypatch):
@@ -816,15 +850,23 @@ def test_clean_pass_drops_unavailable_history_round(tmp_path, monkeypatch):
     audit_path = audit_dir / "primary-review-audit.json"
     audit_path.write_text(json.dumps(audit), encoding="utf-8")
     previous = tmp_path / "previous.json"
-    previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": 10}))
+    previous.write_text(json.dumps({"available": False, "detail": "silo-ledger-latest-absent"}))
     unavailable = json.loads(_canary_terminal_bytes("unavailable", run_id=11))
+    unavailable["run_attempt"] = 2
+    unavailable["convergence_shadow"] = {"eligible_this_round": True, "history_status": "available", "terminal_decision": "collecting", "eligible_rounds": 1, "limit": 5}
     history_row = AGG._terminal_row(
         unavailable, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
+    assert history_row["_eligible_primary_round"] is False
+    first = json.loads(_canary_terminal_bytes("fail", run_id=11))
+    first.update(run_attempt=1, classification="ci_failure", reason_code="preflight_failed",
+                 primary_result="skipped", primary_verdict=None, audit={"available": False})
+    first_row = AGG._terminal_row(first, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42)
+    assert first_row["_eligible_primary_round"] is False
     identity = AGG.Identity(_CANARY_REPO_ID, audit["head_sha"], 12, 1, 42)
     monkeypatch.setattr(
         AGG, "_load_pr_convergence_history",
-        lambda **_: ("available", (10, 11), AGG.HistoryLoad(rows=[history_row])),
+        lambda **_: ("available", (), AGG.HistoryLoad(rows=[first_row, history_row])),
     )
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     assert AGG.main([

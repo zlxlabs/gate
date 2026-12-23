@@ -534,6 +534,7 @@ urllib.request.urlopen = urlopen
     else:
         assert "scan_complete" not in consumption
     if reason == "disposition_scan_incomplete":
+        assert terminal["convergence_shadow"]["eligible_this_round"] is False
         assert consumption["remaining_p1_ids"] == [receipt.finding_id]
         assert "Disposition receipts consumed:" not in summary.read_text()
     if case == "download-failed":

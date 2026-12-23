@@ -712,9 +712,24 @@ def evaluate(
             "after disposition/release — quality must run (quality_skipped) — fail-closed; "
             "rerun gate / review_clearance (or use gate_disposition.py rerun-gate) to schedule quality"
         )
+    # No classification path can publish pass while a blocking finding remains.
+    gate_result = {"code_pass": "pass", "code_fail": "fail", "expected_skip": "skipped", "ci_failure": "fail", "review_unavailable": "unavailable", "integration_error": "unavailable"}[outcome.classification]
+    remaining = outcome.disposition_audit and outcome.disposition_audit.remaining_p1_ids
+    if remaining and disposition_scan_issues and (gate_result == "pass" or outcome.reason_code == "primary_findings"):
+        gate_result = "unavailable"
+        outcome.classification, outcome.reason_code = "review_unavailable", "disposition_scan_incomplete"
+        outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
+        outcome.problems.append("disposition receipt scan incomplete; unresolved blocking findings cannot be adjudicated")
+    elif remaining and gate_result == "pass":
+        gate_result = "fail"
+        outcome.classification, outcome.reason_code = "code_fail", "primary_findings"
+        outcome.problems.append("primary review still has unresolved blocking findings")
+    outcome.gate_result = gate_result
+    outcome.ok = gate_result in ("pass", "skipped")
     if scope is not None:
         eligible_this_round = (
-            quality_result != "cancelled"
+            gate_result in ("pass", "fail")
+            and quality_result != "cancelled"
             and arbiter_enforce_result != "cancelled"
             and audit_available
             and audit_source is not None
@@ -731,18 +746,4 @@ def evaluate(
             ),
             "eligible_this_round": eligible_this_round,
         }
-    # No classification path can publish pass while a blocking finding remains.
-    gate_result = {"code_pass": "pass", "code_fail": "fail", "expected_skip": "skipped", "ci_failure": "fail", "review_unavailable": "unavailable", "integration_error": "unavailable"}[outcome.classification]
-    remaining = outcome.disposition_audit and outcome.disposition_audit.remaining_p1_ids
-    if remaining and disposition_scan_issues and (gate_result == "pass" or outcome.reason_code == "primary_findings"):
-        gate_result = "unavailable"
-        outcome.classification, outcome.reason_code = "review_unavailable", "disposition_scan_incomplete"
-        outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
-        outcome.problems.append("disposition receipt scan incomplete; unresolved blocking findings cannot be adjudicated")
-    elif remaining and gate_result == "pass":
-        gate_result = "fail"
-        outcome.classification, outcome.reason_code = "code_fail", "primary_findings"
-        outcome.problems.append("primary review still has unresolved blocking findings")
-    outcome.gate_result = gate_result
-    outcome.ok = gate_result in ("pass", "skipped")
     return outcome

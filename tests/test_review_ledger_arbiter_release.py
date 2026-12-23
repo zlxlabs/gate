@@ -149,7 +149,7 @@ def test_unknown_reason_code_degrades_history_instead_of_failing_the_fetch(monke
         "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
         "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 1,
         "head_sha": "a" * 40, "gate_result": "pass", "classification": "code_pass",
-        "reason_code": "not_a_reason",
+        "reason_code": "not-a-reason",
     }
     archive = __import__("io").BytesIO()
     with __import__("zipfile").ZipFile(archive, "w") as bundle:
