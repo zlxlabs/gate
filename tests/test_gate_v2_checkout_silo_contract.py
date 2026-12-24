@@ -45,7 +45,7 @@ def test_classify_job_always_runs_and_exposes_review_expected():
     assert "needs" not in job
     assert job["runs-on"] == raw["jobs"]["gate"]["runs-on"]
     assert job["outputs"] == {
-        "review_expected": "${{ steps.classify.outputs.review_expected }}",
+        "review_expected": "${{ (steps.classify.outputs.review_expected == 'false' || steps.classify-pure-revert.outputs.pure_revert == 'true') && 'false' || 'true' }}",
         "declared_only": "${{ steps.classify-declared.outputs.declared_only }}",
         "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
         "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",

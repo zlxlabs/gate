@@ -159,7 +159,7 @@ def test_shadow_retirement_preserves_required_gate_classifier_routing_and_output
     assert "needs" not in required_job
     assert required_job["runs-on"] == required_raw["jobs"]["gate"]["runs-on"]
     assert required_job["outputs"] == {
-        "review_expected": "${{ steps.classify.outputs.review_expected }}",
+        "review_expected": "${{ (steps.classify.outputs.review_expected == 'false' || steps.classify-pure-revert.outputs.pure_revert == 'true') && 'false' || 'true' }}",
         "declared_only": "${{ steps.classify-declared.outputs.declared_only }}",
         "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
         "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",

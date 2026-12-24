@@ -486,7 +486,7 @@ jobs:
     runs-on: ${{ (inputs.runner == 'self' && inputs.control_runner != 'github-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","codex"]') || fromJSON('["ubuntu-latest"]') }}
     timeout-minutes: 5
     outputs:
-      review_expected: ${{ steps.classify.outputs.review_expected }}
+      review_expected: ${{ (steps.classify.outputs.review_expected == 'false' || steps.classify-pure-revert.outputs.pure_revert == 'true') && 'false' || 'true' }}
       declared_only: ${{ steps.classify-declared.outputs.declared_only }}
       quality_reusable: ${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}
       reuse_source_run_id: ${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}
@@ -571,9 +571,35 @@ jobs:
             exit 0
           fi
 
+      - name: Verify pure git revert via tree equality
+        id: classify-pure-revert
+        if: ${{ steps.classify.outputs.review_expected != 'false' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'revert/') }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REMOTE_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          pr_output="$(mktemp)"
+          trap 'rm -f "$pr_output"' EXIT
+          rc=0
+          timeout -k 5s --foreground 45s python3 "_gate-classify-src/scripts/verify_pure_revert.py" fetch-and-verify \
+            --remote-url "$REMOTE_URL" \
+            --base-sha "$BASE_SHA" \
+            --head-sha "$HEAD_SHA" \
+            --github-output "$pr_output" || rc=$?
+          if [ "$rc" -eq 0 ] && grep -qx 'pure_revert=true' "$pr_output"; then
+            echo "pure_revert=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::classify_pr_paths: pure-revert verify rc=${rc}; review remains expected"
+            echo "pure_revert=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Classify human-declared paths
         id: classify-declared
-        if: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && !contains(fromJSON('["false"]'), steps.classify.outputs.review_expected) && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
+        if: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && !contains(fromJSON('["false"]'), steps.classify.outputs.review_expected) && steps.classify-pure-revert.outputs.pure_revert != 'true' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
