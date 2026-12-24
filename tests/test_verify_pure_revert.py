@@ -10,8 +10,10 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "verify_pure_revert.py"
+REAL_GIT = shutil.which("git") or "git"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-v2.yml"
 REVIEW_EXPECTED_OUTPUT_EXPR = (
     "${{ (steps.classify.outputs.review_expected == 'false' || "
@@ -551,3 +554,292 @@ def test_workflow_classify_pure_revert_step_run_cross_boundary(tmp_path):
     )
     assert crash_proc.returncode == 0, crash_proc.stderr
     assert crash_out == {"pure_revert": "false"}
+
+
+@pytest.mark.parametrize("protected_path", ["retro/acceptance-log.jsonl", "retro"])
+def test_protected_ledger_retro_paths_rejected(tmp_path, protected_path):
+    """Finding correctness_pure_revert_protected_ledger: retro/ never exempt."""
+    repo = _init_repo(tmp_path)
+    _write_commit(repo, {protected_path: "base ledger line\n"}, f"add {protected_path}")
+    culprit = _write_commit(
+        repo,
+        {protected_path: "culprit ledger append\n"},
+        f"append ledger {protected_path}",
+    )
+    base = _head(repo)
+    head = _make_revert_branch(repo, culprit)
+
+    proc, outputs = _run_script(tmp_path, repo, base, head)
+    assert proc.returncode == 0, proc.stderr
+    assert outputs == {"pure_revert": "false"}
+    assert "PURE-REVERT-VERIFY-FAILED reason=protected_ledger_path" in proc.stderr
+
+
+def test_near_miss_ledger_prefix_not_overblocked(tmp_path):
+    """Control: paths like retro-notes.md are not the protected retro/ ledger."""
+    repo = _init_repo(tmp_path)
+    _write_commit(repo, {"retro-notes.md": "v1\n"}, "add retro notes doc")
+    culprit = _write_commit(repo, {"retro-notes.md": "v2\n"}, "edit retro notes doc")
+    base = _head(repo)
+    head = _make_revert_branch(repo, culprit)
+    _, outputs = _run_script(tmp_path, repo, base, head)
+    assert outputs == {"pure_revert": "true"}
+
+
+def test_side_branch_culprit_not_on_base_first_parent_rejected(tmp_path):
+    """Finding correctness_culprit_not_on_base_first_parent.
+
+    `parent_sha` (P) is a general ancestor of `base_sha` (merge M) and `culprit`
+    (C) is on P's first-parent chain, yet neither lies on base's first-parent
+    chain because both came in via the merged side branch `topic`.
+    """
+    repo = _init_repo(tmp_path)
+    trunk = _head(repo)
+    _checkout_new_branch(repo, "topic", trunk)
+    culprit = _write_commit(repo, {"topic.txt": "bad side content\n"}, "side culprit C")
+    point = _write_commit(repo, {"topic_extra.txt": "extra on topic\n"}, "side tip P")
+    _git(repo, "checkout", "--quiet", "main")
+    _git(repo, "merge", "--no-ff", "--no-edit", "topic")
+    base = _head(repo)
+    base_first_parent = _git(repo, "rev-list", "--first-parent", base).stdout.split()
+    assert culprit not in base_first_parent
+    assert point not in base_first_parent
+
+    # Revert C starting from side-branch tip P (general ancestor of base).
+    branch_head = _make_revert_branch(repo, culprit, branch="revert/side", start=point)
+
+    proc, outputs = _run_script(tmp_path, repo, base, branch_head)
+    assert proc.returncode == 0
+    assert outputs == {"pure_revert": "false"}
+    assert "first-parent chain of base" in proc.stderr
+
+
+def _build_shallow_remote_repo(tmp_path: Path) -> tuple[Path, str, str]:
+    repo = _init_repo(tmp_path, "shallow-origin")
+    for i in range(1, 11):
+        _write_commit(repo, {f"pre{i}.txt": f"{i}\n"}, f"pre {i}")
+    culprit = _write_commit(repo, {"reverted.txt": "bad\n"}, "culprit add reverted.txt")
+    for i in range(1, 21):
+        _write_commit(repo, {f"mid{i}.txt": f"{i}\n"}, f"mid {i}")
+    branch_point = _head(repo)
+    _checkout_new_branch(repo, "revert/old-culprit", branch_point)
+    _git(repo, "revert", "--no-edit", culprit)
+    head = _head(repo)
+    _git(repo, "checkout", "--quiet", "main")
+    for i in range(1, 31):
+        _write_commit(repo, {f"post{i}.txt": f"{i}\n"}, f"post {i}")
+    base = _head(repo)
+
+    bare = tmp_path / "shallow-remote.git"
+    _git(tmp_path, "clone", "--quiet", "--bare", str(repo), str(bare))
+    return bare, base, head
+
+
+def test_fetch_and_verify_bounded_deepen_recovers_shallow_chain(tmp_path):
+    """Finding correctness_shallow_history_gap_rejects_reverts.
+
+    Initial --depth 3 cannot reach parent/culprit on base's first-parent chain;
+    a single bounded --deepen repairs it, while a tiny --deepen cap stays false.
+    """
+    bare, base, head = _build_shallow_remote_repo(tmp_path)
+
+    ok_proc, ok_out = _run_script(
+        tmp_path,
+        None,
+        base,
+        head,
+        subcommand="fetch-and-verify",
+        extra_args=["--remote-url", bare.as_uri(), "--depth", "3"],
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert ok_out == {"pure_revert": "true"}, ok_proc.stderr
+
+    capped_proc, capped_out = _run_script(
+        tmp_path,
+        None,
+        base,
+        head,
+        subcommand="fetch-and-verify",
+        extra_args=[
+            "--remote-url",
+            bare.as_uri(),
+            "--depth",
+            "3",
+            "--deepen",
+            "5",
+        ],
+    )
+    assert capped_proc.returncode == 0
+    assert capped_out == {"pure_revert": "false"}
+
+
+def _write_git_wrapper(bin_dir: Path, body: str) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "git"
+    script.write_text(f"#!/bin/bash\nREAL_GIT={REAL_GIT!r}\n{body}\n", encoding="utf-8")
+    script.chmod(0o755)
+
+
+def _process_not_running(pid: int) -> bool:
+    stat = Path(f"/proc/{pid}/stat")
+    if not stat.exists():
+        return True
+    try:
+        fields = stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return True
+    return bool(fields) and fields[0] in {"Z", "X"}
+
+
+def test_sigterm_kills_git_group_and_cleans_temp_auth_dir(tmp_path):
+    """Finding reliability_outer_timeout_leaves_git_children."""
+    bin_dir = tmp_path / "bin"
+    markers = tmp_path / "markers"
+    markers.mkdir()
+    # Wrapper delegates non-fetch calls to real git, and on `fetch` spawns a
+    # detached grandchild sleeper in its process group then blocks forever.
+    _write_git_wrapper(
+        bin_dir,
+        f"""is_fetch=0
+for arg in "$@"; do
+  if [ "$arg" = "fetch" ]; then is_fetch=1; fi
+done
+if [ "$is_fetch" = "1" ]; then
+  echo $$ > {str(markers / 'wrapper.pid')!r}
+  sleep 300 &
+  echo $! > {str(markers / 'child.pid')!r}
+  touch {str(markers / 'started')!r}
+  sleep 300
+  exit 99
+fi
+exec "$REAL_GIT" "$@"\n""",
+    )
+    tmp_sys = tmp_path / "system-tmp"
+    tmp_sys.mkdir()
+    out_file = tmp_path / "sigterm_github_output"
+    out_file.write_text("", encoding="utf-8")
+
+    env = _env()
+    env.update(
+        {
+            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+            "TMPDIR": str(tmp_sys),
+            "GH_TOKEN": "ghp_sigterm_handler_secret_token_0123456789",
+            "MARKER_DIR": str(markers),
+        }
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "fetch-and-verify",
+            "--remote-url",
+            "https://example.invalid/org/repo.git",
+            "--base-sha",
+            "a" * 40,
+            "--head-sha",
+            "b" * 40,
+            "--github-output",
+            str(out_file),
+            "--fetch-timeout",
+            "60",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    wrapper_pid = child_pid = 0
+    try:
+        deadline = time.monotonic() + 15
+        temp_dirs: list[Path] = []
+        while time.monotonic() < deadline:
+            started = (markers / "started").exists()
+            temp_dirs = [
+                d for d in tmp_sys.glob("verify-pure-revert-*") if (d / "git-http.conf").exists()
+            ]
+            if started and temp_dirs:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.05)
+
+        assert (markers / "started").exists(), "stub git fetch never started"
+        assert len(temp_dirs) == 1, f"expected one temp dir, got {temp_dirs}"
+        temp_dir = temp_dirs[0]
+        cfg_text = (temp_dir / "git-http.conf").read_text(encoding="utf-8")
+        assert "extraheader" in cfg_text
+        wrapper_pid = int((markers / "wrapper.pid").read_text().strip())
+        child_pid = int((markers / "child.pid").read_text().strip())
+        assert not _process_not_running(child_pid), "sleeper child should be running"
+
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=10)
+
+    assert proc.returncode == -signal.SIGTERM, (proc.returncode, stderr)
+    assert "PURE-REVERT-VERIFY-FAILED" in stderr
+    assert not temp_dir.exists(), f"temp auth dir survived SIGTERM: {temp_dir}"
+    assert not list(tmp_sys.glob("verify-pure-revert-*"))
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if _process_not_running(wrapper_pid) and _process_not_running(child_pid):
+            break
+        time.sleep(0.05)
+    assert _process_not_running(wrapper_pid), f"git wrapper {wrapper_pid} still running"
+    assert _process_not_running(child_pid), f"grandchild git child {child_pid} still running"
+
+
+def test_merge_tree_unknown_option_classified_unsupported(tmp_path):
+    """Finding compatibility_merge_tree_option_requires_new_git."""
+    repo = _init_repo(tmp_path)
+    culprit = _write_commit(repo, {"app.py": "bad\n"}, "culprit")
+    base = _head(repo)
+    head = _make_revert_branch(repo, culprit)
+
+    bin_dir = tmp_path / "old-git-bin"
+    _write_git_wrapper(
+        bin_dir,
+        """is_mt=0
+for arg in "$@"; do
+  if [ "$arg" = "merge-tree" ]; then is_mt=1; fi
+done
+if [ "$is_mt" = "1" ]; then
+  printf "error: unknown option 'write-tree'\\nusage: git merge-tree <base-tree> <branch1> <branch2>\\n" >&2
+  exit 129
+fi
+exec "$REAL_GIT" "$@"\n""",
+    )
+    out_file = tmp_path / "unsupported_out.txt"
+    env = _env()
+    env["PATH"] = str(bin_dir) + os.pathsep + os.environ["PATH"]
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "verify",
+            "--repo-dir",
+            str(repo),
+            "--base-sha",
+            base,
+            "--head-sha",
+            head,
+            "--github-output",
+            str(out_file),
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert _parse_github_output(out_file.read_text(encoding="utf-8")) == {"pure_revert": "false"}
+    assert proc.stdout.splitlines()[-1] == "pure_revert=false"
+    assert "PURE-REVERT-VERIFY-FAILED reason=git_merge_tree_unsupported" in proc.stderr

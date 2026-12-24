@@ -4,17 +4,20 @@
 A pull request is a pure revert ONLY when every deterministic invariant holds:
 
 1. `head_sha` is a single-parent commit; its sole parent is `parent_sha`.
-2. `parent_sha` is an ancestor of `base_sha` (`git merge-base --is-ancestor`).
+2. Both `parent_sha` and `culprit_sha` lie on `git rev-list --first-parent base_sha`
+   (with `culprit_sha` at or after `parent_sha` on that chain).
 3. Its commit message contains exactly 1 distinct `This reverts commit <40hex>`
    reference (an optional trailing period is accepted).
-4. `culprit_sha` appears on `git rev-list --first-parent parent_sha` and
-   `<culprit_sha>^1` exists (`culprit` is not a root commit).
+4. `<culprit_sha>^1` exists (`culprit` is not a root commit).
 5. `git merge-tree --write-tree --merge-base=<culprit_sha> <parent_sha> <culprit_parent_sha>`
    exits 0 and emits a tree SHA byte-for-byte equal to `head_sha`'s tree.
+6. Neither `diff-tree` paths of `<culprit_parent_sha>..<culprit_sha>` nor
+   `<parent_sha>..<head_sha>` touch the protected ledger (`retro` / `retro/`).
 
 Branch name is NEVER a trust input here. Any missing object, timeout, network
-failure, non-zero merge-tree (conflict), or unexpected error fails CLOSED to
-`pure_revert=false` so the normal `primary` review still runs.
+failure, non-zero merge-tree (conflict), unsupported git merge-tree options, or
+unexpected error fails CLOSED to `pure_revert=false` so the normal `primary`
+review still runs.
 
 Subcommands:
 - `verify --repo-dir <git_dir> --base-sha <40hex> --head-sha <40hex> [--github-output <path>]`
@@ -30,10 +33,12 @@ import argparse
 import base64
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Mapping, Sequence
 from urllib.parse import urlparse
@@ -48,6 +53,14 @@ _REVERTS_RE = re.compile(r"This reverts commit ([0-9a-fA-F]{40})\.?")
 DEFAULT_GIT_TIMEOUT = 10.0
 DEFAULT_FETCH_TIMEOUT = 10.0
 DEFAULT_FETCH_DEPTH = 200
+DEFAULT_DEEPEN = 2000
+MAX_FETCH_DEPTH = 10000
+MAX_DEEPEN = 20000
+FETCH_TOTAL_BUDGET_SECONDS = 35.0
+PROTECTED_LEDGER_ROOT = "retro"
+
+_ACTIVE_GIT_PROCS: set[subprocess.Popen[str]] = set()
+_ACTIVE_TEMP_DIRS: set[Path] = set()
 
 
 def _one_line(text: str, limit: int = 400) -> str:
@@ -77,16 +90,78 @@ def _run_git(
         text=True,
         start_new_session=True,
     )
+    _ACTIVE_GIT_PROCS.add(proc)
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as exc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise TimeoutError(f"git {' '.join(args[:2])} timed out after {timeout}s") from exc
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    finally:
+        _ACTIVE_GIT_PROCS.discard(proc)
+
+
+def _handle_termination_signal(signum: int, _frame: object) -> None:
+    """Kill active git process groups and remove temp auth config before dying."""
+    for proc in list(_ACTIVE_GIT_PROCS):
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
-        proc.communicate()
-        raise TimeoutError(f"git {' '.join(args[:2])} timed out after {timeout}s") from exc
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    for path in list(_ACTIVE_TEMP_DIRS):
+        shutil.rmtree(path, ignore_errors=True)
+    _ACTIVE_TEMP_DIRS.clear()
+    os.write(
+        2,
+        f"::notice::{FAILURE_MARKER} reason=signal_{signum}_terminated\n".encode("utf-8"),
+    )
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _budget_timeout(cap_seconds: float, deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("fetch-and-verify total budget exhausted")
+    return min(cap_seconds, remaining)
+
+
+def _first_parent_chain(
+    repo_dir: Path,
+    rev: str,
+    *,
+    git_timeout: float,
+    env: Mapping[str, str] | None,
+) -> list[str] | None:
+    proc = _run_git(
+        repo_dir,
+        ["rev-list", "--first-parent", rev],
+        timeout=git_timeout,
+        env=env,
+    )
+    if proc.returncode != 0:
+        return None
+    return [line.strip().lower() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def _chain_covers_revert(base_chain: Sequence[str] | None, parent_sha: str, culprit_sha: str) -> bool:
+    if base_chain is None or parent_sha not in base_chain or culprit_sha not in base_chain:
+        return False
+    return base_chain.index(culprit_sha) >= base_chain.index(parent_sha)
+
+
+def _is_protected_ledger_path(path: str) -> bool:
+    return path == PROTECTED_LEDGER_ROOT or path.startswith(PROTECTED_LEDGER_ROOT + "/")
+
+
+def _is_merge_tree_unsupported(stderr: str) -> bool:
+    text = stderr.lower()
+    return "unknown option" in text or "unknown switch" in text
 
 
 def _commit_parts(raw: str) -> tuple[list[str], str, str]:
@@ -140,20 +215,20 @@ def _verify_pure_revert_inner(
         return False, f"head is not a single-parent commit (parents={len(parents)})"
     parent_sha = parents[0]
 
-    ancestor = _run_git(
-        repo_dir,
-        ["merge-base", "--is-ancestor", parent_sha, base_sha],
-        timeout=git_timeout,
-        env=env,
-    )
-    if ancestor.returncode != 0:
-        if ancestor.returncode == 1:
-            return False, f"parent {parent_sha} is not an ancestor of base {base_sha}"
-        return False, f"merge-base --is-ancestor failed rc={ancestor.returncode}"
-
     culprit_sha, culprit_err = _extract_culprit(message)
     if culprit_sha is None:
         return False, culprit_err
+
+    base_chain = _first_parent_chain(
+        repo_dir, base_sha, git_timeout=git_timeout, env=env
+    )
+    if base_chain is None:
+        return False, f"rev-list --first-parent failed for base {base_sha}"
+    if not _chain_covers_revert(base_chain, parent_sha, culprit_sha):
+        return False, (
+            f"parent {parent_sha} and culprit {culprit_sha} are not ordered on "
+            f"first-parent chain of base {base_sha}"
+        )
 
     culprit_proc = _run_git(
         repo_dir, ["cat-file", "commit", culprit_sha], timeout=git_timeout, env=env
@@ -167,18 +242,6 @@ def _verify_pure_revert_inner(
     # even if a shallow fetch grafted commit-parent links.
     culprit_first_parent = culprit_parents[0]
 
-    first_parent_list = _run_git(
-        repo_dir,
-        ["rev-list", "--first-parent", parent_sha],
-        timeout=git_timeout,
-        env=env,
-    )
-    if first_parent_list.returncode != 0:
-        return False, f"rev-list --first-parent failed rc={first_parent_list.returncode}"
-    chain = {line.strip().lower() for line in first_parent_list.stdout.splitlines()}
-    if culprit_sha not in chain:
-        return False, f"culprit {culprit_sha} is not on first-parent chain of {parent_sha}"
-
     parent_exists = _run_git(
         repo_dir,
         ["cat-file", "-e", f"{culprit_first_parent}^{{commit}}"],
@@ -187,6 +250,30 @@ def _verify_pure_revert_inner(
     )
     if parent_exists.returncode != 0:
         return False, f"culprit parent commit {culprit_first_parent} object missing"
+
+    for diff_from, diff_to in (
+        (culprit_first_parent, culprit_sha),
+        (parent_sha, head_sha),
+    ):
+        diff = _run_git(
+            repo_dir,
+            [
+                "diff-tree",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                diff_from,
+                diff_to,
+            ],
+            timeout=git_timeout,
+            env=env,
+        )
+        if diff.returncode != 0:
+            return False, f"diff-tree failed rc={diff.returncode} for {diff_from}..{diff_to}"
+        for changed_path in diff.stdout.split("\0"):
+            if changed_path and _is_protected_ledger_path(changed_path):
+                return False, "protected_ledger_path"
 
     merged = _run_git(
         repo_dir,
@@ -201,6 +288,8 @@ def _verify_pure_revert_inner(
         env=env,
     )
     if merged.returncode != 0:
+        if _is_merge_tree_unsupported(merged.stderr):
+            return False, "git_merge_tree_unsupported"
         return False, f"merge-tree exited rc={merged.returncode} (conflict or error)"
     merged_lines = merged.stdout.splitlines()
     merged_tree = merged_lines[0].strip().lower() if merged_lines else ""
@@ -272,129 +361,159 @@ def fetch_and_verify(
     head_sha: str,
     *,
     depth: int = DEFAULT_FETCH_DEPTH,
+    deepen: int = DEFAULT_DEEPEN,
     fetch_timeout: float = DEFAULT_FETCH_TIMEOUT,
     git_timeout: float = 8.0,
+    total_budget: float = FETCH_TOTAL_BUDGET_SECONDS,
 ) -> tuple[bool, str]:
     """Fetch minimal shallow closure into a temp repo, then verify purely."""
     if not _is_hex_sha(base_sha) or not _is_hex_sha(head_sha):
         return False, "invalid base_sha/head_sha format (expected 40 hex)"
-    if depth < 2:
-        return False, f"fetch depth must be >= 2 (got {depth})"
-    if fetch_timeout <= 0 or git_timeout <= 0:
-        return False, "fetch_timeout and git_timeout must be positive"
+    if depth < 2 or depth > MAX_FETCH_DEPTH:
+        return False, f"fetch depth out of bounds [2, {MAX_FETCH_DEPTH}] (got {depth})"
+    if deepen < 0 or deepen > MAX_DEEPEN:
+        return False, f"deepen out of bounds [0, {MAX_DEEPEN}] (got {deepen})"
+    if fetch_timeout <= 0 or git_timeout <= 0 or total_budget <= 0:
+        return False, "fetch_timeout, git_timeout and total_budget must be positive"
     base_sha = base_sha.lower()
     head_sha = head_sha.lower()
+    deadline = time.monotonic() + total_budget
     try:
         with tempfile.TemporaryDirectory(prefix="verify-pure-revert-") as tmp:
             work_dir = Path(tmp)
-            env = _build_fetch_env(work_dir, remote_url)
-            init = _run_git(work_dir, ["init", "--quiet"], timeout=git_timeout, env=env)
-            if init.returncode != 0:
-                return False, f"git init failed rc={init.returncode}"
-            added = _run_git(
-                work_dir,
-                ["remote", "add", "origin", remote_url],
-                timeout=git_timeout,
-                env=env,
-            )
-            if added.returncode != 0:
-                return False, f"git remote add failed rc={added.returncode}"
-
-            fetched = _run_git(
-                work_dir,
-                [
-                    "fetch",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    f"--depth={depth}",
-                    "origin",
-                    base_sha,
-                    head_sha,
-                ],
-                timeout=fetch_timeout,
-                env=env,
-            )
-            if fetched.returncode != 0:
-                return False, (
-                    f"fetch base/head failed rc={fetched.returncode}: "
-                    f"{_one_line(fetched.stderr, 200)}"
-                )
-
-            head_obj = _run_git(
-                work_dir, ["cat-file", "commit", head_sha], timeout=git_timeout, env=env
-            )
-            if head_obj.returncode != 0:
-                return False, "fetched head commit object unreadable"
+            _ACTIVE_TEMP_DIRS.add(work_dir)
             try:
-                _, _, message = _commit_parts(head_obj.stdout)
-                culprit_sha, _ = _extract_culprit(message)
-            except ValueError:
-                culprit_sha = None
+                env = _build_fetch_env(work_dir, remote_url)
 
-            if culprit_sha is not None:
-                cf = _run_git(
-                    work_dir,
-                    [
-                        "fetch",
-                        "--no-tags",
-                        "--no-recurse-submodules",
-                        f"--depth={depth}",
-                        "origin",
-                        culprit_sha,
-                    ],
-                    timeout=fetch_timeout,
-                    env=env,
-                )
-                if cf.returncode != 0:
-                    return False, (
-                        f"fetch culprit {culprit_sha} failed rc={cf.returncode}: "
-                        f"{_one_line(cf.stderr, 200)}"
-                    )
-                culprit_obj = _run_git(
-                    work_dir,
-                    ["cat-file", "commit", culprit_sha],
-                    timeout=git_timeout,
-                    env=env,
-                )
-                if culprit_obj.returncode == 0:
-                    try:
-                        c_parents, _, _ = _commit_parts(culprit_obj.stdout)
-                    except ValueError:
-                        c_parents = []
-                    if c_parents and _run_git(
+                def fetch_shas(shas: list[str], option: str) -> subprocess.CompletedProcess[str]:
+                    return _run_git(
                         work_dir,
-                        ["cat-file", "-e", f"{c_parents[0]}^{{commit}}"],
-                        timeout=git_timeout,
+                        [
+                            "fetch",
+                            "--no-tags",
+                            "--no-recurse-submodules",
+                            option,
+                            "origin",
+                            *shas,
+                        ],
+                        timeout=_budget_timeout(fetch_timeout, deadline),
                         env=env,
-                    ).returncode != 0:
-                        # Depth-1 fetch of just the parent commit closure (its
-                        # full tree/blobs included) without truncating history.
-                        pf = _run_git(
+                    )
+
+                init = _run_git(
+                    work_dir,
+                    ["init", "--quiet"],
+                    timeout=_budget_timeout(git_timeout, deadline),
+                    env=env,
+                )
+                if init.returncode != 0:
+                    return False, f"git init failed rc={init.returncode}"
+                added = _run_git(
+                    work_dir,
+                    ["remote", "add", "origin", remote_url],
+                    timeout=_budget_timeout(git_timeout, deadline),
+                    env=env,
+                )
+                if added.returncode != 0:
+                    return False, f"git remote add failed rc={added.returncode}"
+
+                fetched = fetch_shas([base_sha, head_sha], f"--depth={depth}")
+                if fetched.returncode != 0:
+                    return False, (
+                        f"fetch base/head failed rc={fetched.returncode}: "
+                        f"{_one_line(fetched.stderr, 200)}"
+                    )
+
+                head_obj = _run_git(
+                    work_dir,
+                    ["cat-file", "commit", head_sha],
+                    timeout=_budget_timeout(git_timeout, deadline),
+                    env=env,
+                )
+                if head_obj.returncode != 0:
+                    return False, "fetched head commit object unreadable"
+                culprit_sha = None
+                parent_sha = ""
+                try:
+                    head_parents, _, message = _commit_parts(head_obj.stdout)
+                    if len(head_parents) == 1:
+                        parent_sha = head_parents[0]
+                    culprit_sha, _ = _extract_culprit(message)
+                except ValueError:
+                    culprit_sha = None
+
+                if culprit_sha is not None and parent_sha:
+                    cf = fetch_shas([culprit_sha], "--depth=2")
+                    if cf.returncode != 0:
+                        return False, (
+                            f"fetch culprit {culprit_sha} failed rc={cf.returncode}: "
+                            f"{_one_line(cf.stderr, 200)}"
+                        )
+                    base_chain = _first_parent_chain(
+                        work_dir,
+                        base_sha,
+                        git_timeout=_budget_timeout(git_timeout, deadline),
+                        env=env,
+                    )
+                    if not _chain_covers_revert(base_chain, parent_sha, culprit_sha) and deepen > 0:
+                        # One bounded deepen pass reconnects base's first-parent
+                        # chain down to parent/culprit after shallow graft cuts.
+                        df = _run_git(
                             work_dir,
                             [
                                 "fetch",
                                 "--no-tags",
                                 "--no-recurse-submodules",
-                                "--depth=1",
+                                f"--deepen={deepen}",
                                 "origin",
-                                c_parents[0],
+                                base_sha,
+                                head_sha,
+                                culprit_sha,
                             ],
-                            timeout=fetch_timeout,
+                            timeout=_budget_timeout(fetch_timeout, deadline),
                             env=env,
                         )
-                        if pf.returncode != 0:
+                        if df.returncode != 0:
                             return False, (
-                                f"fetch culprit parent {c_parents[0]} failed "
-                                f"rc={pf.returncode}"
+                                f"bounded deepen failed rc={df.returncode}: "
+                                f"{_one_line(df.stderr, 200)}"
                             )
 
-            return verify_pure_revert(
-                work_dir,
-                base_sha,
-                head_sha,
-                git_timeout=git_timeout,
-                env=env,
-            )
+                    culprit_obj = _run_git(
+                        work_dir,
+                        ["cat-file", "commit", culprit_sha],
+                        timeout=_budget_timeout(git_timeout, deadline),
+                        env=env,
+                    )
+                    if culprit_obj.returncode == 0:
+                        try:
+                            c_parents, _, _ = _commit_parts(culprit_obj.stdout)
+                        except ValueError:
+                            c_parents = []
+                        if c_parents and _run_git(
+                            work_dir,
+                            ["cat-file", "-e", f"{c_parents[0]}^{{commit}}"],
+                            timeout=_budget_timeout(git_timeout, deadline),
+                            env=env,
+                        ).returncode != 0:
+                            # Depth-1 fetch of just the parent commit closure (its
+                            # full tree/blobs included) without truncating history.
+                            pf = fetch_shas([c_parents[0]], "--depth=1")
+                            if pf.returncode != 0:
+                                return False, (
+                                    f"fetch culprit parent {c_parents[0]} failed "
+                                    f"rc={pf.returncode}"
+                                )
+
+                return verify_pure_revert(
+                    work_dir,
+                    base_sha,
+                    head_sha,
+                    git_timeout=_budget_timeout(git_timeout, deadline),
+                    env=env,
+                )
+            finally:
+                _ACTIVE_TEMP_DIRS.discard(work_dir)
     except Exception as exc:  # timeout, network, OSError, etc. -> fail closed
         return False, f"{type(exc).__name__}: {_one_line(str(exc), 200)}"
 
@@ -406,7 +525,7 @@ def _emit_result(pure: bool, reason: str, github_output: Path | None) -> None:
     sys.stdout.write(line)
     sys.stdout.flush()
     marker = VERIFIED_MARKER if pure else FAILURE_MARKER
-    sys.stderr.write(f"::notice::{marker} pure_revert={value} reason={clean_reason}\n")
+    sys.stderr.write(f"::notice::{marker} reason={clean_reason} pure_revert={value}\n")
     sys.stderr.flush()
     if github_output is not None:
         github_output.parent.mkdir(parents=True, exist_ok=True)
@@ -438,6 +557,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     fetch_p.add_argument("--head-sha", required=True)
     fetch_p.add_argument("--github-output", default=default_output)
     fetch_p.add_argument("--depth", type=int, default=DEFAULT_FETCH_DEPTH)
+    fetch_p.add_argument("--deepen", type=int, default=DEFAULT_DEEPEN)
     fetch_p.add_argument("--fetch-timeout", type=float, default=DEFAULT_FETCH_TIMEOUT)
     fetch_p.add_argument("--git-timeout", type=float, default=8.0)
     return parser.parse_args(args_list)
@@ -445,6 +565,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    signal.signal(signal.SIGTERM, _handle_termination_signal)
+    signal.signal(signal.SIGINT, _handle_termination_signal)
     github_output = Path(args.github_output) if args.github_output else None
     try:
         if args.command == "fetch-and-verify":
@@ -453,6 +575,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.base_sha,
                 args.head_sha,
                 depth=args.depth,
+                deepen=args.deepen,
                 fetch_timeout=args.fetch_timeout,
                 git_timeout=args.git_timeout,
             )
