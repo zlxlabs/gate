@@ -724,7 +724,7 @@ exec "$REAL_GIT" "$@"\n""",
         {
             "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
             "TMPDIR": str(tmp_sys),
-            "GH_TOKEN": "ghp_sigterm_handler_secret_token_0123456789",
+            "GH_TOKEN": "dummy-sigterm-auth-value",
             "MARKER_DIR": str(markers),
         }
     )
