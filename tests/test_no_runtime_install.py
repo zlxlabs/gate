@@ -113,6 +113,7 @@ ENTRY_FILES = {
     # quality/primary/advisor 入口判定（review-expected / declared_only 分类）。
     "scripts/classify_advisor_paths.py": "classify_pr_paths 槽 human-review-paths 分类（纯标准库 + gh + 预装 gate-hub 模块）",
     "scripts/classify_pr_reviewable_paths.py": "quality/primary 入口分类",
+    "scripts/verify_pure_revert.py": "classify_pr_paths 槽纯回滚密码学验真（纯标准库 + git merge-tree，gate#612）",
     "scripts/check_security_contract.py": "preflight 槽安全契约校验（只读 git index，标准库）",
     "scripts/classify_advisor_paths.py": "preflight 槽 advisor 路径分类（标准库，动态加载 gate-hub 分类器）",
     # 本仓 CI 入口：同属“运行期装包计费”相邻面，纳入防漂移。
