@@ -155,7 +155,7 @@ def _read_previous_round_from_silo(
             or not 1 <= primary_identity["run_attempt"] <= parsed[1]):
         raise RuntimeError("silo-ledger-latest-unreviewed")
     return {
-        "available": True, "detail": "", "head_sha": head_sha, "previous_run_id": parsed[0],
+        "available": True, "detail": "", "head_sha": head_sha, "previous_run_id": parsed[0], "previous_run_attempt": parsed[1],
         "findings": [item for item in carried if isinstance(item, dict)],
     }, audit
 
@@ -201,6 +201,7 @@ def load_previous_round_findings(
                 "findings": payload["findings"],
                 "open_findings": open_findings,
                 **({"previous_run_id": payload["previous_run_id"]} if type(payload.get("previous_run_id")) is int else {}),
+                **({"previous_run_attempt": payload["previous_run_attempt"]} if type(payload.get("previous_run_attempt")) is int else {}),
             }
         return _degrade_previous_round("previous-findings-file-invalid")
     previous, _ = _load_previous_round_from_silo(
@@ -394,6 +395,8 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
         relation["history_detail"] = previous.get("detail", "")
         if previous["available"] and type(previous.get("previous_run_id")) is int:
             relation["previous_run_id"] = previous["previous_run_id"]
+        if previous["available"] and type(previous.get("previous_run_attempt")) is int:
+            relation["previous_run_attempt"] = previous["previous_run_attempt"]
         relation["previous_head_sha"] = previous.get("head_sha")
         audit["finding_relation"] = relation
         audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

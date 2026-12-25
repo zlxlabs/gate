@@ -97,6 +97,22 @@ def test_stale_baseline_preserves_concurrent_latest(capsys):
     assert "reason=stale_baseline" in capsys.readouterr().out
 
 
+def test_attempt_baseline_preserves_concurrent_latest(capsys):
+    client = MemoryS3()
+    client.data = ledger(10, attempt=2)
+    original = client.data
+    entry = json.loads(ledger(12))
+    entry["finding_relation"] = {"history_status": "available", "previous_run_id": 10, "previous_run_attempt": 1}
+    _put(client, "bucket", "key", json.dumps(entry).encode(), "123")
+    assert client.data == original
+    assert "GATE-LEDGER-LATEST-SKIPPED reason=stale_baseline" in capsys.readouterr().out
+    entry["finding_relation"]["previous_run_attempt"] = 2
+    payload = json.dumps(entry).encode()
+    _put(client, "bucket", "key", payload, "123")
+    assert client.data == payload
+    assert "reason=stale_baseline" not in capsys.readouterr().out
+
+
 def test_absent_history_does_not_overwrite_existing(capsys):
     client = MemoryS3()
     client.data = ledger(10)
@@ -388,9 +404,10 @@ def test_stale_previous_run_fails_closed_and_offline_legacy_remains_compatible(t
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     for previous_run_id, expected in ((9, "pass"), (10, "pass")):
         audit_path.write_text(json.dumps(audit))
-        previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": previous_run_id}))
+        previous.write_text(json.dumps({"available": True, "findings": [], "previous_run_id": previous_run_id, "previous_run_attempt": 2}))
         assert AGG.main(["--annotate-primary-audit", "--audit-path", str(audit_path), "--previous-findings-path", str(previous)]) == 0
         assert json.loads(audit_path.read_bytes())["finding_relation"]["previous_run_id"] == previous_run_id
+        assert json.loads(audit_path.read_bytes())["finding_relation"]["previous_run_attempt"] == 2
         rc = AGG.main(_cli_args(audit_dir, summary))
         terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
         assert terminal["gate_result"] == expected
@@ -638,6 +655,19 @@ def test_retry_valid_terminal_makes_older_pointer_stale(tmp_path, monkeypatch):
     )
     assert rc == 0
     assert (terminal["gate_result"], terminal["reason_code"]) == ("pass", "primary_pass")
+
+
+def test_ledger_validates_previous_run_attempt():
+    import pytest
+    from test_gate_aggregator import AGG
+    from test_review_ledger import _module
+
+    relation = AGG.build_finding_relation([], {"available": True, "findings": []})
+    relation.update(history_status="available", previous_run_id=10, previous_run_attempt=2)
+    assert _module()._validate_finding_relation(relation)["previous_run_attempt"] == 2
+    for invalid in (True, "2", None):
+        with pytest.raises(ValueError, match="GATE-FINDING-RELATION-UNKNOWN: previous_run_attempt"):
+            _module()._validate_finding_relation({**relation, "previous_run_attempt": invalid})
 
 
 def test_ledger_preserves_strict_integer_previous_run_id():
