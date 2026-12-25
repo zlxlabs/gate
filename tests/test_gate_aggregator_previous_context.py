@@ -125,7 +125,7 @@ def _previous_round_fixture_objects():
 
 def _render_previous_round_fixture(
     tmp_path, monkeypatch, silo_objects, *, silo_configured=True,
-    run_id=35989919390, run_attempt=1,
+    run_id=35989919390, run_attempt=1, review_path=None,
 ):
     ledger, _, _ = _previous_round_fixture_objects()
     by_key = dict(silo_objects)
@@ -148,14 +148,17 @@ def _render_previous_round_fixture(
         lambda prefix, timeout_s: [(key, raw) for key, raw in silo_objects if key.startswith(prefix)],
     )
     output = tmp_path / "previous-findings.json"
-    rc = AGG.main([
+    args = [
         "--render-previous-context",
         "--repository-id", str(ledger["primary_identity"]["repository_id"]),
         "--pr-number", str(ledger["pr_number"]),
         "--run-id", str(run_id),
         "--run-attempt", str(run_attempt),
         "--previous-json", str(output),
-    ])
+    ]
+    if review_path is not None:
+        args.extend(["--review-previous-json", str(review_path)])
+    rc = AGG.main(args)
     return rc, json.loads(output.read_text(encoding="utf-8"))
 
 def test_render_previous_context_keeps_legacy_digest_finding_open(tmp_path, monkeypatch, capsys):
@@ -756,6 +759,141 @@ def test_render_previous_context_limits_dispositions_and_projects_deferred(tmp_p
         for value in _string_values(value)
     )
     assert "GATE-PREVIOUS-DISPOSITIONS: kept=30 dropped=5" in out
+
+
+# gate-hub scripts/review/previous_round_context.py top-level contract:
+# required available/detail/findings/dispositions, optional head_sha/
+# open_findings/previous_run_id. previous_run_attempt is rejected.
+_GATE_HUB_PREVIOUS_ROUND_KEYS = {
+    "available", "detail", "findings", "dispositions",
+    "head_sha", "open_findings", "previous_run_id",
+}
+_REVIEW_AVAILABLE_KEYS = {
+    "available", "detail", "head_sha", "findings", "open_findings", "dispositions",
+}
+
+
+def _projection_silo(tmp_path, body):
+    body_path = tmp_path / "ledger-body.jsonl"
+    if body is not None:
+        body_path.write_bytes(body)
+    store = tmp_path / "fake_silo.py"
+    store.write_text(
+        "import pathlib, shutil, sys\n"
+        f"body = pathlib.Path({str(body_path)!r})\n"
+        "args = sys.argv[1:]\n"
+        "if args[0] == 'list':\n"
+        "    raise SystemExit(0)\n"
+        "if args[0] != 'get' or not body.is_file():\n"
+        "    raise SystemExit(2)\n"
+        "dest = pathlib.Path(args[args.index('--dest') + 1])\n"
+        "dest.parent.mkdir(parents=True, exist_ok=True)\n"
+        "shutil.copyfile(body, dest)\n",
+        encoding="utf-8",
+    )
+    return store
+
+
+def _run_render_previous_cli(tmp_path, store):
+    full = tmp_path / "previous-findings.json"
+    review = tmp_path / "previous-findings-review.json"
+    env = os.environ.copy()
+    env["SILO_ENDPOINT"] = "https://silo.example.test:9000"
+    env["SILO_STORE"] = str(store)
+    for key in ("REPOSITORY_ID", "HEAD_SHA", "RUN_ID", "RUN_ATTEMPT", "PR_NUMBER", "GITHUB_REPOSITORY"):
+        env.pop(key, None)
+    proc = subprocess.run(
+        [
+            sys.executable, str(MODULE_PATH), "--render-previous-context",
+            "--repository-id", "1293158679", "--pr-number", "1063",
+            "--run-id", "35989919390", "--run-attempt", "1",
+            "--previous-json", str(full), "--review-previous-json", str(review),
+        ],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=False,
+    )
+    return proc, full, review
+
+
+def test_review_previous_json_matches_gate_hub_contract_bytes(tmp_path):
+    # Real CLI bytes: the review file is the gate-hub contract, the ledger
+    # file keeps previous_run_id / previous_run_attempt for annotate.
+    body = (ROOT / "tests/fixtures/previous-round-pr1063-ledger.json").read_bytes()
+    proc, full, review = _run_render_previous_cli(tmp_path, _projection_silo(tmp_path, body))
+    assert proc.returncode == 0, proc.stderr
+    full_bytes = full.read_bytes()
+    review_bytes = review.read_bytes()
+    full_payload = json.loads(full_bytes)
+    review_payload = json.loads(review_bytes)
+    assert full_payload["previous_run_id"] == 35987744407
+    assert full_payload["previous_run_attempt"] == 1
+    assert set(review_payload) == _REVIEW_AVAILABLE_KEYS
+    assert set(review_payload) <= _GATE_HUB_PREVIOUS_ROUND_KEYS
+    assert review_payload["available"] is True
+    assert review_payload["findings"] == full_payload["findings"]
+    assert review_payload["open_findings"] == full_payload["open_findings"]
+    assert review_payload["dispositions"] == full_payload["dispositions"]
+    assert review_payload["head_sha"] == full_payload["head_sha"]
+    assert b'"previous_run_id"' not in review_bytes
+    assert b'"previous_run_attempt"' not in review_bytes
+    assert review_bytes.endswith(b"\n")
+    audit_path = tmp_path / "primary-review-audit.json"
+    audit_path.write_text(json.dumps({"verdict": "pass", "result": {"verdict": "pass", "findings": []}}))
+    annotate = subprocess.run(
+        [
+            sys.executable, str(MODULE_PATH), "--annotate-primary-audit",
+            "--audit-path", str(audit_path), "--previous-findings-path", str(full),
+        ],
+        cwd=ROOT, env=os.environ.copy(), capture_output=True, text=True, check=False,
+    )
+    assert annotate.returncode == 0, annotate.stderr
+    relation = json.loads(audit_path.read_bytes())["finding_relation"]
+    assert relation["previous_run_id"] == 35987744407
+    assert relation["previous_run_attempt"] == 1
+
+
+def test_review_previous_json_unavailable_writes_empty_findings(tmp_path):
+    proc, full, review = _run_render_previous_cli(tmp_path, _projection_silo(tmp_path, None))
+    assert proc.returncode == 0, proc.stderr
+    review_payload = json.loads(review.read_bytes())
+    assert review_payload == {
+        "available": False, "detail": "silo-ledger-latest-absent", "findings": [], "dispositions": [],
+    }
+    assert set(review_payload) <= _GATE_HUB_PREVIOUS_ROUND_KEYS
+    full_payload = json.loads(full.read_bytes())
+    assert full_payload["available"] is False
+    assert full_payload["detail"] == "silo-ledger-latest-absent"
+    assert full_payload["findings"] == []
+    assert "previous_run_attempt" not in review_payload
+
+
+def test_review_projection_drops_extra_internal_metadata(tmp_path):
+    previous = {
+        "available": True, "detail": "", "head_sha": "a" * 40,
+        "previous_run_id": 10, "previous_run_attempt": 3, "ledger_internal": {"kept": False},
+        "findings": [{"id": "f", "severity": "major", "file": "a.py", "line": 1, "issue": "x"}],
+    }
+    full = tmp_path / "previous-findings.json"
+    review = tmp_path / "previous-findings-review.json"
+    AGG._CARRY.write_previous_context(previous, [], str(full), review_path=str(review))
+    full_payload = json.loads(full.read_bytes())
+    review_bytes = review.read_bytes()
+    review_payload = json.loads(review_bytes)
+    assert full_payload["previous_run_attempt"] == 3
+    assert full_payload["ledger_internal"] == {"kept": False}
+    assert set(review_payload) == _REVIEW_AVAILABLE_KEYS
+    assert b"ledger_internal" not in review_bytes
+    assert b'"previous_run_attempt"' not in review_bytes
+    assert review_payload["findings"] == previous["findings"]
+
+
+def test_review_previous_json_write_failure_leaves_no_partial(tmp_path, monkeypatch):
+    _, _, objects = _previous_round_fixture_objects()
+    review = tmp_path / "missing" / "previous-findings-review.json"
+    with pytest.raises(OSError):
+        _render_previous_round_fixture(tmp_path, monkeypatch, objects, review_path=review)
+    assert not (tmp_path / "previous-findings.json").exists()
+    assert not review.exists()
+    assert [path.name for path in tmp_path.iterdir() if path.name.startswith(".")] == []
 
 
 # The shared test module re-exports helpers defined here. Bind its imports

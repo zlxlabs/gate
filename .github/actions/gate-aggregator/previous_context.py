@@ -308,6 +308,7 @@ def _render_previous_context_cli(argv: list[str], _ports: Any = None) -> int:
     for name in ("--repository-id", "--pr-number", "--run-id", "--run-attempt"):
         parser.add_argument(name, required=True, type=int)
     parser.add_argument("--previous-json", required=True)
+    parser.add_argument("--review-previous-json")
     args = parser.parse_args(argv)
     previous, audit = _load_previous_round_from_silo(
         repository_id=args.repository_id, pr_number=args.pr_number,
@@ -319,6 +320,7 @@ def _render_previous_context_cli(argv: list[str], _ports: Any = None) -> int:
     _ports._CARRY.write_previous_context(
         previous, dispositions, args.previous_json,
         canonical_finding_key=_ports._GATE_ACTION.canonical_finding_key,
+        review_path=args.review_previous_json,
     )
     return 0
 
