@@ -19,12 +19,19 @@ pattern) — not a CLI entrypoint.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable
 
 _BLOCKING_GATE_ACTIONS = frozenset({"block", "must_respond"})
 _KNOWN_GATE_ACTIONS = frozenset({"block", "must_respond", "comment"})
 _P1_SEVERITIES = frozenset({"major", "blocker"})
+# review-primary accepts exactly these keys when history is available
+# (gate-hub previous_round_context.py: required findings/dispositions plus
+# optional head_sha/open_findings). Ledger metadata stays off this file.
+_REVIEW_PREVIOUS_KEYS = (
+    "available", "detail", "head_sha", "findings", "open_findings", "dispositions",
+)
 def _blocks_merge(finding: dict[str, Any]) -> bool:
     """Merge-blocking under the finding's own blocking semantics."""
     action = finding.get("gate_action")
@@ -64,15 +71,53 @@ def _released_targets(
     return released
 
 
+def _publish_text_files(outputs: list[tuple[str, str]]) -> None:
+    """Publish every body only after each temp write has succeeded.
+
+    One writer, two destinations: the ledger snapshot and the review-primary
+    projection. A failure removes temps and any destination already replaced
+    in this call so neither file is left as a partial JSON.
+    """
+    staged: list[tuple[Path, Path]] = []
+    published: list[Path] = []
+    try:
+        for index, (path, body) in enumerate(outputs):
+            destination = Path(path)
+            temporary = destination.with_name(f".{destination.name}.{os.getpid()}.{index}.tmp")
+            staged.append((destination, temporary))
+            temporary.write_text(body, encoding="utf-8")
+        for destination, temporary in staged:
+            temporary.replace(destination)
+            published.append(destination)
+    except OSError:
+        for destination in published:
+            destination.unlink(missing_ok=True)
+        for _destination, temporary in staged:
+            temporary.unlink(missing_ok=True)
+        raise
+
+
+def _review_previous_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Project the ledger snapshot onto the review-primary contract."""
+    if payload.get("available") is True:
+        return {key: payload[key] for key in _REVIEW_PREVIOUS_KEYS}
+    detail = payload.get("detail")
+    if not isinstance(detail, str):
+        raise TypeError("unavailable previous detail must be a string")
+    return {"available": False, "detail": detail, "findings": [], "dispositions": []}
+
+
 def write_previous_context(
     previous: dict[str, Any], dispositions: list[Any], path: str,
     *, canonical_finding_key: Callable[[dict[str, Any]], str] | None = None,
+    review_path: str | None = None,
 ) -> None:
     """Attach ``open_findings`` and persist the producer bytes.
 
-    ``findings`` stays verbatim for its existing consumers (the gate
-    annotator and gate-hub's first-round path); ``open_findings`` is purely
-    additive.
+    ``path`` keeps the full snapshot, including same-repo metadata such as
+    ``previous_run_id`` and ``previous_run_attempt``. ``review_path``, when
+    set, receives only the review-primary keys. Both files are published
+    together.
     """
     payload = {
         **previous,
@@ -92,4 +137,7 @@ def write_previous_context(
         if isinstance(finding, dict) and _blocks_merge(finding)
         and (not released or (finding.get("id"), canonical_finding_key(finding)) not in released)
     ]
-    Path(path).write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    outputs = [(path, json.dumps(payload, ensure_ascii=False) + "\n")]
+    if review_path is not None:
+        outputs.append((review_path, json.dumps(_review_previous_payload(payload), ensure_ascii=False) + "\n"))
+    _publish_text_files(outputs)

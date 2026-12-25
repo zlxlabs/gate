@@ -26,6 +26,8 @@ WORKFLOW = ROOT / ".github" / "workflows" / "gate-v2.yml"
 PRODUCER_FIXTURE = ROOT / "tests" / "fixtures" / "followup_round" / "previous-findings.json"
 INJECT_STEP_NAME = "Inject previous-round findings into primary review context"
 PREVIOUS_JSON_EXPR = "${RUNNER_TEMP}/previous-findings.json"
+REVIEW_JSON_EXPR = "${RUNNER_TEMP}/previous-findings-review.json"
+INJECT_DEGRADE_JSON = '{"available": false, "detail": "inject-step-failed", "findings": [], "dispositions": []}'
 
 H1, H2, H3, H4 = (f"{n:02x}" * 20 for n in range(1, 5))
 
@@ -404,14 +406,14 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     assert WORKFLOW.read_text(encoding="utf-8").count("GATE-FOLLOWUP-SKIPPED") >= 1
     assert 'python3 _gate-silo-src/.github/actions/gate-aggregator/followup_round.py' in run
     assert f'--previous-json "{PREVIOUS_JSON_EXPR}"' in run
-    # Cross-boundary: every consumer reads the same single temp path — the
-    # [ -s ] check, the REVIEW_PREVIOUS_ROUND_PATH export, the producer call
-    # and the decision call — so review-primary reads exactly the bytes the
-    # decision validated (gate-hub contract section 9). The failure branch
-    # writes and exports the same path to report an unavailable history.
-    assert run.count(PREVIOUS_JSON_EXPR) == 6
-    assert f'{{"available": false, "detail": "inject-step-failed"}}\' > "{PREVIOUS_JSON_EXPR}"' in run
-    export = f'echo "REVIEW_PREVIOUS_ROUND_PATH={PREVIOUS_JSON_EXPR}" >> "$GITHUB_ENV"'
+    # The ledger snapshot stays on previous-findings.json for followup and
+    # annotate. review-primary reads the projection file only.
+    assert f'--review-previous-json "{REVIEW_JSON_EXPR}"' in run
+    assert run.count(PREVIOUS_JSON_EXPR) == 3
+    assert run.count(REVIEW_JSON_EXPR) == 5
+    assert f"{INJECT_DEGRADE_JSON}' > \"{PREVIOUS_JSON_EXPR}\"" in run
+    assert f"{INJECT_DEGRADE_JSON}' > \"{REVIEW_JSON_EXPR}\"" in run
+    export = f'echo "REVIEW_PREVIOUS_ROUND_PATH={REVIEW_JSON_EXPR}" >> "$GITHUB_ENV"'
     assert export in run
     assert 'echo "REVIEW_FOLLOWUP_MODE=treatment" >> "$GITHUB_ENV"' in run
     assert 'echo "REVIEW_PREV_HEAD_SHA=${followup_line#*prev_head_sha=}" >> "$GITHUB_ENV"' in run

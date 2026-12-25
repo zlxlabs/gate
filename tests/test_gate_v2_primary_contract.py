@@ -417,6 +417,8 @@ def test_finding_relation_history_crosses_jobs_in_the_canonical_audit():
     )) if token != "\n"]
     previous_index = previous_tokens.index("--previous-json")
     assert previous_tokens[previous_index + 1] == "${RUNNER_TEMP}/previous-findings.json"
+    review_index = previous_tokens.index("--review-previous-json")
+    assert previous_tokens[review_index + 1] == "${RUNNER_TEMP}/previous-findings-review.json"
 
     aggregate_tokens = [token for token in shlex.split(aggregate["run"]) if token != "\n"]
     aggregate_index = aggregate_tokens.index(
@@ -630,10 +632,15 @@ def test_primary_injects_previous_findings_and_names_the_degrade_line():
     failure_branch = lines.index('if [ "$inject_status" -ne 0 ]; then')
     outer_else = lines.index("else", failure_branch)
     outer_fi = lines.index("fi", outer_else)
-    output_check = '  if [ -s "${RUNNER_TEMP}/previous-findings.json" ]; then'
-    export = '    echo "REVIEW_PREVIOUS_ROUND_PATH=${RUNNER_TEMP}/previous-findings.json" >> "$GITHUB_ENV"'
+    review_expr = "${RUNNER_TEMP}/previous-findings-review.json"
+    output_check = f'  if [ -s "{review_expr}" ]; then'
+    export = f'    echo "REVIEW_PREVIOUS_ROUND_PATH={review_expr}" >> "$GITHUB_ENV"'
+    degrade = '{"available": false, "detail": "inject-step-failed", "findings": [], "dispositions": []}'
     assert output_check in lines[outer_else:outer_fi]
     assert export in lines
+    assert f"printf '%s\\n' '{degrade}' > \"${{RUNNER_TEMP}}/previous-findings.json\"" in inject_run
+    assert f"printf '%s\\n' '{degrade}' > \"{review_expr}\"" in inject_run
+    assert f'  echo "REVIEW_PREVIOUS_ROUND_PATH={review_expr}" >> "$GITHUB_ENV"' in lines[failure_branch:outer_else]
     output_nonempty = lines.index(output_check, outer_else)
     export_line = lines.index(export)
     assert status_assignment < failure_branch < outer_else < output_nonempty < export_line < outer_fi
