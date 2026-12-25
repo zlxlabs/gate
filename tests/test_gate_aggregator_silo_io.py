@@ -555,7 +555,8 @@ def test_previous_findings_get_latest_once_without_list(tmp_path, monkeypatch):
     previous = AGG.load_previous_round_findings(
         path=None, repository_id=repo_id, pr_number=ledger["pr_number"], run_id=35989919390, run_attempt=1,
     )
-    assert set(previous) == {"available", "detail", "head_sha", "findings", "previous_run_id"}
+    assert set(previous) == {"available", "detail", "head_sha", "findings", "previous_run_id", "previous_run_attempt"}
+    assert previous["previous_run_attempt"] == ledger["run_attempt"]
     assert previous["previous_run_id"] == ledger["run_id"]
     assert previous["available"] is True and previous["head_sha"] == ledger["head_sha"]
     assert any(item.get("id") == "reliability_alternates_survive_hard_kill" for item in previous["findings"])

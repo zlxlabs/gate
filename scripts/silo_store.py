@@ -868,8 +868,12 @@ def _put_monotonic_ledger_latest(client, bucket: str, key: str, payload: bytes, 
             if new <= (old["run_id"], old["run_attempt"]):
                 print("GATE-LEDGER-LATEST-SKIPPED reason=stale_run")
                 return
+            # Storage cannot merge finding anchors across heads; retain the newer pointer.
+            # This run's findings remain in its immutable ledger and gate_terminal.
             if (relation.get("history_status") == "available" and entry["run_id"] > old["run_id"]
-                    and relation.get("previous_run_id") != old["run_id"]):
+                    and (relation.get("previous_run_id") != old["run_id"]
+                         or ("previous_run_attempt" in relation
+                             and relation.get("previous_run_attempt") != old["run_attempt"]))):
                 print("GATE-LEDGER-LATEST-SKIPPED reason=stale_baseline")
                 return
             if not existing.get("ETag"):
