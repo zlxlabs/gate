@@ -403,32 +403,159 @@ env:
     consumer_step=cat-file; object_type=$(git -C "$workspace" cat-file -t "$sha")
     consumer_step=checkout; git -C "$workspace" checkout --force --detach "$sha"
     emit_result "$mirror_hit" "$reason" ",\"origin_fetch_pack_bytes\":$fetch_pack_bytes,\"object_type\":\"$object_type\""
-  # gate-hub#2865 (this repo's half): give review-primary's setup a locally
-  # resolvable default-branch tracking ref, so gate-hub's
-  # scripts/review/review_policy_source.py hits its preferred
-  # `refs/remotes/origin/<default>` rev-parse instead of a per-turn, un-retried
-  # `git ls-remote` (evidence: gate-hub run 47403168861 attempt 1 died exit 3,
-  # review-policy-source-unresolved). Must run AFTER actions/checkout: the
-  # mirror prefetch's refs die with that script's own cleanup, and the
-  # persisted checkout credentials (persist-credentials stays default-on) are
-  # written to the workspace .git/config only by that step. The branch name
-  # travels through env — never interpolated into this script — and must pass
-  # the same allowlist as gate-hub review_policy_source.py's _safe_branch_name
-  # (^[A-Za-z0-9][A-Za-z0-9._/-]*$, no "..", no "\\"). Retries reuse the shared
-  # GATE_NET_* budget; on exhaustion the step fails loudly with
-  # GATE-POLICY-TIP-FETCH-FAILED and never falls back (no ls-remote, no
-  # PR base/head): review-primary fails closed on a missing tip anyway.
+  # gate-hub#2865 / gate#614: give review-primary's setup a locally resolvable
+  # default-branch tracking ref so gate-hub's review_policy_source.py hits its
+  # preferred `refs/remotes/origin/<default>` rev-parse instead of a per-turn
+  # un-retried `git ls-remote`. Resolve the tip SHA with `git ls-remote
+  # --exit-code --refs` (zero blob transfer, exact 40-hex single line) under
+  # the shared GATE_NET_* retry budget:
+  #   1. If `<tip_sha>^{commit}` is already local, write the tracking ref.
+  #   2. Otherwise, in host mirror `service` mode (GATE_HUB_GIT_MIRROR_DIR set
+  #      and SOURCE-MODE=service), prepare `(GITHUB_REPOSITORY, tip_sha)` via
+  #      GATE_SOURCE_PREPARE_SCRIPT BEFORE taking shared consume.lock, fetch
+  #      `refs/demand/<tip_sha>` from the local mirror, verify commit SHA, and
+  #      write the tracking ref (fail closed, never fall back to origin or
+  #      PR base/head).
+  #   3. In non-mirror / origin mode, keep the existing `--no-tags --depth=1`
+  #      origin fetch without partial-clone promisor flags.
+  # Must run AFTER actions/checkout (persisted credentials + workspace .git).
+  # Branch name travels through env and must pass the same allowlist as
+  # gate-hub review_policy_source.py's _safe_branch_name. Every failure emits
+  # GATE-POLICY-TIP-FETCH-FAILED once and exits non-zero.
   GATE_POLICY_TIP_FETCH_SCRIPT: |
     set -euo pipefail
+    tip_done=0
+    tip_reported=0
+    tip_stage=allowlist
+    tip_fail() {
+      tip_reported=1
+      echo "::error::GATE-POLICY-TIP-FETCH-FAILED: $1" >&2
+      exit 1
+    }
+    tip_on_exit() {
+      local rc=$?
+      trap - EXIT
+      if [ "$rc" -ne 0 ] && [ "$tip_done" -eq 0 ] && [ "$tip_reported" -eq 0 ]; then
+        echo "::error::GATE-POLICY-TIP-FETCH-FAILED: stage=$tip_stage exit=$rc" >&2
+      fi
+      exit "$rc"
+    }
+    trap tip_on_exit EXIT
     default_branch=${GATE_POLICY_TIP_BRANCH-}
     case "$default_branch" in
       "" | [!A-Za-z0-9]* | *[!A-Za-z0-9._/-]* | *..*)
-        echo "::error::GATE-POLICY-TIP-FETCH-FAILED: default branch rejected by allowlist: ${default_branch:-<empty>}" >&2
-        exit 1 ;;
+        tip_fail "default branch rejected by allowlist: ${default_branch:-<empty>}" ;;
     esac
+    target_ref="refs/heads/$default_branch"
     attempts=${GATE_NET_RETRY_ATTEMPTS:-3}
     read -ra backoff <<< "${GATE_NET_RETRY_BACKOFF_SECS:-5 15}"
     attempt_timeout=${GATE_NET_ATTEMPT_TIMEOUT_SECS:-25}
+    tip_stage=ls-remote
+    tip_sha=""
+    fetch_status=0
+    nl=$'\n'
+    tab=$'\t'
+    for ((attempt = 1; attempt <= attempts; attempt++)); do
+      ls_raw=""
+      if ls_raw=$(timeout "$attempt_timeout" git ls-remote --exit-code --refs origin "refs/heads/$default_branch" && printf x); then
+        ls_parse_ok=0
+        case "$ls_raw" in
+          *"${nl}x")
+            ls_line="${ls_raw%"${nl}x"}"
+            case "$ls_line" in
+              "" | *"$nl"* | *$'\r'*) ;;
+              *"${tab}${target_ref}")
+                candidate="${ls_line%"${tab}${target_ref}"}"
+                if [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]; then
+                  tip_sha="$candidate"
+                  ls_parse_ok=1
+                fi
+                ;;
+            esac
+            ;;
+        esac
+        if [ "$ls_parse_ok" -eq 1 ]; then
+          fetch_status=0
+          break
+        fi
+        fetch_status=1
+        echo "GATE-POLICY-TIP-FETCH-ATTEMPT $attempt/$attempts failed: exit=$fetch_status invalid ls-remote output for $target_ref" >&2
+      else
+        fetch_status=$?
+        echo "GATE-POLICY-TIP-FETCH-ATTEMPT $attempt/$attempts failed: exit=$fetch_status" >&2
+      fi
+      [ "$attempt" -lt "$attempts" ] || break
+      sleep "${backoff[$((attempt - 1))]:-${backoff[-1]}}"
+    done
+    if [ "$fetch_status" -ne 0 ] || [ -z "$tip_sha" ]; then
+      tip_fail "git ls-remote origin $target_ref failed after $attempts attempts (last exit=$fetch_status)"
+    fi
+    tip_stage=local-check
+    if git cat-file -e "${tip_sha}^{commit}" 2>/dev/null; then
+      git update-ref "refs/remotes/origin/$default_branch" "$tip_sha"
+      tip_done=1
+      exit 0
+    fi
+    tip_stage=source-mode
+    mode=origin
+    source_root=${GATE_HUB_GIT_MIRROR_DIR:-}
+    if [ -n "$source_root" ]; then
+      [ -n "${GATE_SOURCE_DECIDE_SCRIPT:-}" ] || tip_fail "GATE_SOURCE_DECIDE_SCRIPT is unset while GATE_HUB_GIT_MIRROR_DIR is set"
+      eval "$GATE_SOURCE_DECIDE_SCRIPT"
+      mode=$(cat "$RUNNER_TEMP/gate-source-mode")
+    fi
+    if [ "$mode" = service ]; then
+      repository=${GITHUB_REPOSITORY:-}
+      [ -n "$repository" ] || tip_fail "GITHUB_REPOSITORY is unset in mirror service mode"
+      [ -n "${GATE_SOURCE_PREPARE_SCRIPT:-}" ] || tip_fail "GATE_SOURCE_PREPARE_SCRIPT is unset in mirror service mode"
+      export GATE_CHECKOUT_REPOSITORY="$repository" GATE_CHECKOUT_REF="$tip_sha"
+      tip_stage=source-prepare
+      eval "$GATE_SOURCE_PREPARE_SCRIPT"
+      gate_source_prepare
+      tip_stage=source-lock
+      mirror_repo=$(realpath -e "$source_root/$repository.git") || tip_fail "SOURCE-MIRROR-UNREADABLE: $source_root/$repository.git"
+      case "$mirror_repo" in "$source_root"/*) ;; *) tip_fail "SOURCE-MIRROR-UNREADABLE: $mirror_repo outside $source_root" ;; esac
+      [ -d "$mirror_repo/objects" ] || tip_fail "SOURCE-MIRROR-UNREADABLE: $mirror_repo/objects"
+      lock_file="$mirror_repo/consume.lock"
+      [ -f "$lock_file" ] || tip_fail "SOURCE-LOCK-UNREADABLE: $lock_file"
+      exec {tip_lock_fd}<"$lock_file"
+      remaining=$(( deadline - $(date +%s) ))
+      [ "$remaining" -ge 1 ] || tip_fail "SOURCE-DEADLINE-EXCEEDED: budget $budget exhausted before lock"
+      flock --shared -w "$remaining" "$tip_lock_fd" || tip_fail "SOURCE-LOCK-TIMEOUT: $lock_file after ${remaining}s of a ${budget}s budget"
+      tip_stage=mirror-fetch
+      demand_ref="refs/demand/$tip_sha"
+      demand_commit=$(git --git-dir="$mirror_repo" rev-parse --verify --quiet "${demand_ref}^{commit}") || {
+        flock --unlock "$tip_lock_fd"
+        tip_fail "SOURCE-DEMAND-REF-MISSING: $demand_ref"
+      }
+      if [ "$demand_commit" != "$tip_sha" ]; then
+        flock --unlock "$tip_lock_fd"
+        tip_fail "SOURCE-PIN-MISMATCH: $demand_ref resolves to $demand_commit, expected $tip_sha"
+      fi
+      remaining=$(( deadline - $(date +%s) ))
+      if [ "$remaining" -lt 1 ]; then
+        flock --unlock "$tip_lock_fd"
+        tip_fail "SOURCE-DEADLINE-EXCEEDED: budget $budget exhausted before mirror fetch"
+      fi
+      if timeout "$remaining" git fetch --no-tags --no-recurse-submodules "$mirror_repo" "$demand_ref"; then
+        :
+      else
+        rc=$?
+        flock --unlock "$tip_lock_fd"
+        tip_fail "SOURCE-FETCH-FAILED: mirror fetch $demand_ref failed (exit=$rc)"
+      fi
+      flock --unlock "$tip_lock_fd"
+      exec {tip_lock_fd}<&-
+      tip_stage=verify
+      fetched_commit=$(git rev-parse --verify --quiet "FETCH_HEAD^{commit}") || tip_fail "SOURCE-FETCH-FAILED: FETCH_HEAD is not a commit"
+      [ "$fetched_commit" = "$tip_sha" ] || tip_fail "SOURCE-PIN-MISMATCH: FETCH_HEAD resolves to $fetched_commit, expected $tip_sha"
+      git cat-file -e "${tip_sha}^{commit}" || tip_fail "SOURCE-FETCH-FAILED: missing commit $tip_sha after mirror fetch"
+      tip_stage=update-ref
+      git update-ref "refs/remotes/origin/$default_branch" "$tip_sha"
+      tip_done=1
+      exit 0
+    fi
+    tip_stage=origin-fetch
     fetch_status=0
     for ((attempt = 1; attempt <= attempts; attempt++)); do
       if timeout "$attempt_timeout" git fetch --no-tags --depth=1 origin \
@@ -437,7 +564,6 @@ env:
         fetch_status=0
         break
       else
-        # Inside else, $? still holds the if-condition's status.
         fetch_status=$?
         echo "GATE-POLICY-TIP-FETCH-ATTEMPT $attempt/$attempts failed: exit=$fetch_status" >&2
         [ "$attempt" -lt "$attempts" ] || break
@@ -445,9 +571,9 @@ env:
       fi
     done
     if [ "$fetch_status" -ne 0 ]; then
-      echo "::error::GATE-POLICY-TIP-FETCH-FAILED: git fetch origin refs/heads/$default_branch failed after $attempts attempts (last exit=$fetch_status)" >&2
-      exit 1
+      tip_fail "git fetch origin $target_ref failed after $attempts attempts (last exit=$fetch_status)"
     fi
+    tip_done=1
 
   SILO_ENDPOINT: https://zlx-vm-work-i5-infra.taile9071.ts.net:9000
   SILO_BUCKET: ci-artifacts
