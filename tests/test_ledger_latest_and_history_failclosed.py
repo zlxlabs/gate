@@ -659,9 +659,10 @@ def test_retry_valid_terminal_makes_older_pointer_stale(tmp_path, monkeypatch):
 
 def test_ledger_validates_previous_run_attempt():
     import pytest
-    from test_review_ledger import _module, _v2_audit
+    from test_gate_aggregator import AGG
+    from test_review_ledger import _module
 
-    relation = _v2_audit("pass")["finding_relation"]
+    relation = AGG.build_finding_relation([], {"available": True, "findings": []})
     relation.update(history_status="available", previous_run_id=10, previous_run_attempt=2)
     assert _module()._validate_finding_relation(relation)["previous_run_attempt"] == 2
     for invalid in (True, "2", None):
