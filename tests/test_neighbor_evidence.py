@@ -80,7 +80,7 @@ def _drifted(source: str, after_line: int, tag: str) -> str:
 
 
 def _git(repo: Path, *argv: str) -> None:
-    subprocess.run(["git", "-C", str(repo), *argv], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *argv], check=True, capture_output=True)
 
 
 def _commit(repo: Path, content: str, message: str) -> str:
