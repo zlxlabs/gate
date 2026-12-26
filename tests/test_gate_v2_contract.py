@@ -845,7 +845,6 @@ def test_preflight_failure_precedes_unexpected_primary_skip(job, result, reason,
     ("", "a", "partial-arbiter", "primary_findings"),
     ("ab", "", "wrong-receipt-digest", "primary_findings"),
     ("a", "b", "failed-arbiter-evidence", "primary_findings"),
-    ("a", "b", "wrong-arbiter-attempt", "primary_findings"),
     ("", "ab", "ordinary-block", "primary_findings"),
     ("ab", "", "unavailable", "primary_unavailable"),
     ("", "", "original-sample", "job_audit_mismatch"),
@@ -939,7 +938,7 @@ def test_review_clearance_round_trips_producer_outputs_and_only_schedules_qualit
         assert gzip.decompress(base64.b64decode(release["${{ needs.reply_arbiter_enforce.outputs.release_b64 }}"])) == arbiter_file.read_bytes()
     env.update({key: primary[step["env"][key]] for key in ("AUDIT_B64", "AUDIT_BYTES_DECLARED", "AUDIT_SOURCE_ATTEMPT")})
     env.update({key: release.get(step["env"][key], "") for key in
-                ("ARBITER_RELEASE_B64", "ARBITER_RELEASE_ATTEMPT", "ARBITER_RELEASE_MODE")})
+                ("ARBITER_RELEASE_B64", "ARBITER_RELEASE_MODE")})
     env.update(PRIMARY_RESULT="failure", RUNNER_MODE="self", IS_DRAFT="false", PR_AUTHOR_JSON='"fixture"',
                IS_FORK="false", CLASSIFY_REVIEW_EXPECTED="true", REVIEW_EXPECTED="true",
                REPOSITORY_ID=str(identity.repository_id), REPOSITORY=audit["repository"], HEAD_SHA=identity.head_sha,
@@ -948,7 +947,7 @@ def test_review_clearance_round_trips_producer_outputs_and_only_schedules_qualit
     overrides = {
         "missing-audit": {"AUDIT_B64": ""}, "invalid-payload": {"AUDIT_B64": "***"},
         "invalid-length": {"AUDIT_BYTES_DECLARED": "1"},
-        "invalid-attempt": {"AUDIT_SOURCE_ATTEMPT": "2"}, "wrong-arbiter-attempt": {"ARBITER_RELEASE_ATTEMPT": "2"},
+        "invalid-attempt": {"AUDIT_SOURCE_ATTEMPT": "2"},
         "exception": {"RUN_ID": "invalid"},
     }
     gate_steps = {s.get("id"): s for s in jobs["gate"]["steps"]}

@@ -177,7 +177,6 @@ def _releasable_gate_actions(tier: str | None) -> frozenset[str]:
 def consume_arbiter_release(
     *,
     payload_b64: str,
-    release_attempt: str,
     # Default "" keeps pre-existing callers fail-closed instead of raising:
     # an empty mode is unknown, so the whole payload is rejected below.
     release_mode: str = "",
@@ -222,7 +221,7 @@ def consume_arbiter_release(
         and record.get("pr") == identity.pr
         and record.get("primary_audit_digest") == digest
         and _SHA256_RE.fullmatch(digest) is not None
-        and release_attempt == str(audit_source_attempt)
+        and audit.get("run_attempt") == audit_source_attempt
         and audit_reason is None
     )
     if not bound:
