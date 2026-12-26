@@ -25,6 +25,8 @@ def _step(job: str, step_id: str) -> str:
 def _git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {
         **os.environ,
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "test",
         "GIT_AUTHOR_EMAIL": "test@example.com",
         "GIT_COMMITTER_NAME": "test",
@@ -61,7 +63,7 @@ def _commit(repo: Path, message: str) -> str:
 
 def _bare(tmp_path: Path) -> tuple[Path, Path]:
     origin = tmp_path / "origin.git"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True, env=_git_env())
     work = tmp_path / "work"
     _init(work)
     base = _commit(work, "v2 base")
@@ -90,7 +92,7 @@ def _outputs(path: Path) -> dict[str, str]:
 
 
 def _remote_v2(origin: Path) -> str:
-    listed = subprocess.check_output(["git", "ls-remote", str(origin), "refs/tags/v2"], text=True)
+    listed = subprocess.check_output(["git", "ls-remote", str(origin), "refs/tags/v2"], text=True, env=_git_env())
     return listed.split()[0]
 
 
@@ -302,6 +304,7 @@ def test_publish_aborts_when_target_sha_removed_from_rewritten_main(tmp_path):
         ["git", "merge-base", "--is-ancestor", target, rewritten],
         cwd=origin,
         check=False,
+        env=_git_env(),
     )
     assert dropped.returncode == 1
 

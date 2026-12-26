@@ -25,6 +25,12 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ROOT / ".github/actions"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_git_config(monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 def _run(*args, cwd, env=None, check=True):
     return subprocess.run(args, cwd=cwd, env=os.environ | (env or {}), check=check,
                           capture_output=True, text=True, timeout=30)

@@ -22,6 +22,12 @@ MODULE_PATH = ROOT / ".github" / "actions" / "pr-size-preflight" / "preflight.py
 FIXTURE_PATH = ROOT / "tests" / "data" / "size_filter_contract_v1.patch"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_git_config(monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
 def _module():
     spec = importlib.util.spec_from_file_location("preflight", MODULE_PATH)
     module = importlib.util.module_from_spec(spec)
