@@ -77,19 +77,20 @@ def test_real_aggregator_subprocess_publishes_one_verdict_line(
     terminal = json.loads(summary_path.with_name("gate-terminal.json").read_text(encoding="utf-8"))
     assert terminal["skip_reason"] == expected_reason
 
-def test_quality_skipped_by_primary_failure_reports_short_circuit_not_quality_problem():
-    # gate#105 方案 A: when the workflow short-circuits quality because primary
-    # already failed, the problems text must say WHY quality did not run (a
-    # short-circuit, not a quality defect). The other skipped combination —
-    # (quality=skipped, primary=success) — is unchanged and still fails as
-    # quality_skipped (matrix cell above).
+def test_quality_skipped_with_primary_failure_fails_closed_as_quality_skipped():
+    # gate#619: quality runs in parallel with primary (no short-circuit). A
+    # skipped non-reused quality leg always fails closed as quality_skipped,
+    # even when primary failed.
     outcome = AGG.evaluate(**_base_kwargs(
         quality_result="skipped", primary_result="failure",
         audit=_valid_primary_record(verdict="fail"),
     ))
     assert outcome.ok is False
-    assert any("short-circuit" in p for p in outcome.problems)
-    assert not any("quality job result is 'skipped'" in p for p in outcome.problems)
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "ci_failure", "quality_skipped", "fail",
+    )
+    assert any("quality job result is 'skipped' (required: success)" in p for p in outcome.problems)
+    assert not any("short-circuit" in p for p in outcome.problems)
 
 @pytest.mark.parametrize(
     "runner,is_fork,classify_review_expected",

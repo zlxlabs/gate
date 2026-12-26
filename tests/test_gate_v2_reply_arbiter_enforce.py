@@ -341,19 +341,21 @@ def test_oversized_arbiter_payload_emits_no_release(tmp_path):
     assert "reason=payload_over_limit" in summary.read_text(encoding="utf-8")
 
 
-def test_unreleased_primary_failure_skips_quality_and_aggregator_keeps_code_fail():
-    """gate#578: quality skipped without a full release keeps the real code_fail."""
+def test_quality_runs_independently_and_skipped_quality_fails_closed():
+    """gate#619: quality never depends on primary/review_clearance and skipped quality fails closed."""
     from test_gate_aggregator import AGG, _base_kwargs, _valid_primary_record
 
     quality = _raw()["jobs"]["quality"]
-    assert "needs.review_clearance.outputs.run_quality == 'true'" in quality["if"]
+    assert quality["needs"] == ["classify_pr_paths", "preflight"]
+    assert "primary" not in quality["if"]
+    assert "review_clearance" not in quality["if"]
     outcome = AGG.evaluate(**_base_kwargs(
         quality_result="skipped", primary_result="failure",
         audit=_valid_primary_record(verdict="fail"),
     ))
     assert outcome.ok is False
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
-        "code_fail", "primary_findings", "fail",
+        "ci_failure", "quality_skipped", "fail",
     )
     assert not any("integration_error" in problem for problem in outcome.problems)
 

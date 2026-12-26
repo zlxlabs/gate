@@ -574,11 +574,12 @@ def test_ledger_resolver_missing_input_reports_quality_upload_outcome(
     assert expected_token in combined
     assert "No matching required ledger input artifact found" in combined
 
-def test_ledger_resolver_short_circuited_quality_makes_input_optional(tmp_path):
+def test_ledger_resolver_skipped_quality_with_primary_failure_still_requires_input(tmp_path):
+    """gate#619: quality no longer short-circuits on primary failure."""
     artifacts = [
         {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
     ]
-    result, output = _run_ledger_resolver(
+    result, _output = _run_ledger_resolver(
         tmp_path, artifacts=artifacts, current=1,
         extra_env={
             "QUALITY_RESULT": "skipped",
@@ -586,10 +587,10 @@ def test_ledger_resolver_short_circuited_quality_makes_input_optional(tmp_path):
             "QUALITY_LEDGER_INPUT_UPLOAD": "",
         },
     )
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert "input_artifact_id=\n" in output
-    assert "input_short_circuited=true" in output
-    assert "::notice::ledger input skipped" in result.stdout
+    combined = result.stderr + result.stdout
+    assert result.returncode != 0
+    assert "quality upload outcome: unknown" in combined
+    assert "No matching required ledger input artifact found" in combined
 
 def test_ledger_resolver_skipped_quality_without_primary_failure_still_requires_input(tmp_path):
     artifacts = [

@@ -74,16 +74,12 @@ def test_classify_lookup_is_ready_same_repo_only_and_fail_closed():
 def test_quality_skip_and_all_aggregator_consumers_translate_reused_evidence():
     jobs = _workflow()["jobs"]
     quality = jobs["quality"]
-    assert quality["needs"] == ["classify_pr_paths", "preflight", "primary", "review_clearance"]
+    assert quality["needs"] == ["classify_pr_paths", "preflight"]
     assert quality["if"] == (
         "${{ !cancelled() && needs.preflight.result == 'success' && needs.preflight.outputs.preflight_result == 'success' "
         "&& !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') "
         "&& !(github.event_name == 'pull_request' && github.event.action == 'ready_for_review' "
-        "&& needs.classify_pr_paths.outputs.quality_reusable == 'true') "
-        "&& (needs.primary.result == 'success' || needs.primary.result == 'skipped' "
-        "|| (needs.primary.result == 'failure' "
-        "&& needs.review_clearance.result == 'success' "
-        "&& needs.review_clearance.outputs.run_quality == 'true')) }}"
+        "&& needs.classify_pr_paths.outputs.quality_reusable == 'true') }}"
     )
     gate = jobs["gate"]
     assert "always()" in gate["if"] and "github.event.action != 'converted_to_draft'" in gate["if"]
