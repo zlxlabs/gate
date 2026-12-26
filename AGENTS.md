@@ -45,7 +45,7 @@ P1 红线只有数据丢失、静默出错、崩溃。
 
 全量测试（与 CI 一致，见 `.github/workflows/ci.yml`）：
 
-    uv run --python 3.12 --with pytest,PyYAML,diff-cover,coverage python -m pytest -q
+    uv run --python 3.12 --with pytest,pytest-xdist==3.8.0,PyYAML,diff-cover,coverage,jsonschema==4.10.3 python -m pytest -q -n 4 --dist worksteal
 
 workflow pin 检查：
 
