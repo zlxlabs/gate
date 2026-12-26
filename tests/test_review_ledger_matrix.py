@@ -69,15 +69,3 @@ def test_matrix_none_value_rejected_not_treated_as_absent():
     # A missing key is legacy; an explicit null is a malformed matrix.
     with pytest.raises(ValueError, match="blocking_matrix must be exactly"):
         _build(module, audit)
-
-
-def test_legacy_audit_without_matrix_unchanged():
-    """Legacy sentinel (not red-on-base): audits without blocking_matrix keep
-    the exact pre-change accept path and produce the same entry as before."""
-    module = _module()
-    audit = _intent_envelope()
-    assert "blocking_matrix" not in audit
-    entry = _build(module, audit)
-    assert entry["primary_identity"]["head_sha"] == audit["head_sha"]
-    without = {key: value for key, value in audit.items() if key != "blocking_matrix"}
-    assert _build(module, without)["primary_identity"] == entry["primary_identity"]

@@ -283,9 +283,6 @@ def _self_hosted_label_set(runs_on: str) -> set[str]:
 # ── reusable workflow shape ──────────────────────────────────────────────────
 
 
-
-
-
 def test_disposition_workflow_resolves_magicdns_before_s3_and_has_no_upload_artifact():
     raw, _ = _load_disposition_workflow()
     text = DISPOSITION_WORKFLOW.read_text(encoding="utf-8")
@@ -340,20 +337,6 @@ def test_magicdns_failure_messages_point_to_underlying_retry_reason():
                     assert "SILO_ENDPOINT=" in message
                     assert "tailnet" not in message
                     assert "100.100.100.100" not in message
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def test_production_v2_official_actions_are_exactly_sha_pinned():
@@ -467,26 +450,10 @@ def test_silo_store_env_aligns_with_job_checkout_path():
         assert_workflow_sha_checkout(checkout_step, path=checkout_dir)
 
 
-
-
 def test_control_runner_input_defaults_to_follow_runner():
     _, trigger = _load_workflow()
     inputs = trigger["workflow_call"]["inputs"]
     assert inputs["control_runner"]["default"] == ""
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _seed_caller_head(repo: Path, *, relpath="src/guard.py", literal="counterevidence-literal"):
@@ -512,8 +479,6 @@ def _seed_caller_head(repo: Path, *, relpath="src/guard.py", literal="counterevi
         "result": "refuted",
         "pointer": relpath,
     }
-
-
 
 
 # gate#275: a caller still pinned to the legacy five inputs carries no evidence
@@ -622,19 +587,6 @@ def _run_receipt_step(tmp_path, values: dict[str, str]) -> subprocess.CompletedP
     return result
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 def test_aggregator_check_name_separates_draft_events():
     raw, _ = _load_workflow()
     assert "gate" in raw["jobs"]
@@ -704,10 +656,6 @@ _GATE_WRITER_CONCURRENCY = {
 }
 
 
-
-
-
-
 def _assert_expensive_job_cancel_lock(job_name: str, concurrency: dict) -> None:
     # Full-expression equality, not substring shape probes: the fallback order
     # (PR number first, run_id last) is part of the contract.
@@ -719,8 +667,6 @@ def _assert_expensive_job_cancel_lock(job_name: str, concurrency: dict) -> None:
         ),
         "cancel-in-progress": True,
     }
-
-
 
 
 # ── quality runs in parallel with primary after preflight (gate#619) ─────────
@@ -924,7 +870,6 @@ def test_gate_round_trips_producer_outputs_and_fails_closed_on_skipped_quality(
         assert (envelope["gate_result"], envelope["reason_code"]) == (verdict, final_reason)
 
 
-
 def test_gate_status_panel_publish_happens_after_terminal_upload():
     raw, _ = _load_workflow()
     steps = raw["jobs"]["gate"]["steps"]
@@ -1023,15 +968,6 @@ def test_gate_aggregate_writes_receipt_output_and_transparently_exits_with_aggre
 # ── gate aggregator job: required-check identity + always() ─────────────────
 
 
-
-
-
-
-
-
-
-
-
 @pytest.mark.parametrize(
     ("job_name", "step_name"),
     [
@@ -1049,10 +985,6 @@ def test_artifact_listing_resolvers_retry_with_bounded_timeout(job_name, step_na
     assert "SILO_ACCESS_KEY 未传入" in run
     assert "while true" not in run
     assert "until true" not in run
-
-
-
-
 
 
 def _evaluate_ledger_if(expression: str, outcomes: dict[str, str], *, job_success: bool) -> bool:
@@ -1085,28 +1017,10 @@ def _evaluate_ledger_if(expression: str, outcomes: dict[str, str], *, job_succes
     return bool(evaluate(tree))
 
 
-
-
 def _assert_ledger_scheduling_contract(workflow: dict) -> None:
     ledger = workflow["jobs"]["ledger"]
     assert ledger["timeout-minutes"] == 10
     assert "concurrency" not in ledger
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _ledger_resolver_python() -> str:
@@ -1264,41 +1178,11 @@ def _issue_101_attempt2_jobs():
     }
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _prior_terminal_artifacts():
     return [
         {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
         {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
     ]
-
-
-
-
-
-
-
-
 
 
 # ── gate#105 A (PR #119 r1): short-circuited quality has no input BY DESIGN ──
@@ -1309,66 +1193,7 @@ def _prior_terminal_artifacts():
 # ONLY for this exact combination; every other missing-input case stays fatal.
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── primary job: draft/fork/hosted skip + fail-closed upload ─────────────────
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # Regression guard for the P1 above: GitHub Actions expressions can never contain
@@ -1383,23 +1208,7 @@ def test_no_gha_expression_anywhere_uses_arithmetic_operators():
     assert not offenders, f"found arithmetic-looking operator(s) inside GHA expression(s): {offenders!r}"
 
 
-
-
-
-
-
-
-
-
-
-
 SHARED_ACTION_MODULES = ("scripts/gate_source.py", "scripts/scrub_outbound.py", "scripts/install_result_telemetry.py")
-
-
-
-
-
-
 
 
 from _gate_v2_contract_support import _run_quality_result_render
@@ -1418,40 +1227,7 @@ def _quality_result(**overrides):
     return (json.dumps(result, separators=(",", ":")) + "\n").encode()
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── caller template ──────────────────────────────────────────────────────────
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ── gate#199 根治：quality 自带 caller_checks 证据链 ─────────────────────
@@ -1474,36 +1250,12 @@ def _quality_steps(raw):
     return raw["jobs"]["quality"]["steps"]
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 LEDGER_INPUT_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "quality-ledger-input"
 
 
 def _quality_job_blob():
     raw, _ = _load_workflow()
     return raw["jobs"]["quality"]
-
-
-
-
 
 
 def test_ledger_resolver_ignores_silo_listing_and_spoofed_prefix_for_input(tmp_path):

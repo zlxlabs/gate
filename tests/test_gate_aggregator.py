@@ -39,16 +39,6 @@ CONVERGENCE_HISTORY_FIXTURE = ROOT / "tests" / "fixtures" / "convergence_history
 from _gate_aggregator_support import _assert_terminal_classification, _module
 
 
-
-
-
-
-
-
-
-
-
-
 AGG = _module()
 
 IDENTITY = AGG.Identity(repository_id=123, head_sha="a" * 40, run_id=999, run_attempt=1, pr=42)
@@ -110,8 +100,6 @@ def _cli_args(audit_dir, summary_path, **overrides):
     if values.get("convergence_receipt_path") is not None:
         args.extend(["--convergence-receipt-path", values["convergence_receipt_path"]])
     return args
-
-
 
 
 def test_single_round_gate_outcome_is_not_convergence_state():
@@ -216,7 +204,6 @@ def test_cancelled_arbiter_run_is_unavailable_and_not_eligible():
     )
     row = AGG._terminal_row(terminal, repository="zlxlabs/gate", repository_id=123, pr_number=42)
     assert row["_eligible_primary_round"] is False
-
 
 
 def test_quality_failure_fails_the_gate_even_when_primary_passes():
@@ -577,10 +564,6 @@ def test_read_audit_file_non_dict_json_roundtrips_as_is(tmp_path):
 # ── CLI end-to-end (exit codes + step summary) ───────────────────────────
 
 
-
-
-
-
 def test_observed_abandoned_fixture_produces_fail_terminal_and_unreviewed_ledger_row(tmp_path, monkeypatch):
     fixture = json.loads(ABANDONED_FIXTURE.read_text(encoding="utf-8"))
     observed = fixture["observed_env"]
@@ -636,40 +619,6 @@ def test_observed_abandoned_fixture_produces_fail_terminal_and_unreviewed_ledger
     assert row["review"]["result"] is None
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 @pytest.mark.parametrize("kwargs,expected", [
     ({"quality_result": "failure", "caller_checks": "failed"}, ("ci_failure", "quality_failure", "fail")), ({"quality_result": "cancelled"}, ("review_unavailable", "quality_cancelled", "unavailable")),
     ({"quality_result": "skipped"}, ("ci_failure", "quality_skipped", "fail")), ({"primary_result": "skipped", "is_draft": True, "review_expected": False, "audit": None}, ("expected_skip", "review_not_expected", "skipped")),
@@ -688,28 +637,6 @@ def test_observed_abandoned_fixture_produces_fail_terminal_and_unreviewed_ledger
 ])
 def test_terminal_classification_matrix(kwargs, expected):
     _assert_terminal_classification(AGG.evaluate(**_base_kwargs(**kwargs)), expected)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ── visible terminal state (issues #32/#43): classification x output slot ──
@@ -756,33 +683,7 @@ _TERMINAL_GOLDEN = """{
 """
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── wording axis (issue #43): unreadable-conclusion ≠ reviewer rejection ────
-
-
-
-
-
-
 
 
 # ── human-first action line: every gate_result answers "what do I do now" ────
@@ -799,10 +700,6 @@ _TERMINAL_GOLDEN = """{
 #     it does not contain.
 
 _RUN_URL = "https://github.com/zlxlabs/gate/actions/runs/999"
-
-
-
-
 
 
 # ── Status panel sticky delivery and durable-history contract ────────────────
@@ -887,236 +784,11 @@ def test_status_panel_sends_scrubbed_body(monkeypatch):
     assert "[REDACTED:PRIVATE_IP]" in body
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── false-positive disposition consumption (required verdict) ─────────────
 
 CONV = AGG._CONVERGENCE
 _DIGEST_A = "a" * 64
 _DIGEST_B = "b" * 64
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ── dual-read GitHub ∪ Silo (cross-run history + disposition receipts) ────
@@ -1136,177 +808,10 @@ _CANARY_AUDIT_KEY = (
 )
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── gate#199 止血：主审未产出结论时 quality 不得定罪 ──────────────────────
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── gate#199 根治判定表（quality=failure 前提）─────────────────────────
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _string_values(value):
