@@ -384,18 +384,6 @@ def test_primary_job_name_is_read_from_gate_v2_job_id():
     assert evidence.PRIMARY_JOB_ID == "primary"
 
 
-def test_http_error_reader_is_fail_closed():
-    error = urllib.error.HTTPError(
-        "https://api.github.com", 404, "not found", {}, None
-    )
-
-    def broken_api(endpoint):
-        raise evidence.EvidenceQueryError(f"HTTP {error.code} for {endpoint}")
-
-    with pytest.raises(evidence.EvidenceQueryError, match="HTTP 404"):
-        _select(broken_api, [SHA_A])
-
-
 def test_filtered_workflow_404_is_fail_closed_without_fallback():
     endpoints = []
 

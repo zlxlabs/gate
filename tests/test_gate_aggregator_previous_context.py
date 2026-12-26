@@ -707,10 +707,6 @@ def test_render_previous_context_rejects_output_flag(tmp_path, monkeypatch):
         ])
     assert not target.exists()
 
-def test_previous_findings_context_renderer_removed():
-    assert not hasattr(AGG, "render_previous_findings_context")
-    assert not hasattr(AGG, "PREVIOUS_CONTEXT_MAX_CHARS")
-
 def test_render_previous_context_limits_dispositions_and_projects_deferred(tmp_path, monkeypatch, capsys):
     from datetime import datetime, timedelta, timezone
 

@@ -23,6 +23,7 @@ from test_gate_aggregator_caller_checks import (
     _gate_rerun,
     _panel_row,
 )
+from test_gate_aggregator_previous_context import _previous_round_fixture_objects
 
 def _visible_scenario(tmp_path, overrides, audit_record="__default__"):
     audit_dir = tmp_path / "audit"
@@ -437,33 +438,6 @@ def test_status_panel_aggregates_repeated_http_reasons_and_keeps_receipt_detail(
     assert len(long_warning_line) <= AGG.MAX_HISTORY_WARNING_CHARS
     assert "完整明细见 delivery 诊断制品" in long_warning_line
 
-def test_silo_objects_under_has_no_in_process_client_branch(monkeypatch):
-    # Silo 控制路径零运行期装包：旧的进程内直连分支（含第三方 SDK 探测）已
-    # 删除，模块不再提供 _silo_store_mod；唯一出口是纯标准库 CLI（打桩断言）。
-    import subprocess
-
-    assert not hasattr(AGG, "_silo_store_mod")
-    prefix = f"d30/{_CANARY_REPO_ID}/"
-    canonical_key = f"d30/{_CANARY_REPO_ID}/artifact-abc/receipt.json"
-    payload = b'{"receipt": true}'
-    recorded_calls = []
-
-    def fake_cli(argv, timeout_s):
-        recorded_calls.append(list(argv))
-        assert "--dest" in argv
-        dest_dir = Path(argv[argv.index("--dest") + 1])
-        parts = canonical_key.split("/", 3)
-        file_path = dest_dir / parts[2] / parts[3]
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        file_path.write_bytes(payload)
-        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=f"{canonical_key}\n", stderr="")
-
-    monkeypatch.setattr(AGG, "_silo_cli", fake_cli)
-    objects = AGG._silo_objects_under(prefix, AGG.SILO_CLI_CALL_TIMEOUT_SECONDS)
-    assert objects == [(canonical_key, payload)]
-    assert len(recorded_calls) == 1
-    assert recorded_calls[0][0:3] == ["list", "--prefix", prefix]
-
 def test_silo_cli_argv_uses_interpreter_without_package_manager(monkeypatch):
     # 跨进程边界断言：聚合器实际发出的 argv 必须是 [解释器, 仓内脚本, ...]，
     # 不得出现 uv/uvx/pip/npx。每次调用必须带墙钟 timeout（gate#290 教训：
@@ -599,33 +573,6 @@ def test_previous_findings_not_prior_latest_degrades_without_list(tmp_path, monk
     }
     assert "GATE-FINDING-RELATION-DEGRADED: source=previous-ledger detail=silo-ledger-latest-not-prior" in capsys.readouterr().out
     _assert_single_latest_get(argv_log, key)
-
-def _previous_round_fixture_objects():
-    ledger_path = ROOT / "tests/fixtures/previous-round-pr1063-ledger.json"
-    receipt_path = ROOT / "tests/fixtures/previous-round-pr1063-disposition.json"
-    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    evidence = dict(receipt.get("counterevidence") or {})
-    if evidence and "gate_rerun" not in evidence:
-        evidence["gate_rerun"] = _gate_rerun(receipt["head_sha"])
-        receipt["counterevidence"] = evidence
-    receipt_bytes = json.dumps(receipt, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    repository_id = ledger["primary_identity"]["repository_id"]
-    ledger_name = (
-        f"codex-review-ledger-v2-{repository_id}-{ledger['head_sha']}-"
-        f"{ledger['run_id']}-{ledger['run_attempt']}"
-    )
-    ledger_key = f"d30/{repository_id}/{ledger_name}/ledger.json"
-    latest_key = AGG._ledger_latest_key(repository_id, ledger["pr_number"])
-    receipt_name = CONV.disposition_receipt_artifact_name(CONV.parse_disposition_receipt(receipt))
-    receipt_key = f"d30/{repository_id}/{receipt_name}/{receipt_name}.json"
-    ledger_bytes = ledger_path.read_bytes()
-    return ledger, receipt, [
-        (ledger_key, ledger_bytes),
-        (latest_key, ledger_bytes),
-        (receipt_key, receipt_bytes),
-    ]
-
 
 
 def _render_previous_round_fixture(

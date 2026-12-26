@@ -897,6 +897,8 @@ def test_silo_keeps_same_key_receipts_with_different_finding_ids(monkeypatch):
 def test_silo_objects_under_cli_path_contract(monkeypatch):
     import subprocess
 
+    # Silo 控制路径只走标准库 CLI，不再提供进程内 SDK 分支。
+    assert not hasattr(AGG, "_silo_store_mod")
     prefix = f"d30/{_CANARY_REPO_ID}/"
     canonical_key = f"d30/{_CANARY_REPO_ID}/artifact-abc/receipt.json"
     payload = b'{"receipt": true}'

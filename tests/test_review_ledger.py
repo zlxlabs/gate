@@ -278,6 +278,7 @@ def test_recorded_primary_intent_provenance_envelope_is_accepted():
     fixture_bytes = INTENT_PROVENANCE_FIXTURE.read_bytes()
     assert hashlib.sha256(fixture_bytes).hexdigest() == INTENT_PROVENANCE_FIXTURE_SHA256
     audit = _intent_envelope()
+    assert "blocking_matrix" not in audit
     assert audit["kind"] == "primary_review"
     assert audit["intent_provenance"] == RECORDED_INTENT_PROVENANCE
 
