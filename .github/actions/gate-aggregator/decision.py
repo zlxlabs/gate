@@ -364,14 +364,7 @@ def evaluate(
     if invalid_inputs:
         return Outcome(ok=False, problems=invalid_inputs)
 
-    # gate#105 方案 A: the workflow skips quality by design when primary
-    # already failed (quality: needs [primary], if != 'failure'). That skip is
-    # the short-circuit working as intended, NOT a quality problem — it must
-    # not claim the quality_skipped reason; primary's own terminal state
-    # decides the classification. Every other skipped combination (primary
-    # not failed) keeps the quality_skipped semantics.
-    quality_short_circuited = quality_result == "skipped" and primary_result == "failure"
-    quality_reason = None if quality_result == "success" or quality_short_circuited else {"failure": "quality_failure", "cancelled": "quality_cancelled", "skipped": "quality_skipped"}[quality_result]
+    quality_reason = None if quality_result == "success" else {"failure": "quality_failure", "cancelled": "quality_cancelled", "skipped": "quality_skipped"}[quality_result]
     primary_classification = primary_reason = None
     audit_available = False
     primary_verdict: Optional[str] = None
@@ -381,8 +374,6 @@ def evaluate(
 
     if quality_result == "success":
         notes.append("quality: success")
-    elif quality_short_circuited:
-        problems.append("quality job was skipped because primary already failed (short-circuit; the gate result is decided by primary)")
     else:
         problems.append(f"quality job result is {quality_result!r} (required: success)")
 
@@ -525,8 +516,7 @@ def evaluate(
         classification, reason_code = primary_classification, primary_reason
     # A structured unavailable result is a measurement failure, not a size
     # verdict. Keep the gate closed even if a malformed caller reports a
-    # successful quality job; a skipped quality job remains the primary
-    # short-circuit path and is judged by its primary result above.
+    # successful quality job.
     if (
         preflight_result == "unavailable"
         and quality_result in ("success", "failure")
@@ -696,22 +686,6 @@ def evaluate(
                 outcome.reason_code = "disposition_resolved"
                 outcome.notes.append("all current P1 findings are covered by active evidence-bound gate-disposition receipts")
             outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
-    # gate#578: the short-circuit is only valid while primary still blocks. If
-    # disposition receipts or an arbiter release flipped primary to code_pass
-    # while quality was skipped (and not reusable-success upstream), the gate
-    # must fail closed instead of publishing a pass over unrun business checks.
-    if quality_short_circuited and outcome.classification == "code_pass":
-        outcome.classification = "ci_failure"
-        outcome.reason_code = "quality_skipped"
-        outcome.problems = [
-            problem for problem in outcome.problems
-            if problem != "quality job was skipped because primary already failed (short-circuit; the gate result is decided by primary)"
-        ]
-        outcome.problems.append(
-            "quality job was skipped by the primary short-circuit, but primary no longer blocks "
-            "after disposition/release — quality must run (quality_skipped) — fail-closed; "
-            "rerun gate / review_clearance (or use gate_disposition.py rerun-gate) to schedule quality"
-        )
     # No classification path can publish pass while a blocking finding remains.
     gate_result = {"code_pass": "pass", "code_fail": "fail", "expected_skip": "skipped", "ci_failure": "fail", "review_unavailable": "unavailable", "integration_error": "unavailable"}[outcome.classification]
     remaining = outcome.disposition_audit and outcome.disposition_audit.remaining_p1_ids

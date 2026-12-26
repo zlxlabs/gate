@@ -427,7 +427,7 @@ def test_valid_disposition_receipt_releases_the_matching_required_gate_finding(s
     assert "Disposition receipts consumed:" in panel
 
 def test_short_circuited_quality_cannot_ride_disposition_resolved_primary_to_pass():
-    """gate#578: a disposition-cleared primary must not pass while quality never ran."""
+    """gate#619: a disposition-cleared primary must never pass while quality was skipped."""
     audit = _failing_scoped_audit()
     scope = _scope_for(audit)
     receipt = _false_positive_receipt(scope)
@@ -446,10 +446,10 @@ def test_short_circuited_quality_cannot_ride_disposition_resolved_primary_to_pas
     )
     assert outcome.disposition_audit.remaining_p1_ids == ()
     assert any(
-        "quality_skipped" in problem and "gate / review_clearance" in problem
-        and "gate_disposition.py rerun-gate" in problem
+        "quality job result is 'skipped' (required: success)" in problem
         for problem in outcome.problems
     )
+    assert not any("review_clearance" in problem for problem in outcome.problems)
 
 
 def test_digest_mismatch_keeps_finding_active_and_gate_fail():

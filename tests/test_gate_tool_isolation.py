@@ -99,7 +99,7 @@ def test_diff_coverage_runs_on_plain_interpreter_without_runtime_install():
     assert 'python3 "$GITHUB_ACTION_PATH/advisory.py"' in advisory_run
 
 
-def _run_with_python_stub(tmp_path: Path, exit_code: int = 0, *, clearance_dns: bool = False):
+def _run_with_python_stub(tmp_path: Path, exit_code: int = 0):
     poisoned = tmp_path / "poisoned"
     poisoned.mkdir()
     (poisoned / "pyproject.toml").write_text(
@@ -135,11 +135,6 @@ def _run_with_python_stub(tmp_path: Path, exit_code: int = 0, *, clearance_dns: 
         }
     )
     command = [str(SILO_EXEC), "get", "--key", "example"]
-    if clearance_dns:
-        job = _load(GATE_WORKFLOW)["jobs"]["review_clearance"]
-        step = next(s for s in job["steps"] if s.get("name") == "Resolve Silo hostname for review clearance")
-        env.update(SILO_EXEC=str(SILO_EXEC), SILO_ENDPOINT="https://silo.example.test:9000")
-        command = ["bash", "-euo", "pipefail", "-c", step["run"]]
     result = subprocess.run(
         command,
         cwd=poisoned,
@@ -160,15 +155,6 @@ def test_silo_wrapper_emits_isolated_cwd_and_argv(tmp_path):
     argv = [line.removeprefix("ARG=") for line in records[1:]]
     # stdlib client: plain python3, no package manager in the argv.
     assert argv == [str(silo_store), "get", "--key", "example"]
-
-
-def test_clearance_dns_step_runs_through_the_isolated_wrapper(tmp_path):
-    result, runner_temp, _, silo_store, stub_output = _run_with_python_stub(tmp_path, clearance_dns=True)
-    assert result.returncode == 0, result.stderr
-    assert stub_output.read_text(encoding="utf-8").splitlines() == [
-        f"PWD={runner_temp.resolve()}", f"ARG={silo_store}", "ARG=magicdns", "ARG=--endpoint",
-        "ARG=https://silo.example.test:9000",
-    ]
 
 
 def test_silo_wrapper_transparent_exit_code(tmp_path):

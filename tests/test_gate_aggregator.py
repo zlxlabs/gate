@@ -677,8 +677,8 @@ def test_observed_abandoned_fixture_produces_fail_terminal_and_unreviewed_ledger
     ({"pr_author": "dependabot[bot]", "primary_result": "skipped", "review_expected": False, "classify_review_expected": "false", "audit": None}, ("review_unavailable", "primary_unavailable", "unavailable")),
     ({"pr_author": "dependabot[bot]", "primary_result": "success", "review_expected": False, "classify_review_expected": "false", "audit": _valid_primary_record()}, ("review_unavailable", "primary_unavailable", "unavailable")),
     ({}, ("code_pass", "primary_pass", "pass")), ({"primary_result": "failure", "audit": _valid_primary_record(verdict="fail")}, ("code_fail", "primary_findings", "fail")),
-    # gate#105 方案 A: quality short-circuited by a failed primary keeps primary's classification.
-    ({"quality_result": "skipped", "primary_result": "failure", "audit": _valid_primary_record(verdict="fail")}, ("code_fail", "primary_findings", "fail")),
+    # gate#619: quality runs in parallel with primary; non-reused skipped quality always fails closed.
+    ({"quality_result": "skipped", "primary_result": "failure", "audit": _valid_primary_record(verdict="fail")}, ("ci_failure", "quality_skipped", "fail")),
     ({"primary_result": "failure", "audit": _valid_primary_record(verdict="unavailable")}, ("review_unavailable", "primary_unavailable", "unavailable")), ({"primary_result": "cancelled", "audit": None}, ("review_unavailable", "primary_cancelled", "unavailable")),
     ({"primary_result": "skipped", "audit": None}, ("integration_error", "unexpected_primary_skip", "unavailable")), ({"audit": None, "audit_error": "missing"}, ("integration_error", "audit_missing", "unavailable")),
     ({"audit": _valid_primary_record(kind="synthetic_primary")}, ("integration_error", "audit_invalid", "unavailable")), ({"audit_source_attempt": 2}, ("integration_error", "audit_source_mismatch", "unavailable")),

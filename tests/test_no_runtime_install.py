@@ -44,7 +44,6 @@ ENTRY_FILES = {
     # gate job：跨 run 消费 Silo（terminal 历史、disposition receipts、
     # previous findings）。本卡主修对象。
     ".github/actions/gate-aggregator/aggregate.py": "gate 槽聚合器",
-    ".github/actions/gate-aggregator/review_clearance.py": "review_clearance 控制面槽：标准库解码审计并委托同目录聚合器调度 quality，不发布裁决",
     ".github/actions/gate-aggregator/gate_io.py": "聚合器 GitHub/Silo I/O 与审计/处置回执模块",
     ".github/actions/gate-aggregator/terminal_history.py": "聚合器终端历史重建与缓存模块",
     ".github/actions/gate-aggregator/previous_context.py": "聚合器上轮 findings/ledger 与处置上下文模块",
@@ -200,9 +199,7 @@ def test_entries_import_only_stdlib_and_repo():
     for rel in sorted(ENTRY_FILES):
         if not rel.endswith(".py"):
             continue
-        # Direct sibling import from the clearance CLI, not allowed in other slots.
-        local = {"aggregate"} if rel == ".github/actions/gate-aggregator/review_clearance.py" else set()
-        foreign = sorted(_imports_of(ROOT / rel) - allowed - local)
+        foreign = sorted(_imports_of(ROOT / rel) - allowed)
         if foreign:
             violations[rel] = foreign
     assert not violations, (
