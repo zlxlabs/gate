@@ -2804,7 +2804,6 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           ARBITER_RELEASE_B64: ${{ needs.reply_arbiter_enforce.outputs.release_b64 }}
-          ARBITER_RELEASE_ATTEMPT: ${{ needs.reply_arbiter_enforce.outputs.release_attempt }}
           ARBITER_RELEASE_MODE: ${{ needs.reply_arbiter_enforce.outputs.release_mode }}
           ARBITER_RELEASE_SWITCH_STATE: ${{ inputs.tier == 'personal' && vars.REPLY_ARBITER_ENFORCE_PERSONAL || inputs.tier == 'internal' && vars.REPLY_ARBITER_ENFORCE_INTERNAL || inputs.tier == 'saas' && vars.REPLY_ARBITER_ENFORCE_SAAS || '' }}
         run: |
@@ -2827,7 +2826,6 @@ jobs:
             --audit-source-attempt "$AUDIT_SOURCE_ATTEMPT" \
             --audit-artifact-name "$AUDIT_ARTIFACT_NAME" \
             --arbiter-release-b64 "$ARBITER_RELEASE_B64" \
-            --arbiter-release-attempt "$ARBITER_RELEASE_ATTEMPT" \
             --arbiter-release-mode "$ARBITER_RELEASE_MODE" \
             --arbiter-release-switch "$ARBITER_RELEASE_SWITCH_STATE"
 
@@ -3009,7 +3007,6 @@ jobs:
           AUDIT_ARTIFACT_NAME: primary-audit-v2-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ needs.primary.outputs.audit_attempt }}
           ARBITER_ENFORCE_RESULT: ${{ needs.reply_arbiter_enforce.result }}
           ARBITER_RELEASE_B64: ${{ needs.reply_arbiter_enforce.outputs.release_b64 }}
-          ARBITER_RELEASE_ATTEMPT: ${{ needs.reply_arbiter_enforce.outputs.release_attempt }}
           ARBITER_RELEASE_MODE: ${{ needs.reply_arbiter_enforce.outputs.release_mode }}
           ARBITER_RELEASE_SWITCH_STATE: ${{ inputs.tier == 'personal' && vars.REPLY_ARBITER_ENFORCE_PERSONAL || inputs.tier == 'internal' && vars.REPLY_ARBITER_ENFORCE_INTERNAL || inputs.tier == 'saas' && vars.REPLY_ARBITER_ENFORCE_SAAS || '' }}
           TERMINAL_PATH: ${{ runner.temp }}/gate-terminal.json
@@ -3046,7 +3043,6 @@ jobs:
             --terminal-path "$TERMINAL_PATH" \
             --convergence-receipt-path "$CONVERGENCE_RECEIPT_PATH" \
             --arbiter-release-b64 "$ARBITER_RELEASE_B64" \
-            --arbiter-release-attempt "$ARBITER_RELEASE_ATTEMPT" \
             --arbiter-release-mode "$ARBITER_RELEASE_MODE" \
             --arbiter-release-switch "$ARBITER_RELEASE_SWITCH_STATE"
           rc=$?
@@ -4098,7 +4094,6 @@ jobs:
       cancel-in-progress: true
     outputs:
       release_b64: ${{ steps.publish-release-output.outputs.release_b64 }}
-      release_attempt: ${{ steps.publish-release-output.outputs.release_attempt }}
       release_mode: ${{ steps.publish-release-output.outputs.release_mode }}
     steps:
       - name: Record network bytes before checkout (reply_arbiter_enforce-1)
@@ -4446,7 +4441,6 @@ jobs:
           fi
           {
             echo "release_b64=$payload"
-            echo "release_attempt=${{ github.run_attempt }}"
             echo "release_mode=${AUTHOR_SOURCE:-}"
           } >> "$GITHUB_OUTPUT"
 

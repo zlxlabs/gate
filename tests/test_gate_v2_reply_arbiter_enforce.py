@@ -210,9 +210,8 @@ def test_enforce_budget_locks_two_legs_plus_reserve_and_gate_reads_the_output():
     assert publish["id"] == "publish-release-output"
     assert "arbiter_exit == '0'" in publish["if"]
     assert job["outputs"]["release_b64"].endswith("outputs.release_b64 }}")
-    assert job["outputs"]["release_attempt"].endswith("outputs.release_attempt }}")
     assert job["outputs"]["release_mode"] == "${{ steps.publish-release-output.outputs.release_mode }}"
-    assert set(job["outputs"]) == {"release_b64", "release_attempt", "release_mode"}
+    assert set(job["outputs"]) == {"release_b64", "release_mode"}
     assert publish["env"]["AUTHOR_SOURCE"] == "${{ steps.enforce_legs.outputs.author_source }}"
     assert 'echo "release_mode=${AUTHOR_SOURCE:-}"' in publish["run"]
     gate = _raw()["jobs"]["gate"]
@@ -223,14 +222,12 @@ def test_enforce_budget_locks_two_legs_plus_reserve_and_gate_reads_the_output():
     assert aggregate["env"]["ARBITER_RELEASE_B64"] == (
         "${{ needs.reply_arbiter_enforce.outputs.release_b64 }}"
     )
-    assert aggregate["env"]["ARBITER_RELEASE_ATTEMPT"] == (
-        "${{ needs.reply_arbiter_enforce.outputs.release_attempt }}"
-    )
+    assert "ARBITER_RELEASE_ATTEMPT" not in aggregate["env"]
     assert aggregate["env"]["ARBITER_RELEASE_MODE"] == (
         "${{ needs.reply_arbiter_enforce.outputs.release_mode }}"
     )
     assert "--arbiter-release-b64" in aggregate["run"]
-    assert "--arbiter-release-attempt" in aggregate["run"]
+    assert "--arbiter-release-attempt" not in aggregate["run"]
     assert '--arbiter-release-mode "$ARBITER_RELEASE_MODE"' in aggregate["run"]
     assert "--arbiter-release-switch" in aggregate["run"]
     # A skipped enforce (draft / fork / hosted / review-exempt all skip primary,
@@ -275,9 +272,8 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     )
     decoded = gzip.decompress(base64.b64decode(published["release_b64"]))
     assert decoded == payload
-    assert published["release_attempt"] == "3"
     assert published["release_mode"] == "agent_comment"
-    assert set(published) == {"release_b64", "release_attempt", "release_mode"}
+    assert set(published) == {"release_b64", "release_mode"}
 
     missing = tmp_path / "absent.json"
     output.write_text("", encoding="utf-8")
@@ -325,7 +321,6 @@ def test_independent_mode_release_is_published_on_arbiter_success(tmp_path):
     published = dict(
         line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
     )
-    assert published["release_attempt"] == "3"
     assert published["release_mode"] == "independent_verify"
     assert gzip.decompress(base64.b64decode(published["release_b64"])) == artifact.read_bytes()
 

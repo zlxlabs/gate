@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import copy
+from dataclasses import replace
 import gzip
 import hashlib
 import json
@@ -121,7 +122,6 @@ def _release(audit, record, *, switch="1", attempt="1", tier=None, release_mode=
     audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
     return AGG._RELEASE.consume_arbiter_release(
         payload_b64=_b64(record),
-        release_attempt=attempt,
         release_mode=release_mode,
         switch_state=switch,
         audit=audit,
@@ -233,7 +233,7 @@ def test_qualified_overturn_releases_one_must_respond_and_flips_green():
     assert consumed is not None and consumed["released_count"] == 1
     # The published bytes round-trip through the same gzip+base64 the job uses.
     again = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=_b64(record), release_attempt="1", release_mode="agent_comment", switch_state="1",
+        payload_b64=_b64(record), release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
@@ -479,7 +479,7 @@ def test_omitted_release_mode_rejects_instead_of_raising():
     audit = _audit()
     record = _bound_record(audit, _overturn())
     consumed = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=_b64(record), release_attempt="1", switch_state="1",
+        payload_b64=_b64(record), switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
@@ -572,13 +572,27 @@ def test_audit_level_or_item_failure_releases_nothing(mutator, label):
     assert "arbiter_release" not in _terminal_for(outcome)
 
 
-def test_release_attempt_mismatch_releases_nothing():
+def test_single_job_rerun_consumes_primary_attempt_one():
     audit = _audit()
     record = _bound_record(audit, _overturn())
     consumed = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=_b64(record), release_attempt="2", release_mode="agent_comment", switch_state="1",
+        payload_b64=_b64(record), release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
-        identity=IDENTITY, repository=REPO, audit_source_attempt=1,
+        identity=replace(IDENTITY, run_attempt=2), repository=REPO, audit_source_attempt=1,
+    )
+    assert consumed["released_count"] == 1
+    assert consumed["released"][0]["source_attempt"] == 1
+
+
+def test_primary_rerun_rejects_old_release_digest():
+    audit = _audit()
+    record = _bound_record(audit, _overturn())
+    audit["run_attempt"] = 2
+    audit["job_id"] = "new-primary-job"
+    consumed = AGG._RELEASE.consume_arbiter_release(
+        payload_b64=_b64(record), release_mode="agent_comment", switch_state="1",
+        audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
+        identity=replace(IDENTITY, run_attempt=2), repository=REPO, audit_source_attempt=2,
     )
     assert consumed is None
 
@@ -586,7 +600,7 @@ def test_release_attempt_mismatch_releases_nothing():
 def test_unreadable_payload_and_duplicate_or_unknown_ids_do_not_release():
     audit = _audit()
     assert AGG._RELEASE.consume_arbiter_release(
-        payload_b64="not-base64", release_attempt="1", release_mode="agent_comment", switch_state="1",
+        payload_b64="not-base64", release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=b"{}", identity=IDENTITY, repository=REPO,
         audit_source_attempt=1,
     ) is None
@@ -623,7 +637,7 @@ def test_malformed_payload_is_a_reject_not_a_crash(label):
     else:
         payload = base64.b64encode(gzip.compress(b"[" * 200000 + b"]" * 200000)).decode("ascii")
     consumed = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=payload, release_attempt="1", release_mode="agent_comment", switch_state="1",
+        payload_b64=payload, release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
@@ -648,7 +662,7 @@ def test_high_ratio_payload_over_the_cap_is_a_reject_not_a_release():
     assert len(payload) < 64 * 1024
     assert AGG._RELEASE._decode_arbiter_release(payload) == (None, "release_payload_invalid")
     consumed = AGG._RELEASE.consume_arbiter_release(
-        payload_b64=payload, release_attempt="1", release_mode="agent_comment", switch_state="1",
+        payload_b64=payload, release_mode="agent_comment", switch_state="1",
         audit=audit, audit_bytes=json.dumps(audit, ensure_ascii=False).encode(),
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )

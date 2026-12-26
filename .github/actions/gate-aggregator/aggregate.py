@@ -835,10 +835,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         help="gzip+base64 arbiter-audit/v1 from reply_arbiter_enforce (empty = no release)",
     )
     parser.add_argument(
-        "--arbiter-release-attempt", default="",
-        help="needs.reply_arbiter_enforce.outputs.release_attempt",
-    )
-    parser.add_argument(
         "--arbiter-release-mode", default="",
         help="needs.reply_arbiter_enforce.outputs.release_mode (producer author_source)",
     )
@@ -978,7 +974,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
             findings = result["findings"]
     arbiter_release = _RELEASE.consume_arbiter_release(
         payload_b64=args.arbiter_release_b64,
-        release_attempt=args.arbiter_release_attempt,
         release_mode=args.arbiter_release_mode,
         switch_state=args.arbiter_release_switch,
         audit=audit,
