@@ -364,8 +364,7 @@ def test_retention_lint_failure_outranks_test_signal(tmp_path):
 def test_retention_lint_step_uses_continue_on_error():
     # A lint failure must NOT skip the caller's own quality steps (quality
     # entry / tests): continue-on-error keeps the job flowing while the step
-    # outcome stays "failure". The PR still goes red because the outcome is
-    # referenced in BOTH loops of caller-checks-outcome (failed + other_failed).
+    # outcome stays "failure" for caller-checks-outcome to record.
     step = _step("artifact-retention-lint")
     assert step.get("continue-on-error") is True, (
         "retention lint failure would skip every later non-always() quality "
@@ -373,6 +372,52 @@ def test_retention_lint_step_uses_continue_on_error():
     )
     record = _step("caller-checks-outcome")
     assert record["run"].count("$RETENTION_LINT_OUTCOME") == 2
+
+
+def test_caller_checks_enforcement_is_the_last_quality_step():
+    quality = _load()["jobs"]["quality"]
+    steps = quality["steps"]
+    enforce = _step("enforce-caller-checks")
+    assert steps[-2]["name"] == "Warn on quality reuse receipt upload failure"
+    assert steps[-1] == enforce
+    ids = [step.get("id") for step in steps]
+    for test_step in ("run-quality", "run-tests"):
+        assert ids.index("artifact-retention-lint") < ids.index(test_step) < ids.index("caller-checks-outcome")
+    assert enforce["if"] == "${{ !cancelled() && steps.caller-checks-outcome.outputs.caller_checks == 'failed' }}"
+    assert enforce.get("continue-on-error", False) is False
+    assert quality.get("continue-on-error", False) is False
+
+
+def test_retention_lint_failure_blocks_quality_after_passing_tests(tmp_path):
+    cwd = tmp_path / "src"
+    _makefile(cwd, "true")
+    workflows = cwd / ".github/workflows"
+    workflows.mkdir(parents=True)
+    workflow = workflows / "release.yml"
+    workflow.write_text(
+        "jobs:\n  release:\n    steps:\n      - uses: actions/upload-artifact@v4\n"
+        "        with:\n          path: dist/\n",
+    )
+    lint = subprocess.run(
+        [sys.executable, str(REPO_ROOT / ".github/actions/artifact-retention-lint/lint_retention.py"), str(cwd)],
+        cwd=cwd, capture_output=True, text=True, check=False,
+    )
+    assert lint.returncode == 1, lint.stderr
+    assert "retention-days" in lint.stdout + lint.stderr
+    tests, outputs = _run_tests(tmp_path / "tests", cwd)
+    assert tests.returncode == 0 and outputs["termination"] == "passed"
+    record = _run_record(
+        tmp_path / "record", quality_outcome="skipped", tests_out=outputs, lint_retention_outcome="failure",
+    )
+    assert record["caller_checks"] == "failed"
+    enforce = _run_step_as_actions("enforce-caller-checks", tmp_path, cwd)
+    assert enforce.returncode == 1
+    assert "::error::GATE-CALLER-CHECKS-FAILED" in enforce.stdout
+    agg, _, terminal = _aggregate(tmp_path / "agg", record["caller_checks"], "")
+    assert agg.returncode == 1
+    assert (terminal["classification"], terminal["reason_code"], terminal["gate_result"]) == (
+        "ci_failure", "quality_failure", "fail",
+    )
 
 
 # ── e2e: SIGTERM'd subprocess → GITHUB_OUTPUT bytes → aggregate.py ───────

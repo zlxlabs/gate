@@ -514,10 +514,17 @@ def evaluate(
             classification, reason_code = "ci_failure", quality_reason
     else:
         classification, reason_code = primary_classification, primary_reason
+    # Structured business failure cannot be masked by a successful job.
+    if quality_result == "success" and caller_checks == "failed":
+        problems.append(
+            "quality business checks reported failure (caller_checks=failed) despite a successful quality job — "
+            "fail-closed as a quality failure"
+        )
+        classification, reason_code = "ci_failure", "quality_failure"
     # A structured unavailable result is a measurement failure, not a size
     # verdict. Keep the gate closed even if a malformed caller reports a
     # successful quality job.
-    if (
+    elif (
         preflight_result == "unavailable"
         and quality_result in ("success", "failure")
         and primary_classification not in ("code_fail", "integration_error")
