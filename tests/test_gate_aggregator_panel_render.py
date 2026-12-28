@@ -269,6 +269,8 @@ def test_publish_only_status_panel_renders_bounded_scrubbed_primary_findings(mon
     body, _ = _publish_only_panel_body(monkeypatch, tmp_path, audit)
 
     assert "PRIMARY-FINDINGS" in body
+    assert "主审发现（50 / 51 条）" in body
+    assert "非阻断" not in body
     assert "| major | correctness.data-loss | src/service.py:17 |" in body
     assert "reviewer label :error: [REDACTED:TOKEN] limit" in body
     assert "+1 more" in body
@@ -284,26 +286,70 @@ def test_publish_only_status_panel_renders_bounded_scrubbed_primary_findings(mon
     title_cell = long_title_row.rsplit("|", 2)[1].strip()
     assert len(title_cell) <= AGG.FINDING_SUMMARY_MAX_TITLE_CHARS
 
-def test_publish_only_status_panel_does_not_render_pass_audit_findings(monkeypatch, tmp_path):
+def _minor_finding(finding_id, *, file="src/example.py", line=4, title="nonblocking title"):
+    return {
+        "id": finding_id,
+        "severity": "minor",
+        "category": "quality",
+        "file": file,
+        "line": line,
+        "trigger": "nonblocking trigger",
+        "evidence": "nonblocking evidence",
+        "issue": title,
+        "acceptance": "nonblocking acceptance",
+        "title": title,
+    }
+
+
+def test_publish_only_status_panel_renders_nonblocking_pass_findings(monkeypatch, tmp_path):
+    # #628: a pass verdict used to drop minor notes before the sticky panel.
+    # The gate stays mergeable; only visibility changes.
     audit = _valid_scoped_primary_record(
         verdict="pass",
-        result={"findings": [{
-            "id": "quality.nonblocking",
-            "severity": "minor",
-            "category": "quality",
-            "file": "src/example.py",
-            "line": 4,
-            "trigger": "nonblocking trigger",
-            "evidence": "nonblocking evidence",
-            "issue": "nonblocking title",
-            "acceptance": "nonblocking acceptance",
-            "title": "nonblocking title",
-        }]},
+        result={"findings": [
+            _minor_finding("quality.note-a", file="src/a.py", line=4, title="first | note"),
+            _minor_finding("quality.note-b", file="src/b.py", line=9, title="second note"),
+        ]},
     )
     body, row = _publish_only_panel_body(monkeypatch, tmp_path, audit)
 
-    assert "PRIMARY-FINDINGS" not in body
-    assert body == AGG.render_status_panel([row])
+    assert "当前状态：**pass**" in body
+    assert "**可合并**" in body
+    assert "要修代码" not in body
+    assert "PRIMARY-FINDINGS" in body
+    assert "非阻断，主审通过；2 / 2 条" in body
+    assert "以下意见不阻断合并。" in body
+    assert "| minor | quality.note-a | src/a.py:4 | first \\| note |" in body
+    assert "| minor | quality.note-b | src/b.py:9 | second note |" in body
+    assert body == AGG.render_status_panel([{**row, "primary_audit": audit}])
+    assert "PRIMARY-FINDINGS" not in AGG.render_status_panel([row])
+
+
+def test_status_panel_omits_primary_findings_when_pass_has_no_notes():
+    row = _panel_row(1, 1, "pass")
+    row["primary_audit"] = _valid_primary_record(verdict="pass", result={"findings": []})
+    body = AGG.render_status_panel([row])
+    assert AGG.PRIMARY_FINDINGS_PANEL_MARKER not in body
+    assert "当前状态：**pass**" in body
+    assert "**可合并**" in body
+    assert AGG._primary_findings_panel_lines(row["primary_audit"]) == []
+
+
+def test_pass_primary_findings_keep_the_fail_truncation_bound():
+    findings = [_minor_finding(f"quality.note-{index}", line=index) for index in range(1, 52)]
+    audit = _valid_primary_record(verdict="pass", result={"findings": findings})
+    text = "\n".join(AGG._primary_findings_panel_lines(audit))
+    assert "非阻断，主审通过；50 / 51 条" in text
+    assert "+1 more" in text
+    assert "quality.note-51" not in text
+
+
+def test_non_pass_non_fail_verdicts_stay_hidden_even_with_findings():
+    audit = _valid_primary_record(
+        verdict="unavailable",
+        result={"findings": [_minor_finding("quality.note")]},
+    )
+    assert AGG._primary_findings_panel_lines(audit) == []
 
 def test_publish_only_status_panel_without_audit_keeps_existing_body(monkeypatch, tmp_path):
     audit = _valid_scoped_primary_record(

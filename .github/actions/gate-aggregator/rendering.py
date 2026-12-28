@@ -164,18 +164,29 @@ def _finding_summary_rows(findings: list[Any]) -> list[dict[str, str]]:
     return rows
 
 def _primary_findings_panel_lines(primary_audit: Any) -> list[str]:
-    """Project only bounded finding labels from the validated primary audit."""
+    """Project only bounded finding labels from the validated primary audit.
+
+    ``fail`` keeps the blocking table. ``pass`` with notes uses the same
+    bounds and escaping, labeled non-blocking. Every other verdict, and a
+    pass with no findings, renders nothing.
+    """
     if not isinstance(primary_audit, dict):
         raise ValueError("primary findings panel audit is not an object")
     verdict = primary_audit.get("verdict")
     if verdict not in PRIMARY_VERDICT_DOMAIN:
         raise ValueError(f"primary findings panel audit verdict is invalid: {verdict!r}")
-    if verdict != "fail":
+    # unavailable / not_expected / waived stay blank even when findings is set.
+    if verdict not in ("fail", "pass"):
         return []
     result = primary_audit.get("result")
+    # A clean pass may omit result entirely; that is not a findings list.
+    if verdict == "pass" and not isinstance(result, dict):
+        return []
     if not isinstance(result, dict):
         raise ValueError("primary findings panel audit result is not an object")
     findings = result.get("findings")
+    if verdict == "pass" and findings is None:
+        return []
     if not isinstance(findings, list):
         raise ValueError("primary findings panel audit findings is not a list")
     for index, finding in enumerate(findings):
@@ -195,13 +206,20 @@ def _primary_findings_panel_lines(primary_audit: Any) -> list[str]:
 
     shown_rows = _finding_summary_rows(findings[:FINDING_SUMMARY_MAX_FINDINGS])
     overflow = len(findings) - len(shown_rows)
-    lines = [
-        "",
-        f"#### {PRIMARY_FINDINGS_PANEL_MARKER} — 主审发现（{len(shown_rows)} / {len(findings)} 条）",
-        "",
+    if verdict == "pass":
+        heading = (
+            f"#### {PRIMARY_FINDINGS_PANEL_MARKER} — 主审发现"
+            f"（非阻断，主审通过；{len(shown_rows)} / {len(findings)} 条）"
+        )
+    else:
+        heading = f"#### {PRIMARY_FINDINGS_PANEL_MARKER} — 主审发现（{len(shown_rows)} / {len(findings)} 条）"
+    lines = ["", heading, ""]
+    if verdict == "pass":
+        lines.extend(["以下意见不阻断合并。", ""])
+    lines.extend([
         "| severity | id | location | title |",
         "| --- | --- | --- | --- |",
-    ]
+    ])
     for row in shown_rows:
         lines.append("| " + " | ".join(_markdown_cell(row[key]) for key in _FINDING_SUMMARY_COLUMNS) + " |")
     if overflow:
@@ -542,7 +560,15 @@ def render_status_panel(
     show_findings = current_result == "fail" or _disposition_scan_with_primary_fail(
         current_result, current.get("reason_code"), current.get("primary_audit"),
     )
-    if show_findings and "primary_audit" in current:
+    primary_audit = current.get("primary_audit")
+    # The publisher attaches the audit on pass too. Without this branch the
+    # helper never sees minor/nit notes, so the sticky panel stays blank.
+    show_pass_notes = (
+        current_result == "pass"
+        and isinstance(primary_audit, dict)
+        and primary_audit.get("verdict") == "pass"
+    )
+    if "primary_audit" in current and (show_findings or show_pass_notes):
         lines.extend(_primary_findings_panel_lines(current["primary_audit"]))
     current_shadow = current.get("convergence_shadow")
     if isinstance(current_shadow, dict):
