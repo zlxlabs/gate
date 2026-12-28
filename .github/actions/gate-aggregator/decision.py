@@ -514,17 +514,10 @@ def evaluate(
             classification, reason_code = "ci_failure", quality_reason
     else:
         classification, reason_code = primary_classification, primary_reason
-    # Structured business failure cannot be masked by a successful job.
-    if quality_result == "success" and caller_checks == "failed":
-        problems.append(
-            "quality business checks reported failure (caller_checks=failed) despite a successful quality job — "
-            "fail-closed as a quality failure"
-        )
-        classification, reason_code = "ci_failure", "quality_failure"
     # A structured unavailable result is a measurement failure, not a size
     # verdict. Keep the gate closed even if a malformed caller reports a
     # successful quality job.
-    elif (
+    if (
         preflight_result == "unavailable"
         and quality_result in ("success", "failure")
         and primary_classification not in ("code_fail", "integration_error")
@@ -705,6 +698,15 @@ def evaluate(
         gate_result = "fail"
         outcome.classification, outcome.reason_code = "code_fail", "primary_findings"
         outcome.problems.append("primary review still has unresolved blocking findings")
+    # Preserve existing failures, but never let even a resolved primary review
+    # or an expected skip mask structured business failure.
+    if quality_result == "success" and caller_checks == "failed":
+        outcome.problems.append(
+            "quality business checks reported failure (caller_checks=failed) despite a successful quality job"
+        )
+        if gate_result in ("pass", "skipped"):
+            outcome.classification, outcome.reason_code = "ci_failure", "quality_failure"
+            gate_result = "fail"
     outcome.gate_result = gate_result
     outcome.ok = gate_result in ("pass", "skipped")
     if scope is not None:
