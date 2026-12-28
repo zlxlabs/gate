@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Refresh the moving contract baseline even when a full checkout already has v2.
+fetch_args=()
+is_shallow=$(git rev-parse --is-shallow-repository)
+if [[ "$is_shallow" == true ]]; then
+    fetch_args+=(--depth=1)
+fi
+git fetch "${fetch_args[@]}" --no-tags origin +refs/tags/v2:refs/tags/v2
+
+junit_args=()
+if [[ -n "${GATE_ARTIFACT_DIR:-}" ]]; then
+    mkdir -p "$GATE_ARTIFACT_DIR/junit"
+    junit_args=("--junitxml=$GATE_ARTIFACT_DIR/junit/pytest.xml")
+fi
+
+# The suite runs its own workflow fixtures; do not give them the outer job's context.
+for name in "${!GATE_@}" "${!SILO_@}" "${!GITHUB_@}" "${!RUNNER_@}"; do
+    unset "$name"
+done
+export GATE_CONTRACT_GUARD_REQUIRED=1
+
+# This is the gate repo's caller-owned test environment, not gate-v2 tooling.
+uv run --python 3.12 --with pytest,pytest-xdist==3.8.0,PyYAML,diff-cover,coverage,jsonschema==4.10.3 \
+    python -m pytest -q -n 4 --dist worksteal "${junit_args[@]}"
+python3 scripts/check_pinned_uses.py

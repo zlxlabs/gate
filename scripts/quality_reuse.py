@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-RECEIPT_SCHEMA_VERSION = 1
+RECEIPT_SCHEMA_VERSION = 2
 RECEIPT_KIND = "gate_quality_reuse"
 RECEIPT_FILENAME = "quality-reuse-receipt.json"
 API_ROOT = "https://api.github.com"
@@ -76,7 +76,7 @@ def _valid_sha(value: object) -> bool:
 def artifact_name_for(repository_id: int, pr_number: int, head_sha: str) -> str:
     if not _positive_int(repository_id) or not _positive_int(pr_number) or not _valid_sha(head_sha):
         raise ValueError("repository_id, pr_number, and head_sha are invalid")
-    return f"gate-quality-reuse-v1-{repository_id}-{pr_number}-{head_sha}"
+    return f"gate-quality-reuse-v{RECEIPT_SCHEMA_VERSION}-{repository_id}-{pr_number}-{head_sha}"
 
 
 def build_receipt(

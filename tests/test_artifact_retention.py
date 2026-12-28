@@ -51,7 +51,7 @@ def test_listed_workflow_upload_retention_matches_consumer():
         assert steps, f"{name} has no upload-artifact steps"
         for step in steps:
             artifact_name = str((step.get("with") or {}).get("name", ""))
-            step_expected = 7 if artifact_name.startswith("gate-quality-reuse-v1-") else expected
+            step_expected = 7 if artifact_name.startswith("gate-quality-reuse-v2-") else expected
             days = (step.get("with") or {}).get("retention-days")
             assert type(days) is int and days > 0, (
                 f"{name} step {step.get('name')!r} retention-days must be a "
@@ -72,7 +72,7 @@ def test_listed_workflow_upload_retention_matches_consumer():
         )
         for idx, step in zip(uses_at, steps):
             artifact_name = str((step.get("with") or {}).get("name", ""))
-            step_expected = 7 if artifact_name.startswith("gate-quality-reuse-v1-") else expected
+            step_expected = 7 if artifact_name.startswith("gate-quality-reuse-v2-") else expected
             window = "\n".join(lines[max(0, idx - 8): idx + 12])
             match = RETENTION_COMMENT_RE.search(window)
             assert match, (
