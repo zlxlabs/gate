@@ -704,19 +704,26 @@ def evaluate(
         outcome.problems.append(
             "quality business checks reported failure (caller_checks=failed) despite a successful quality job"
         )
-        if gate_result in ("pass", "skipped"):
-            if preflight_result == "unavailable":
-                # A primary review resolved by disposition does not make the
-                # failed size measurement recoverable: stay unavailable.
-                outcome.classification, outcome.reason_code = "review_unavailable", "quality_infra"
-                gate_result = "unavailable"
-                outcome.problems.append(
-                    "PR size preflight was unavailable (git measurement failed) — "
-                    "treated as an infrastructure problem, not a size decision"
-                )
-            else:
-                outcome.classification, outcome.reason_code = "ci_failure", "quality_failure"
-                gate_result = "fail"
+        if gate_result in ("pass", "skipped") and preflight_result != "unavailable":
+            outcome.classification, outcome.reason_code = "ci_failure", "quality_failure"
+            gate_result = "fail"
+    # The early unavailable check skips code_fail so unresolved findings stay
+    # on the review. Disposition receipts and a qualified arbiter release flip
+    # that review to pass/skipped afterwards; the failed size measurement is
+    # still not recoverable, for every caller_checks value.
+    if (
+        gate_result in ("pass", "skipped")
+        and preflight_result == "unavailable"
+        and quality_result in ("success", "failure")
+    ):
+        outcome.classification, outcome.reason_code = "review_unavailable", "quality_infra"
+        gate_result = "unavailable"
+        preflight_problem = (
+            "PR size preflight was unavailable (git measurement failed) — "
+            "treated as an infrastructure problem, not a size decision"
+        )
+        if preflight_problem not in outcome.problems:
+            outcome.problems.append(preflight_problem)
     outcome.gate_result = gate_result
     outcome.ok = gate_result in ("pass", "skipped")
     if scope is not None:

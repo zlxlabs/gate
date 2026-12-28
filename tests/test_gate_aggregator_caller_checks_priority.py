@@ -1,4 +1,9 @@
-"""A green quality job with failed business checks must not hide other failures."""
+"""A green quality job with failed business checks must not hide other failures.
+
+A primary review cleared by disposition or a qualified arbiter release must
+also not reopen an unavailable PR-size preflight, including when
+``caller_checks`` is ``passed``.
+"""
 
 import pytest
 
@@ -10,6 +15,17 @@ from test_gate_aggregator import (
     _false_positive_receipt,
     _scope_for,
     _valid_primary_record,
+)
+from test_gate_aggregator_arbiter_release import (
+    _audit,
+    _bound_record,
+    _overturn,
+    _release,
+)
+
+_PREFLIGHT_UNAVAILABLE_PROBLEM = (
+    "PR size preflight was unavailable (git measurement failed) — "
+    "treated as an infrastructure problem, not a size decision"
 )
 
 
@@ -85,3 +101,64 @@ def test_disposition_resolved_primary_keeps_unavailable_preflight(
     assert any("PR size preflight was unavailable" in problem for problem in outcome.problems) is (
         preflight_result == "unavailable"
     )
+
+
+def _resolved_primary(resolver):
+    """Primary fail whose blocking finding is fully cleared by ``resolver``."""
+    if resolver == "disposition":
+        audit = _failing_scoped_audit()
+        scope = _scope_for(audit)
+        return audit, scope, {"waiver_receipts": (_false_positive_receipt(scope),)}
+    if resolver != "release":
+        raise AssertionError(f"unknown resolver {resolver!r}")
+    audit = _audit()
+    scope = _scope_for(audit)
+    release = _release(audit, _bound_record(audit, _overturn()))
+    assert release is not None and release["released_count"] == 1
+    return audit, scope, {"arbiter_release": release}
+
+
+@pytest.mark.parametrize("caller_checks", ["passed", "failed"])
+@pytest.mark.parametrize("resolver", ["disposition", "release"])
+def test_resolved_primary_stays_closed_when_preflight_unavailable(caller_checks, resolver):
+    """Clearing findings must not publish pass while size measurement failed.
+
+    Goes red if the terminal recheck is removed or limited to
+    caller_checks=failed: the passed cases then return ok=True and
+    gate_result=pass.
+    """
+    audit, scope, extra = _resolved_primary(resolver)
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="success", caller_checks=caller_checks, primary_result="failure",
+        preflight_result="unavailable",
+        audit=audit, scope=scope, audit_digest=_DIGEST_A, repository="zlxlabs/gate",
+        **extra,
+    ))
+
+    assert outcome.disposition_audit.remaining_p1_ids == ()
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "review_unavailable", "quality_infra", "unavailable",
+    )
+    assert outcome.problems.count(_PREFLIGHT_UNAVAILABLE_PROBLEM) == 1
+    assert any("caller_checks=failed" in problem for problem in outcome.problems) is (
+        caller_checks == "failed"
+    )
+
+
+@pytest.mark.parametrize("resolver", ["disposition", "release"])
+def test_resolved_primary_passes_when_preflight_succeeds(resolver):
+    audit, scope, extra = _resolved_primary(resolver)
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="success", caller_checks="passed", primary_result="failure",
+        preflight_result="success",
+        audit=audit, scope=scope, audit_digest=_DIGEST_A, repository="zlxlabs/gate",
+        **extra,
+    ))
+
+    assert outcome.ok is True
+    assert outcome.gate_result == "pass"
+    assert outcome.reason_code == (
+        "disposition_resolved" if resolver == "disposition" else "arbiter_release_resolved"
+    )
+    assert _PREFLIGHT_UNAVAILABLE_PROBLEM not in outcome.problems
