@@ -59,3 +59,29 @@ def test_resolved_primary_findings_cannot_release_failed_caller_checks(caller_ch
     assert outcome.disposition_audit.recorded_receipts == (receipt,)
     assert outcome.ok is (caller_checks == "passed")
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == expected
+
+
+@pytest.mark.parametrize("preflight_result,expected", [
+    ("unavailable", ("review_unavailable", "quality_infra", "unavailable")),
+    ("success", ("ci_failure", "quality_failure", "fail")),
+], ids=["preflight-unavailable", "preflight-success"])
+def test_disposition_resolved_primary_keeps_unavailable_preflight(
+    preflight_result, expected,
+):
+    audit = _failing_scoped_audit()
+    scope = _scope_for(audit)
+    receipt = _false_positive_receipt(scope)
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="success", caller_checks="failed", primary_result="failure",
+        preflight_result=preflight_result,
+        audit=audit, scope=scope, audit_digest=_DIGEST_A, waiver_receipts=(receipt,),
+        repository="zlxlabs/gate",
+    ))
+
+    assert outcome.disposition_audit.recorded_receipts == (receipt,)
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == expected
+    assert any("caller_checks=failed" in problem for problem in outcome.problems)
+    assert any("PR size preflight was unavailable" in problem for problem in outcome.problems) is (
+        preflight_result == "unavailable"
+    )

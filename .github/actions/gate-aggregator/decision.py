@@ -705,8 +705,18 @@ def evaluate(
             "quality business checks reported failure (caller_checks=failed) despite a successful quality job"
         )
         if gate_result in ("pass", "skipped"):
-            outcome.classification, outcome.reason_code = "ci_failure", "quality_failure"
-            gate_result = "fail"
+            if preflight_result == "unavailable":
+                # A primary review resolved by disposition does not make the
+                # failed size measurement recoverable: stay unavailable.
+                outcome.classification, outcome.reason_code = "review_unavailable", "quality_infra"
+                gate_result = "unavailable"
+                outcome.problems.append(
+                    "PR size preflight was unavailable (git measurement failed) — "
+                    "treated as an infrastructure problem, not a size decision"
+                )
+            else:
+                outcome.classification, outcome.reason_code = "ci_failure", "quality_failure"
+                gate_result = "fail"
     outcome.gate_result = gate_result
     outcome.ok = gate_result in ("pass", "skipped")
     if scope is not None:
