@@ -519,6 +519,24 @@ def test_caller_checks_evidence_matrix(caller_checks, expected):
     assert outcome.ok is False
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == expected
 
+@pytest.mark.parametrize("caller_checks", ["failed", "passed"])
+@pytest.mark.parametrize("is_draft", [False, True], ids=["primary-pass", "draft-skip"])
+def test_quality_success_cannot_mask_failed_business_checks(caller_checks, is_draft):
+    review = dict(primary_result="skipped", review_expected=False, audit=None) if is_draft else {}
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="success", caller_checks=caller_checks, is_draft=is_draft, **review,
+    ))
+    if caller_checks == "failed":
+        assert outcome.ok is False
+        assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+            "ci_failure", "quality_failure", "fail",
+        )
+        assert any("caller_checks=failed" in problem for problem in outcome.problems)
+    else:
+        assert outcome.ok is True
+        assert outcome.gate_result == ("skipped" if is_draft else "pass")
+
+
 def test_preflight_blocked_is_legitimate_fail_despite_passing_checks():
     outcome = AGG.evaluate(
         **_base_kwargs(quality_result="failure", caller_checks="passed", preflight_result="blocked")
@@ -585,7 +603,7 @@ def test_unknown_caller_checks_value_fails_closed():
     assert any("caller_checks" in p for p in outcome.problems)
 
 def test_quality_cancelled_ignores_caller_checks_evidence():
-    # 只有 failure 腿读证据；cancelled/skipped 保持原语义。
+    # Cancelled jobs remain unavailable regardless of business evidence.
     outcome = AGG.evaluate(**_base_kwargs(quality_result="cancelled", caller_checks="passed"))
     assert outcome.ok is False
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == ("review_unavailable", "quality_cancelled", "unavailable")

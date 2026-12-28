@@ -698,6 +698,25 @@ def evaluate(
         gate_result = "fail"
         outcome.classification, outcome.reason_code = "code_fail", "primary_findings"
         outcome.problems.append("primary review still has unresolved blocking findings")
+    # Preserve existing failures, but never let even a resolved primary review
+    # or an expected skip mask structured business failure.
+    if quality_result == "success" and caller_checks == "failed":
+        outcome.problems.append(
+            "quality business checks reported failure (caller_checks=failed) despite a successful quality job"
+        )
+        if gate_result in ("pass", "skipped"):
+            if preflight_result == "unavailable":
+                # A primary review resolved by disposition does not make the
+                # failed size measurement recoverable: stay unavailable.
+                outcome.classification, outcome.reason_code = "review_unavailable", "quality_infra"
+                gate_result = "unavailable"
+                outcome.problems.append(
+                    "PR size preflight was unavailable (git measurement failed) — "
+                    "treated as an infrastructure problem, not a size decision"
+                )
+            else:
+                outcome.classification, outcome.reason_code = "ci_failure", "quality_failure"
+                gate_result = "fail"
     outcome.gate_result = gate_result
     outcome.ok = gate_result in ("pass", "skipped")
     if scope is not None:
