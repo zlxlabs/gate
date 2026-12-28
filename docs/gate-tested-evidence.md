@@ -22,6 +22,8 @@ GATE-TESTED-EVIDENCE-V1 head_sha=<pull_request.head.sha> merge_sha=<GITHUB_SHA> 
 
 测试步骤开始前清空本次专用 junit 目录；entry 同时删除旧的 `gate-quality-result.json`。不用 mtime 判新鲜度。
 
+legacy 仍支持根目录 `Makefile` 的 `test:`、有非空字符串 `scripts.test` 的 `package.json`，以及可用 `uv` 或 `pytest` 执行的 `pyproject.toml`。缺 npm 测试脚本、Python runner 或可识别入口时，`Tests` 步骤分别报 `GATE-LEGACY-NO-TEST-SCRIPT`、`GATE-LEGACY-NO-PYTHON-RUNNER`、`GATE-LEGACY-NO-TESTS` 并失败；证据记录为 `step_not_success`。这些是测试步骤失败，不是新增的证据硬闸。
+
 ## 不打的情形
 
 证据不足时步骤仍 exit 0（quality 不因此变红），只向 `GITHUB_STEP_SUMMARY` 写一行 `tested-evidence: not_emitted reason=<枚举>`。
@@ -32,7 +34,7 @@ GATE-TESTED-EVIDENCE-V1 head_sha=<pull_request.head.sha> merge_sha=<GITHUB_SHA> 
 | `invalid_sha` | head 为空，或任一 sha 不是 40 位小写 hex |
 | `step_not_success` | 对应测试步骤 outcome 不是 success |
 | `result_unqualified` | entry 的 result JSON 缺失或不是 tests/passed/junit |
-| `junit_missing` | 专用目录没有 xml（含 legacy `make test` / `npm test` / `no tests detected`） |
+| `junit_missing` | 专用目录没有 xml（例如成功的 legacy `make test` / `npm test`） |
 | `junit_invalid` | xml 损坏或计数矛盾 |
 | `junit_empty` | 合计 0 条用例 |
 | `junit_failed` | 存在 failure 或 error |

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The contract guard needs the released workflow, not the shallow caller HEAD.
+if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+    git fetch --depth=1 origin +refs/tags/v2:refs/tags/v2
+elif ! git rev-parse --verify 'refs/tags/v2^{commit}' >/dev/null 2>&1; then
+    git fetch origin refs/tags/v2:refs/tags/v2
+fi
+export GATE_CONTRACT_GUARD_REQUIRED=1
+
+junit_args=()
+if [[ -n "${GATE_ARTIFACT_DIR:-}" ]]; then
+    mkdir -p "$GATE_ARTIFACT_DIR/junit"
+    junit_args=("--junitxml=$GATE_ARTIFACT_DIR/junit/pytest.xml")
+fi
+
+# This is the gate repo's caller-owned test environment, not gate-v2 tooling.
+uv run --python 3.12 --with pytest,pytest-xdist==3.8.0,PyYAML,diff-cover,coverage,jsonschema==4.10.3 \
+    python -m pytest -q -n 4 --dist worksteal "${junit_args[@]}"
+python3 scripts/check_pinned_uses.py

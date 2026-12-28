@@ -10,11 +10,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -233,7 +236,7 @@ def test_legacy_junitxml_only_on_pytest_invocations():
     assert all(
         "--junitxml=" not in line
         for line in run.splitlines()
-        if "make test" in line or "npm test" in line or "no tests detected" in line
+        if "make test" in line or "npm test" in line or "GATE-LEGACY-NO-TESTS" in line
     )
     assert "PYTEST_ADDOPTS" not in run
 
@@ -429,6 +432,77 @@ def test_legacy_make_test_clears_dir_and_writes_no_xml(tmp_path):
     assert completed.returncode == 0, completed.stderr
     xmls = list(junit_dir.rglob("*.xml")) if junit_dir.exists() else []
     assert xmls == []
+
+
+def _legacy_test_path(tmp_path, *extra_commands):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for command in ("bash", "rm", "mkdir", "tee", "sed", "tail", *extra_commands):
+        executable = shutil.which(command)
+        assert executable, f"test fixture requires {command} on PATH"
+        (bin_dir / command).symlink_to(executable)
+    return bin_dir
+
+
+@pytest.mark.parametrize("files,error", [
+    ({}, "GATE-LEGACY-NO-TESTS"),
+    ({"package.json": '{}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
+    ({"package.json": '{"scripts":{"test":""}}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
+    ({"package.json": '{"scripts":{"test":"  "}}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
+    ({"package.json": '{"scripts":{"test":42}}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
+    ({"pyproject.toml": "[tool.pytest.ini_options]\n"}, "GATE-LEGACY-NO-PYTHON-RUNNER"),
+])
+def test_legacy_tests_fail_closed_without_entry_or_runner(tmp_path, files, error):
+    _install_helper(tmp_path)
+    cwd = tmp_path / "src"
+    cwd.mkdir()
+    for name, contents in files.items():
+        (cwd / name).write_text(contents, encoding="utf-8")
+    bin_dir = _legacy_test_path(tmp_path, "npm", "node")
+    (bin_dir / "python3").symlink_to(sys.executable)
+    output = tmp_path / "github-output"
+    result = _run_script(_step_by_id("run-tests"), tmp_path / "tests", cwd, {
+        "PATH": str(bin_dir), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output),
+    })
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"::error::{error}:" in result.stdout
+    assert output.read_text(encoding="utf-8").splitlines() == [
+        "termination=failed", "signal=0", "exit_code=1",
+    ]
+
+
+@pytest.mark.parametrize("entry", ["npm", "pytest"])
+def test_legacy_tests_execute_detected_entry(tmp_path, entry):
+    _install_helper(tmp_path)
+    cwd = tmp_path / "src"
+    cwd.mkdir()
+    marker = cwd / "ran-test"
+    env = {"RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(tmp_path / "github-output")}
+    if entry == "npm":
+        (cwd / "package.json").write_text('{"scripts":{"test":"node test.js"}}', encoding="utf-8")
+        (cwd / "test.js").write_text("require('node:fs').writeFileSync('ran-test', 'yes');\n", encoding="utf-8")
+    else:
+        (cwd / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+        (cwd / "test_caller.py").write_text(
+            "from pathlib import Path\ndef test_caller():\n    Path('ran-test').write_text('yes')\n", encoding="utf-8",
+        )
+        bin_dir = _legacy_test_path(tmp_path)
+        runner = bin_dir / "pytest"
+        runner.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m pytest "$@"\n', encoding="utf-8")
+        runner.chmod(0o755)
+        env["PATH"] = str(bin_dir)
+    result = _run_script(_step_by_id("run-tests"), tmp_path / "tests", cwd, env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert marker.read_text(encoding="utf-8") == "yes"
+    junit = tmp_path / "gate-tested-evidence-junit" / "pytest.xml"
+    if entry == "pytest":
+        emitted, summary = _run_emit(
+            tmp_path / "emit", mode="legacy", junit_xml=junit.read_text(encoding="utf-8"),
+            tests_outcome="success", quality_outcome="skipped",
+        )
+        assert _evidence_lines(emitted.stdout) == [f"{MARKER} head_sha={HEAD} merge_sha={MERGE} mode=pytest"], summary
+    else:
+        assert not junit.exists()
 
 
 def test_non_pull_request_and_invalid_sha_do_not_emit(tmp_path):

@@ -1398,14 +1398,34 @@ jobs:
           . "${RUNNER_TEMP}/gate_record_termination.sh"
           run_tests() {
             if   [ -f Makefile ] && grep -qE '^test:' Makefile; then make test
-            elif [ -f package.json ]; then npm test --if-present
+            elif [ -f package.json ]; then
+              if ! python3 - <<'PY'
+          import json
+
+          with open("package.json", encoding="utf-8") as package_file:
+              package = json.load(package_file)
+          scripts = package.get("scripts") if isinstance(package, dict) else None
+          test = scripts.get("test") if isinstance(scripts, dict) else None
+          raise SystemExit(0 if isinstance(test, str) and test.strip() else 1)
+          PY
+              then
+                echo "::error::GATE-LEGACY-NO-TEST-SCRIPT: package.json must declare a non-empty scripts.test; or provide scripts/gate-quality"
+                return 1
+              fi
+              npm test
             elif [ -f pyproject.toml ]; then
               junitxml="${RUNNER_TEMP:?}/gate-tested-evidence-junit/pytest.xml"
               if   command -v uv >/dev/null;     then
                 python3 "${RUNNER_TEMP}/legacy_python_pytest.py" --junitxml "$junitxml"
               elif command -v pytest >/dev/null; then pytest -q --junitxml="$junitxml"
-              else echo "no python test runner on this runner — skipping (runs on self-hosted)"; fi
-            else echo "no tests detected"; fi
+              else
+                echo "::error::GATE-LEGACY-NO-PYTHON-RUNNER: pyproject.toml requires uv or pytest on PATH; or provide scripts/gate-quality"
+                return 1
+              fi
+            else
+              echo "::error::GATE-LEGACY-NO-TESTS: no supported root test entry; provide scripts/gate-quality or configure legacy tests"
+              return 1
+            fi
           }
           gate_run_and_record run_tests
 
@@ -1821,7 +1841,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: gate-quality-reuse-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: gate-quality-reuse-v2-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: ${{ runner.temp }}/gate-quality-reuse/quality-reuse-receipt.json
           # retention: 7 — 消费方仅在 ready_for_review 同 merge tree 时查询 quality 收据，过期后重新运行检查即可
           retention-days: 7

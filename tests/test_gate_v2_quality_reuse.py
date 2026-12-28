@@ -131,7 +131,7 @@ def test_receipt_uses_trusted_workflow_source_and_upload_fails_open():
     assert "steps.caller-checks-outcome.outputs.preflight_result != 'blocked'" in upload["if"]
     assert upload["with"]["retention-days"] == 7
     assert upload["with"]["name"] == (
-        "gate-quality-reuse-v1-${{ github.repository_id }}-${{ github.event.pull_request.number }}-"
+        "gate-quality-reuse-v2-${{ github.repository_id }}-${{ github.event.pull_request.number }}-"
         "${{ github.event.pull_request.head.sha }}"
     )
     assert upload["with"]["path"] == "${{ runner.temp }}/gate-quality-reuse/quality-reuse-receipt.json"
@@ -183,7 +183,7 @@ def test_producer_payload_and_artifact_identity_match_lookup_consumer(tmp_path):
     receipt = json.loads(receipt_path.read_bytes())
     assert set(receipt) == RECEIPT_FIELDS
     assert receipt == {
-        "kind": "gate_quality_reuse", "schema_version": 1,
+        "kind": "gate_quality_reuse", "schema_version": 2,
         "repository_id": 123, "pr_number": 42, "head_sha": head_sha,
         "base_sha": "b" * 40, "merge_tree": merge_tree, "runner": "self",
         "extra_runner_label_ci": "", "tier": "personal", "source_run_id": 9001,

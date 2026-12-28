@@ -50,7 +50,11 @@ quality 结果：非零即失败，gate 不重试、不替换命令，也不接�
 
 迁移期间，入口缺失会输出醒目的弃用告警并继续 legacy 自动探测；入口路径存在但不可
 执行会立即失败且不会回退。入口可执行后，legacy 的 install/lint/duplicate/test 猜测
-步骤全部跳过。未迁移仓库应尽快补上入口，避免依赖兼容路径。
+步骤全部跳过。未迁移仓库应尽快补上入口：legacy 依次选用根目录 `Makefile` 的 `test:`、
+`package.json` 的 `npm test` 或 `pyproject.toml` 的 pytest（优先 `uv`，其次直接调用
+`pytest`）。如果 `package.json` 没有非空字符串 `scripts.test`、Python 分支没有可用
+runner，或根目录没有匹配入口，测试步骤直接失败，不再跳过。`ready_for_review` 只
+接受 v2 质量复用凭据，旧版 v1 凭据不会跳过质量检查。
 
 入口进程假定仓库自选的工具链已就绪；如果它用 [mise](https://mise.jdx.dev) 管理工具
 （如 `mise trust && mise install` 风格的入口脚本），在 caller 的 `with:` 里显式传
