@@ -16,7 +16,7 @@ from test_gate_aggregator import (
     _evaluate_failing_primary,
     _failing_scoped_audit,
     _false_positive_receipt,
-    _install_dual_read,
+    _install_silo_read,
     _real_convergence_history_silo_objects,
     _receipt_key,
     _receipt_payload,
@@ -24,7 +24,6 @@ from test_gate_aggregator import (
     _scope_for,
     _terminal_for,
     _valid_scoped_primary_record,
-    _zip_receipt_bytes,
     hashlib,
     json,
     patch,
@@ -574,67 +573,29 @@ def test_partial_disposition_records_claim_and_keeps_only_uncovered_finding_bloc
         _resolved_line(receipt)
     ]
 
-def test_fetch_disposition_receipts_skips_other_pr_and_expired(monkeypatch):
-    monkeypatch.delenv("SILO_ENDPOINT", raising=False)
+def test_fetch_disposition_receipts_skips_other_pr(monkeypatch):
     scope = _scope_for(_failing_scoped_audit())
-    mine = _false_positive_receipt(scope)
-    other = _false_positive_receipt(scope, pr_number=99)
-    payloads = {
-        "https://api.github.com/artifacts/mine/zip": _zip_receipt_bytes(
-            {**mine.as_dict(), "kind": CONV.DISPOSITION_RECEIPT_KIND}
-        ),
-        "https://api.github.com/artifacts/other/zip": _zip_receipt_bytes(
-            {**other.as_dict(), "kind": CONV.DISPOSITION_RECEIPT_KIND}
-        ),
-    }
-
-    def fake_github_json(*, token, url, **kwargs):
-        return {
-            "artifacts": [
-                {
-                    "name": CONV.disposition_receipt_artifact_name(mine),
-                    "expired": False,
-                    "archive_download_url": "https://api.github.com/artifacts/mine/zip",
-                },
-                {
-                    "name": CONV.disposition_receipt_artifact_name(other),
-                    "expired": False,
-                    "archive_download_url": "https://api.github.com/artifacts/other/zip",
-                },
-                {
-                    "name": "gate-disposition-receipt-v2-expired",
-                    "expired": True,
-                    "archive_download_url": "https://api.github.com/artifacts/expired/zip",
-                },
-            ]
-        }
-
-    monkeypatch.setattr(AGG, "_github_json", fake_github_json)
-    monkeypatch.setattr(
-        AGG, "_download_terminal_zip",
-        lambda **kwargs: payloads[kwargs["url"]],
-    )
-    receipts = AGG._fetch_disposition_receipts(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
-    )
-    assert receipts.complete and receipts.receipts == (mine,)
+    mine = _false_positive_receipt(scope, repository_id=str(_CANARY_REPO_ID))
+    other = _false_positive_receipt(scope, repository_id=str(_CANARY_REPO_ID), pr_number=99)
+    _install_silo_read(monkeypatch, silo_objects=[
+        (_receipt_key(mine), json.dumps(_receipt_payload(mine)).encode()),
+        (_receipt_key(other), json.dumps(_receipt_payload(other)).encode()),
+    ])
+    receipts = AGG._fetch_disposition_receipts(repository_id=_CANARY_REPO_ID, pr_number=42)
+    assert receipts.complete and receipts.issues == () and receipts.receipts == (mine,)
 
 @pytest.mark.parametrize("has_p1", [True, False], ids=["primary-p1", "primary-clean"])
 def test_disposition_receipt_read_error_only_changes_gate_with_blockers(monkeypatch, capsys, has_p1):
-    monkeypatch.delenv("SILO_ENDPOINT", raising=False)
     audit = (
         _failing_scoped_audit()
         if has_p1
         else _valid_scoped_primary_record(verdict="pass", result={"findings": []})
     )
 
-    def fail_listing(**kwargs):
-        raise RuntimeError("private response body must not be logged")
-
-    monkeypatch.setattr(AGG, "_github_json", fail_listing)
-    receipts = AGG._fetch_disposition_receipts(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
+    _install_silo_read(
+        monkeypatch, silo_objects=[], silo_error=RuntimeError("private response body must not be logged"),
     )
+    receipts = AGG._fetch_disposition_receipts(repository_id=123, pr_number=42)
     outcome = AGG.evaluate(
         **_base_kwargs(
             primary_result="failure" if has_p1 else "success",
@@ -647,7 +608,7 @@ def test_disposition_receipt_read_error_only_changes_gate_with_blockers(monkeypa
     )
 
     assert not receipts.complete and receipts.receipts == ()
-    assert receipts.issues == ("github:list_failed",)
+    assert receipts.issues == ("silo:list_or_download_failed",)
     assert outcome.gate_result == ("unavailable" if has_p1 else "pass")
     assert bool(outcome.disposition_audit.remaining_p1_ids) is has_p1
     warning = capsys.readouterr().out
@@ -747,54 +708,17 @@ def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_does_not_reload(
     assert body.startswith(AGG.PANEL_MARKER)
     assert terminal_prefix_calls == ["d30/123/gate-terminal-v1-123-"]
 
-@pytest.mark.parametrize(
-    "case",
-    ["github_only", "silo_only", "both_same", "both_empty", "github_fail", "silo_fail"],
-)
-def test_disposition_receipts_source_selection(monkeypatch, capsys, case):
-    github_receipt = _canary_receipt(reason="from-github")
+@pytest.mark.parametrize("case", ["silo_only", "silo_empty", "silo_fail"])
+def test_disposition_receipts_come_from_silo_only(monkeypatch, capsys, case):
     silo_receipt = _canary_receipt(reason="from-silo")
-    other = _canary_receipt(reason="from-silo-only", finding_id="p2")
-    github_zip = _zip_receipt_bytes(_receipt_payload(github_receipt))
-    github_art = [{
-        "name": CONV.disposition_receipt_artifact_name(github_receipt),
-        "expired": False,
-        "archive_download_url": "https://api.github.com/artifacts/receipt/zip",
-    }]
-    kwargs = dict(github_artifacts=[], github_blobs={}, silo_objects=[])
-    if case == "github_only":
-        kwargs = dict(
-            github_artifacts=github_art,
-            github_blobs={"https://api.github.com/artifacts/receipt/zip": github_zip},
-            silo_objects=[],
-        )
-    elif case == "silo_only":
-        kwargs = dict(
-            github_artifacts=[], github_blobs={},
-            silo_objects=[(_receipt_key(silo_receipt), json.dumps(_receipt_payload(silo_receipt)).encode())],
-        )
-    elif case == "both_same":
-        kwargs = dict(
-            github_artifacts=github_art,
-            github_blobs={"https://api.github.com/artifacts/receipt/zip": github_zip},
-            silo_objects=[(_receipt_key(silo_receipt), json.dumps(_receipt_payload(silo_receipt)).encode())],
-        )
-    elif case == "github_fail":
-        kwargs = dict(
-            github_artifacts=[], github_blobs={},
-            silo_objects=[(_receipt_key(other), json.dumps(_receipt_payload(other)).encode())],
-            github_error=RuntimeError("private response body must not be logged"),
-        )
+    kwargs = dict(silo_objects=[], silo_error=None)
+    if case == "silo_only":
+        kwargs["silo_objects"] = [(_receipt_key(silo_receipt), json.dumps(_receipt_payload(silo_receipt)).encode())]
     elif case == "silo_fail":
-        kwargs = dict(
-            github_artifacts=github_art,
-            github_blobs={"https://api.github.com/artifacts/receipt/zip": github_zip},
-            silo_objects=[],
-            silo_error=RuntimeError("silo listing down"),
-        )
-    _install_dual_read(monkeypatch, **kwargs)
-    if case == "github_only":
-        monkeypatch.delenv("SILO_ENDPOINT")
+        kwargs["silo_error"] = RuntimeError("silo listing down")
+    _install_silo_read(monkeypatch, **kwargs)
+    # A present token must not send the scan to GitHub any more.
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
     github_calls = []
     github_json = AGG._github_json
 
@@ -803,31 +727,17 @@ def test_disposition_receipts_source_selection(monkeypatch, capsys, case):
         return github_json(**kwargs)
 
     monkeypatch.setattr(AGG, "_github_json", record_github_call)
-    receipts = AGG._fetch_disposition_receipts(
-        token="tok", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
-    )
+    receipts = AGG._fetch_disposition_receipts(repository_id=_CANARY_REPO_ID, pr_number=42)
     warning = capsys.readouterr().out
-    reasons = [receipt.reason for receipt in receipts.receipts]
-    names = [CONV.disposition_receipt_artifact_name(receipt) for receipt in receipts.receipts]
-    assert len(github_calls) == int(case == "github_only")
+    assert github_calls == []
     assert receipts.complete == (case != "silo_fail")
-    if case == "github_only":
-        assert reasons == ["from-github"]
+    if case == "silo_only":
+        assert [receipt.reason for receipt in receipts.receipts] == ["from-silo"]
         assert "silo:list_or_download_failed" not in warning
-    elif case == "silo_only":
-        assert reasons == ["from-silo"]
-        assert "silo:list_or_download_failed" not in warning
-    elif case == "both_same":
-        assert reasons == ["from-silo"]
-        assert names == [CONV.disposition_receipt_artifact_name(silo_receipt)]
-    elif case == "both_empty":
+    elif case == "silo_empty":
         assert receipts.receipts == ()
         assert "scan incomplete" not in warning
-    elif case == "github_fail":
-        assert reasons == ["from-silo-only"]
-        assert receipts.issues == ()
-        assert "scan incomplete" not in warning
-    elif case == "silo_fail":
+    else:
         assert receipts.receipts == ()
         assert receipts.issues == ("silo:list_or_download_failed",)
         assert "silo:list_or_download_failed" in warning
@@ -849,16 +759,14 @@ def test_silo_keeps_same_key_receipts_with_different_finding_ids(monkeypatch):
     )
     assert CONV.disposition_receipt_artifact_name(first) != CONV.disposition_receipt_artifact_name(second)
 
-    _install_dual_read(
-        monkeypatch, github_artifacts=[], github_blobs={},
+    _install_silo_read(
+        monkeypatch,
         silo_objects=[
             (_receipt_key(first), json.dumps(_receipt_payload(first)).encode()),
             (_receipt_key(second), json.dumps(_receipt_payload(second)).encode()),
         ],
     )
-    receipts = AGG._fetch_disposition_receipts(
-        token="tok", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
-    )
+    receipts = AGG._fetch_disposition_receipts(repository_id=_CANARY_REPO_ID, pr_number=42)
     assert len(receipts.receipts) == 2
     assert {receipt.finding_id for receipt in receipts.receipts} == {"p1", "p2"}
 

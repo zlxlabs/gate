@@ -151,7 +151,8 @@ _BLOCK_RELEASE_TIERS = frozenset({"personal", "internal", "saas"})
 _OWNER_PROTECTED_CATEGORIES = frozenset({"security", "test_integrity"})
 
 # Producer-explicit release mode (gate-hub#3110): the enforce job's
-# author_source, published as the ``release_mode`` job output. The consumer
+# ``author_source`` (only ``independent_verify``), published as the
+# ``release_mode`` job output. The consumer
 # never infers mode from decision contents (that inference was the bypass
 # on zlxlabs/gate#570): an unknown/empty mode releases nothing.
 _MODE_REJECT_REASONS = frozenset({"release_mode_mismatch", "release_mode_unknown"})
@@ -190,7 +191,8 @@ def consume_arbiter_release(
     the terminal projection still drops an empty ``released`` list.
     ``release_mode`` is producer-explicit (the enforce job's
     ``author_source``): ``independent_verify`` rejects any digest-bearing
-    decision, and anything else rejects the whole payload.
+    decision, and any other mode (including the retired ``agent_comment``)
+    rejects the whole payload.
     """
     if switch_state != "1" or not payload_b64:
         return None

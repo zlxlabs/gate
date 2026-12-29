@@ -291,7 +291,7 @@ def test_exact_anchor_reads_only_the_locked_service_mirror(tmp_path, monkeypatch
     pc = AGG._PREVIOUS_CONTEXT
     remote, old, new, _ = _anchor_git_heads(tmp_path, "shift-delete")
     root = tmp_path / "service"
-    mirror = root / "owner/repo.git"
+    mirror = root / "zlxlabs/repo.git"
     mirror.parent.mkdir(parents=True)
     remote.rename(mirror)
 
@@ -341,7 +341,7 @@ def test_exact_anchor_reads_only_the_locked_service_mirror(tmp_path, monkeypatch
     monkeypatch.setattr(pc, "_run_git", read_locked)
     result = pc.collect_anchor_updates(
         findings=[{"id": "p1", "file": "src/check.py", "line": 17, "quote": "exact source bytes"}],
-        repository="owner/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
+        repository="zlxlabs/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
     )
     assert result == (None if fault else {"p1": 18})
     if fault:
@@ -352,7 +352,7 @@ def test_exact_anchor_reads_only_the_locked_service_mirror(tmp_path, monkeypatch
     prepared = [json.loads(line) for line in prepare_log.read_text().splitlines()] if prepare_log.exists() else []
     heads = () if fault == "source-module" else (old,) if fault == "prepare" else (old, new)
     assert [args[:5] for args in prepared] == [
-        ["--repository", "owner/repo", "--commit", sha, "--deadline-epoch"] for sha in heads
+        ["--repository", "zlxlabs/repo", "--commit", sha, "--deadline-epoch"] for sha in heads
     ]
     assert all(len(args) == 6 and int(args[5]) > 0 for args in prepared)
     assert not any({"fetch", "remote", "init"}.intersection(argv) for argv in calls)

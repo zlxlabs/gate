@@ -9,7 +9,7 @@ import pytest
 from test_gate498_disposition_scan import scan_env, scan_s3, scan_xml
 from test_gate_aggregator import (
     AGG, CONV, IDENTITY, MODULE_PATH, _RUN_URL, _cli_args, _failing_scoped_audit,
-    _false_positive_receipt, _scope_for, _zip_receipt_bytes,
+    _false_positive_receipt, _scope_for,
 )
 
 _FINDING_ROW = "| major | p1 | src/lock.py:12 | Lost write on retry |"
@@ -100,33 +100,3 @@ def test_silo_scan_failure_writes_terminal_and_summary_with_empty_finding_file(t
     assert "reason_code=`disposition_scan_incomplete`" in summary
     finding_row = "| major | p1 |  | Lost write on retry |"
     assert finding_row in panel and finding_row in summary
-
-
-@pytest.mark.parametrize("total", [2, 101], ids=["complete", "truncated"])
-def test_github_fallback_lists_exact_candidate_names(monkeypatch, total):
-    monkeypatch.delenv("SILO_ENDPOINT", raising=False)
-    receipt = _false_positive_receipt(_scope_for(_failing_scoped_audit()))
-    name = CONV.disposition_receipt_artifact_name(receipt)
-    encoded_candidate = AGG.DISPOSITION_ARTIFACT_PREFIX + "space +&"
-    base = "https://api.github.com/repos/zlxlabs/gate/actions/artifacts"
-    calls = []
-    archive = base + "/1/zip"
-
-    def list_artifacts(*, token, url):
-        calls.append(url)
-        if url == f"{base}?name={name}&per_page=100":
-            return {"total_count": total, "artifacts": [
-                {"name": name, "archive_download_url": archive}, {"name": name + "-unrelated"},
-            ]}
-        return {"total_count": 0, "artifacts": []}
-
-    monkeypatch.setattr(AGG, "_github_json", list_artifacts)
-    monkeypatch.setattr(AGG, "_download_terminal_zip", lambda *, token, url: _zip_receipt_bytes(receipt.as_dict()))
-    scan = AGG._fetch_github_disposition_receipts(
-        token="fixture", repository="zlxlabs/gate", repository_id=IDENTITY.repository_id,
-        pr_number=IDENTITY.pr, candidate_names=(name, encoded_candidate),
-    )
-    assert calls == [f"{base}?name={name}&per_page=100",
-                     f"{base}?name={AGG.DISPOSITION_ARTIFACT_PREFIX}space%20%2B%26&per_page=100"]
-    assert scan.receipts == (receipt,)
-    assert scan.issues == (("github:pagination_unconfirmed",) if total == 101 else ())
