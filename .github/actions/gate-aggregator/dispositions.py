@@ -505,8 +505,11 @@ def validate_disposition_receipt(
             receipt, valid=False, active=False,
             reason="finding_not_current_p1",
         )
-    if (rejection := _GATE_ACTION.disposition_release_rejection(finding, receipt.disposition)) is not None:
-        return _disposition_status(receipt, valid=False, active=False, reason=rejection)
+    # Retain historical rejected receipts as context only; they cannot cover a finding.
+    if receipt.disposition in ("false-positive", "deferred"):
+        rejection = _GATE_ACTION.disposition_release_rejection(finding, receipt.disposition)
+        if rejection is not None:
+            return _disposition_status(receipt, valid=False, active=False, reason=rejection)
     return _disposition_status(
         receipt, valid=True, active=True,
         reason=f"active_{receipt.disposition.replace('-', '_')}",
