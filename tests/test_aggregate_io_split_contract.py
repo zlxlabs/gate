@@ -152,11 +152,12 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
         "--quality-result", "success", "--primary-result", "success", "--runner", "self",
         "--is-draft", "false", "--is-fork", "false", "--classify-review-expected", "true",
         "--review-expected", "true", "--repository-id", "12", "--repository", "owner/repo",
-        "--head-sha", "a" * 40, "--run-id", "8", "--run-attempt", "1", "--pr-number", "7",
+        "--head-sha", "a" * 40, "--run-id", "8", "--run-attempt", "2", "--pr-number", "7",
         "--pr-author-json", '"fixture"', "--audit-dir", str(audit_dir),
     ])
     assert result in (0, 1)
-    assert history_calls == [{"repository": "owner/repo", "repository_id": 12, "pr_number": 7, "current_run_id": 8}]
+    assert history_calls == [{"repository": "owner/repo", "repository_id": 12, "pr_number": 7,
+                              "current_run_id": 8, "current_run_attempt": 2}]
     assert receipt_calls == [{"token": "fixture-token", "repository": "owner/repo", "repository_id": 12, "pr_number": 7}]
 
 
@@ -249,7 +250,7 @@ history_calls, receipt_calls = [], []
 aggregate._load_pr_convergence_history = lambda **kwargs: (history_calls.append(kwargs) or ("available", (), aggregate.HistoryLoad()))
 aggregate._fetch_disposition_receipts = lambda **kwargs: (receipt_calls.append(kwargs) or aggregate.DispositionScan())
 aggregate.main(["--quality-result","success","--primary-result","success","--runner","self","--is-draft","false","--is-fork","false","--classify-review-expected","true","--review-expected","true","--repository-id","12","--repository","owner/repo","--head-sha","a"*40,"--run-id","8","--run-attempt","1","--pr-number","7","--pr-author-json",'"fixture"',"--audit-dir",str(audit_dir)])
-assert history_calls == [{"repository":"owner/repo","repository_id":12,"pr_number":7,"current_run_id":8}]
+assert history_calls == [{"repository":"owner/repo","repository_id":12,"pr_number":7,"current_run_id":8,"current_run_attempt":1}]
 assert receipt_calls == [{"token":"fixture-token","repository":"owner/repo","repository_id":12,"pr_number":7}]
 '''
     completed = subprocess.run(

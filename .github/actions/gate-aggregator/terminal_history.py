@@ -373,6 +373,13 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
         or not _is_strict_int(run.get("run_attempt")) or run["run_attempt"] <= 0
     ):
         return False
+    return all(
+        _attempt_skipped_for_draft(token=token, run_url=url, run_id=run_id, attempt=attempt, _ports=_ports)
+        for attempt in range(1, run["run_attempt"] + 1)
+    )
+
+
+def _attempt_skipped_for_draft(*, token: str, run_url: str, run_id: int, attempt: int, _ports: Any) -> bool:
     # Positive evidence only (agent-config#9689 run 49153653677, whose real
     # Jobs API payload lists gate / primary and gate / quality present and
     # skipped alongside the gate job carrying the unevaluated draft-suffix
@@ -390,38 +397,32 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
         "gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
         "gate / gate${{ ((github.event.pull_request.draft && ' (draft)') || '') }}",
     }
-    for attempt in range(1, run["run_attempt"] + 1):
-        payload = _ports._github_json(token=token, url=f"{url}/attempts/{attempt}/jobs?per_page=100")
-        jobs = payload.get("jobs") if isinstance(payload, dict) else None
-        if (
-            not isinstance(jobs, list) or not _is_strict_int(payload.get("total_count"))
-            or payload["total_count"] != len(jobs)
-            or any(
-                not isinstance(job, dict) or job.get("run_id") != run_id
-                or not _is_strict_int(job.get("run_attempt")) or job["run_attempt"] != attempt
-                for job in jobs
-            )
-        ):
+    payload = _ports._github_json(token=token, url=f"{run_url}/attempts/{attempt}/jobs?per_page=100")
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    if (
+        not isinstance(jobs, list) or not _is_strict_int(payload.get("total_count"))
+        or payload["total_count"] != len(jobs)
+        or any(
+            not isinstance(job, dict) or job.get("run_id") != run_id
+            or not _is_strict_int(job.get("run_attempt")) or job["run_attempt"] != attempt
+            for job in jobs
+        )
+    ):
+        return False
+    gate = [job for job in jobs if job.get("name") in draft_gate_names]
+    if len(gate) != 1 or gate[0].get("status") != "completed" or gate[0].get("conclusion") != "skipped":
+        return False
+    for required in ({"primary", "gate / primary"}, {"quality", "gate / quality"}):
+        matched = [job for job in jobs if job.get("name") in required]
+        if len(matched) != 1 or matched[0].get("status") != "completed" or matched[0].get("conclusion") != "skipped":
             return False
-        gate = [job for job in jobs if job.get("name") in draft_gate_names]
-        if len(gate) != 1 or gate[0].get("status") != "completed" or gate[0].get("conclusion") != "skipped":
-            return False
-        # Positive evidence: primary and quality must both be present and
-        # skipped in this attempt. Their absence (or any non-skipped
-        # conclusion) means the run may have produced a terminal artifact
-        # and must stay history_incomplete. A rerun cannot excuse a
-        # missing artifact from an earlier attempt either: every attempt
-        # is checked in this loop.
-        for required in ({"primary", "gate / primary"}, {"quality", "gate / quality"}):
-            matched = [job for job in jobs if job.get("name") in required]
-            if len(matched) != 1 or matched[0].get("status") != "completed" or matched[0].get("conclusion") != "skipped":
-                return False
     return True
 
 
 def _load_pr_convergence_history(
     *, repository: str, repository_id: int, pr_number: int,
     current_run_id: int | None = None,
+    current_run_attempt: int | None = None,
     _ports: Any = None) -> tuple[str, tuple[int, ...], HistoryLoad]:
     """Load PR-targeted Silo terminal history under a shared deadline."""
     history = HistoryLoad()
@@ -481,11 +482,24 @@ def _load_pr_convergence_history(
             return "history_unavailable", (), history
         silo_run_ids = {row["run_id"] for row in history.rows}
         non_producers: set[int] = set()
-        # The current run has not published yet. For every other missing Silo
-        # record, keep the history incomplete unless Runs/Jobs prove a draft skip.
         try:
             for run_id in target_run_ids:
-                if run_id == current_run_id or run_id in silo_run_ids:
+                if run_id == current_run_id:
+                    # Only the live attempt is exempt from terminal publication.
+                    if current_run_attempt is None or current_run_attempt <= 1:
+                        continue
+                    silo_attempts = {row["run_attempt"] for row in history.rows if row["run_id"] == run_id}
+                    run_url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
+                    for attempt in range(1, current_run_attempt):
+                        if attempt in silo_attempts or _attempt_skipped_for_draft(
+                            token=token, run_url=run_url, run_id=run_id, attempt=attempt, _ports=_ports,
+                        ):
+                            continue
+                        print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal")
+                        history.incomplete_reasons.append(f"Silo terminal missing for run {run_id} attempt {attempt}")
+                        return "history_unavailable", (), history
+                    continue
+                if run_id in silo_run_ids:
                     continue
                 if not _gate_skipped_for_draft(token=token, repository=repository, run_id=run_id, _ports=_ports):
                     print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal")
