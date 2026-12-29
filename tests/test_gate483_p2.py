@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import urllib.error
 import urllib.request
-import zipfile
 
 import pytest
 
@@ -130,8 +130,17 @@ def test_publish_only_rejects_terminal_for_another_round(monkeypatch, tmp_path, 
     assert receipt["exception_type"] == "ValueError"
 
 
-@pytest.mark.parametrize("archive", ["complete", "missing", "github-only"])
-def test_gate_workflow_history_controls_terminal_and_followup(monkeypatch, tmp_path, capsys, archive):
+# The pointer names run 101 while run 102 sits between it and the current run 103.
+@pytest.mark.parametrize("ledger_run,expected_action", [
+    (102, "enable"),  # Fresh pointer: run 102 is the latest prior round.
+    (101, "stale_ledger"),  # Run 102 reviewed a newer head but uploaded no ledger.
+    ("draft-gap", "enable"),  # Run 102 is a proven draft non-producer.
+    ("http-error", "history_unavailable"),  # Freshness cannot be checked.
+    ("truncated", "history_unavailable"),
+])
+def test_gate_workflow_history_controls_terminal_and_followup(
+    monkeypatch, tmp_path, capsys, ledger_run, expected_action,
+):
     carry_head = json.loads(PRODUCER_FIXTURE.read_bytes())["head_sha"]
     prior_scope = replace(SCOPE, head_sha=carry_head)
     prior = {run: _produce(tmp_path, run, scope=prior_scope)[1] for run in (100, 101, 102)}
@@ -161,11 +170,10 @@ else:
     monkeypatch.setenv("SILO_STORE", str(store))
     monkeypatch.setenv("SILO_ENDPOINT", "fixture")
     monkeypatch.setenv("GITHUB_TOKEN", "fixture")
-    bundle = io.BytesIO()
-    with zipfile.ZipFile(bundle, "w") as zipped:
-        zipped.writestr("gate-terminal.json", prior[101].read_bytes())
     metadata_calls, queried = [], []
-    download = "https://api.github.com/artifacts/101/zip"
+    draft = ledger_run == "draft-gap"
+    # The variant only reaches the follow-up's own Runs/Jobs requests.
+    phase = "aggregate"
 
     def transport(request, timeout):
         path = request.full_url.removeprefix(API)
@@ -174,28 +182,26 @@ else:
             return _response({"head": {"ref": "fixture"}})
         if path.startswith("/actions/runs?"):
             metadata_calls.append("runs")
-            return _response({"total_count": 5, "workflow_runs": [
+            if phase == "followup" and ledger_run == "http-error":
+                raise urllib.error.HTTPError(request.full_url, 503, "unavailable", None, None)
+            return _response({"total_count": 6 if phase == "followup" and ledger_run == "truncated" else 5, "workflow_runs": [
                 # Shape and workflow IDs from PR #490's real Actions listing;
                 # run IDs here match our local CLI-produced terminal fixtures.
                 {"id": 104, "workflow_id": 310062981, "path": ".github/workflows/ci.yml"},
                 *({"id": run, "workflow_id": 310062982, "path": ".github/workflows/gate.yml"}
                   for run in (103, 102, 101, 100)),
             ]})
-        if path.startswith("/actions/artifacts?"):
-            return _response({"artifacts": []})  # No dispositions.
         queried.append(path)
-        if path == download:
-            return io.BytesIO(bundle.getvalue())
-        if path == "/actions/runs/101/artifacts" and archive == "github-only":
-            return _response({"artifacts": [{
-                "name": f"{artifact}-101-1", "expired": False, "archive_download_url": download,
-            }]})
-        if path == "/actions/runs/101" and archive == "missing":
-            # A failed run is not a proven draft skip, so the history gap remains.
-            return _response({"id": 101, "event": "pull_request", "status": "completed",
-                              "conclusion": "failure", "run_attempt": 1})
-        assert path in tuple(f"/actions/runs/{run}/artifacts" for run in (101, 103, 104))
-        return _response({"artifacts": []})
+        if path == "/actions/runs/103/artifacts":
+            return _response({"artifacts": []})  # No dispositions.
+        if path == "/actions/runs/102":
+            return _response({"id": 102, "event": "pull_request", "status": "completed",
+                              "conclusion": "success" if draft else "failure", "run_attempt": 1})
+        assert draft and path == "/actions/runs/102/attempts/1/jobs?per_page=100", path
+        return _response({"total_count": 3, "jobs": [
+            {"run_id": 102, "run_attempt": 1, "status": "completed", "conclusion": "skipped", "name": name}
+            for name in ("gate / gate (draft)", "gate / primary", "gate / quality")
+        ]})
 
     def put(run, source):
         key = tmp_path / "objects" / "d30" / "123" / f"{artifact}-{run}-1" / "gate-terminal.json"
@@ -206,36 +212,37 @@ else:
     # Artifact downloads use a separate opener to keep auth off redirects.
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, request, timeout: transport(request, timeout))
     for run, source in prior.items():
-        if run != 101 or archive == "complete":
-            put(run, source)
-    expected_queries = ["/actions/runs/103/artifacts"]
-    if archive != "complete":
-        expected_queries.append("/actions/runs/101/artifacts")
-    if archive == "missing":
-        expected_queries.append("/actions/runs/101")
-    elif archive == "github-only":
-        expected_queries.append(download)
+        put(run, source)
 
     assert AGG.main(argv) == 0
     shadow = json.loads(terminal.read_bytes())["convergence_shadow"]
     assert not terminal.with_name(terminal.name + ".history.json").exists()
+    assert (shadow["history_status"], shadow.get("eligible_rounds")) == ("available", 4)
     assert metadata_calls == ["pull", "runs"]
-    if archive == "complete":
-        assert (shadow["history_status"], shadow.get("eligible_rounds")) == ("available", 4)
-        expected_action = f"action=enable prev_head_sha={carry_head}"
-    else:
-        assert shadow["history_status"] == "history_unavailable" and "eligible_rounds" not in shadow
-        expected_action = "action=skip reason=history_unavailable"
+    assert queried == []  # Dispositions come from Silo; no terminal artifact scan.
 
+    pointer = {"draft-gap": 101, "http-error": 102, "truncated": 102}.get(ledger_run, ledger_run)
+    carry = tmp_path / "previous-findings.json"
+    carry.write_text(json.dumps({**json.loads(PRODUCER_FIXTURE.read_bytes()), "previous_run_id": pointer}))
+    phase = "followup"
     capsys.readouterr()
     assert FUP.main([
         "--repository", REPO, "--repository-id", "123", "--pr-number", "42",
         "--run-id", "103", "--tier", "personal", "--head-sha", SCOPE.head_sha,
-        "--previous-json", str(PRODUCER_FIXTURE),
+        "--previous-json", str(carry),
     ]) == 0
-    assert capsys.readouterr().out.strip() == expected_action
-    assert queried == expected_queries * 2  # Same candidates in both consumers; never independent CI.
-    assert metadata_calls == ["pull", "runs"] * 2
+    out = capsys.readouterr()
+    assert out.out == (
+        f"action=enable prev_head_sha={carry_head}\n" if expected_action == "enable"
+        else f"action=skip reason={expected_action}\n"
+    )
+    assert out.err == ("GATE-FOLLOWUP-FRESHNESS-UNAVAILABLE reason=HTTPError\n" if ledger_run == "http-error" else "")
+    assert metadata_calls == ["pull", "runs"] * 2  # Same PR scoping in both consumers; never independent CI.
+    assert queried == (
+        ["/actions/runs/102", "/actions/runs/102/attempts/1/jobs?per_page=100"] if draft
+        else ["/actions/runs/102"] if expected_action == "stale_ledger" else []
+    )
+    assert not any("/artifacts" in path for path in queried[1:])
 
 
 def test_retention_cli_accepts_only_positive_integer_before_yaml_comment(tmp_path):

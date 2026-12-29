@@ -1,11 +1,14 @@
 """Latest-ledger follow-up decisions and their gate-v2 shell contract."""
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -43,8 +46,65 @@ CONV = _module("gate_convergence_from_aggregate", AGGREGATOR_DIR / "convergence.
 FUP = _module("gate_followup_round", AGGREGATOR_DIR / "followup_round.py")
 
 
-def _resolve(path, *, run_id=400, head_sha=H4):
-    return FUP.resolve_followup_round(run_id=run_id, head_sha=head_sha, previous_json=str(path))
+API = "https://api.github.com/repos/example/fixture"
+LIST = f"{API}/actions/runs?event=pull_request&branch=topic&per_page=100"
+
+
+def _response(payload):
+    return io.BytesIO(json.dumps(payload).encode())
+
+
+def _run(run_id, workflow_id=9):
+    return {"id": run_id, "workflow_id": workflow_id, "pull_requests": [{
+        "number": 42, "base": {"repo": {"id": 123}}, "head": {"repo": {"id": 123}},
+    }]}
+
+
+@pytest.fixture
+def github(monkeypatch):
+    """Runs/Jobs metadata routes for the freshness check; records every path."""
+    routes = {
+        f"{API}/pulls/42": {"head": {"ref": "topic"}, "base": {"repo": {"id": 123}}},
+        LIST: {"total_count": 3, "workflow_runs": [_run(400), _run(300), _run(200)]},
+    }
+    requests = []
+
+    def transport(request, timeout):
+        assert request.get_header("Authorization") == "Bearer fixture-token"
+        assert "/artifacts" not in request.full_url, request.full_url
+        requests.append(request.full_url.removeprefix(API))
+        value = routes[request.full_url]
+        if isinstance(value, Exception):
+            raise value
+        return _response(value)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-token")
+    monkeypatch.setattr(urllib.request, "urlopen", transport)
+    return routes, requests
+
+
+def _draft_non_producer(routes, run_id):
+    routes[f"{API}/actions/runs/{run_id}"] = {
+        "id": run_id, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1,
+    }
+    jobs = [{"run_id": run_id, "run_attempt": 1, "status": "completed", "conclusion": "skipped", "name": name}
+            for name in ("gate (draft)", "primary", "quality")]
+    routes[f"{API}/actions/runs/{run_id}/attempts/1/jobs?per_page=100"] = {"total_count": 3, "jobs": jobs}
+
+
+def _resolve(path, *, run_id=400, head_sha=H4, github=None, token="fixture-token"):
+    return FUP.resolve_followup_round(
+        run_id=run_id, head_sha=head_sha, previous_json=str(path),
+        repository="example/fixture", pr_number=42, token=token,
+    )
+
+
+def _cli(*, carry, run_id="400", head_sha=H4):
+    return FUP.main([
+        "--repository", "example/fixture", "--repository-id", "123", "--pr-number", "42",
+        "--run-id", run_id, "--tier", "personal", "--head-sha", head_sha,
+        "--previous-json", str(carry),
+    ])
 
 
 @pytest.fixture
@@ -95,7 +155,6 @@ def test_followup_uses_real_latest_carry(latest_carry):
     before = output.read_bytes()
     payload = json.loads(before)
     assert payload["previous_run_id"] == 300 and payload["open_findings"] == []
-    assert _resolve(output) == f"action=enable prev_head_sha={H3}"
     assert _resolve(output, head_sha=H3) == "action=skip reason=same_head"
     assert output.read_bytes() == before
 
@@ -140,7 +199,63 @@ def test_invalid_head_and_run_id_alias(latest_carry):
     assert _resolve(output, run_id=300) == "action=none"
 
 
-def test_producer_fixture_bytes_carry_open_findings_and_enable_treatment():
+def test_followup_enables_only_the_latest_prior_round(latest_carry, github):
+    routes, requests = github
+    output = latest_carry()
+    assert _resolve(output) == f"action=enable prev_head_sha={H3}"
+    assert requests == ["/pulls/42", LIST.removeprefix(API)]
+
+
+def test_stale_ledger_pointer_fails_open_to_full_review(latest_carry, github):
+    # Run 350 reviewed a newer head but never uploaded its ledger, so the
+    # pointer still names run 300: its carry cannot stand for round 350.
+    routes, requests = github
+    output = latest_carry()
+    routes[LIST]["workflow_runs"] = [_run(400), _run(350), _run(300)]
+    routes[f"{API}/actions/runs/350"] = {
+        "id": 350, "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 1,
+    }
+    assert _resolve(output) == "action=skip reason=stale_ledger"
+    assert requests == ["/pulls/42", LIST.removeprefix(API), "/actions/runs/350"]
+    assert _resolve(output, head_sha=H3) == "action=skip reason=same_head"
+
+
+def test_intermediate_draft_non_producer_does_not_make_the_pointer_stale(latest_carry, github):
+    routes, requests = github
+    output = latest_carry()
+    routes[LIST]["workflow_runs"] = [_run(400), _run(350), _run(300), _run(250)]
+    _draft_non_producer(routes, 350)
+    assert _resolve(output) == f"action=enable prev_head_sha={H3}"
+    assert requests == [
+        "/pulls/42", LIST.removeprefix(API), "/actions/runs/350",
+        "/actions/runs/350/attempts/1/jobs?per_page=100",
+    ]
+
+
+@pytest.mark.parametrize("kind", ["http-error", "truncated", "no-token", "no-run-pointer"])
+def test_unverifiable_freshness_fails_open(latest_carry, github, kind, capsys):
+    routes, requests = github
+    output = latest_carry()
+    capsys.readouterr()
+    token = "fixture-token"
+    if kind == "http-error":
+        routes[LIST] = HTTPError(LIST, 503, "unavailable", None, None)
+    elif kind == "truncated":
+        routes[LIST] = {"total_count": 4, "workflow_runs": [_run(400), _run(300)]}
+    elif kind == "no-token":
+        token = ""
+    else:
+        payload = json.loads(output.read_bytes())
+        del payload["previous_run_id"]
+        output.write_text(json.dumps(payload), encoding="utf-8")
+    assert _resolve(output, token=token) == "action=skip reason=history_unavailable"
+    assert requests == ([] if kind in ("no-token", "no-run-pointer") else ["/pulls/42", LIST.removeprefix(API)])
+    out = capsys.readouterr()
+    assert out.out == ""
+    assert out.err == ("GATE-FOLLOWUP-FRESHNESS-UNAVAILABLE reason=HTTPError\n" if kind == "http-error" else "")
+
+
+def test_producer_fixture_bytes_carry_open_findings_and_enable_treatment(tmp_path, github):
     # Producer contract: the committed fixture is the actual
     # --render-previous-context output bytes (generated through AGG.main on a
     # synthetic saas blocking-matrix ledger); its top-level open_findings is
@@ -163,13 +278,18 @@ def test_producer_fixture_bytes_carry_open_findings_and_enable_treatment():
     assert "carry-comment-nit" not in open_ids
     assert "carry-mr-minor-open" in open_ids
     assert "carry-deferred-block" in open_ids
-    assert _resolve(PRODUCER_FIXTURE) == f"action=enable prev_head_sha={payload['head_sha']}"
+    # The committed bytes predate the run pointer, so freshness is unknowable.
+    assert _resolve(PRODUCER_FIXTURE) == "action=skip reason=history_unavailable"
+    carry = tmp_path / "previous-findings.json"
+    carry.write_text(json.dumps({**payload, "previous_run_id": 300}), encoding="utf-8")
+    assert _resolve(carry) == f"action=enable prev_head_sha={payload['head_sha']}"
 
 
-def test_cli_stdout_is_exactly_one_action_line_without_history_io(tmp_path, latest_carry):
-    entry = tmp_path / "followup_round.py"
-    entry.write_bytes((AGGREGATOR_DIR / entry.name).read_bytes())
+def test_cli_stdout_is_exactly_one_action_line_without_history_io(tmp_path, latest_carry, monkeypatch):
     carry = latest_carry()
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    entry = AGGREGATOR_DIR / "followup_round.py"
     proc = subprocess.run(
         [sys.executable, "-I", "-c", """
 import runpy, sys
@@ -188,9 +308,20 @@ runpy.run_path(sys.argv[0], run_name='__main__')
          "--head-sha", H4, "--previous-json", str(carry)],
         capture_output=True, text=True, timeout=60,
     )
+    # No token means freshness cannot be checked: no network, full review.
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == f"action=enable prev_head_sha={H3}\n"
+    assert proc.stdout == "action=skip reason=history_unavailable\n"
     assert proc.stderr == ""
+
+
+def test_cli_enables_fresh_pointer_from_runs_metadata_only(latest_carry, github, capsys):
+    routes, requests = github
+    carry = latest_carry()
+    capsys.readouterr()
+    assert _cli(carry=carry) == 0
+    out = capsys.readouterr()
+    assert out.out == f"action=enable prev_head_sha={H3}\n" and out.err == ""
+    assert requests == ["/pulls/42", LIST.removeprefix(API)]
 
 
 def _inject_step():

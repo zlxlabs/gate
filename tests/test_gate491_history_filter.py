@@ -235,7 +235,9 @@ def test_draft_non_producer_requires_present_skipped_primary_and_quality():
 @pytest.mark.parametrize("result,quality,exit_code", [("pass", "success", 0), ("fail", "failure", 1)])
 def test_real_terminal_producer_and_followup_consumer_keep_rounds_and_gate(tmp_path, monkeypatch, result, quality, exit_code):
     # Aggregate reads its unmodified terminal producer bytes back from Silo.
-    # Follow-up stays independent of that history, including when it has gaps.
+    # Follow-up shares only the Runs/Jobs metadata, not the Silo history: a
+    # draft non-producer between the ledger round and this one keeps the carry
+    # usable, while a run that may have reviewed a newer head makes it stale.
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     monkeypatch.setenv("SILO_ENDPOINT", "test-endpoint")
@@ -314,7 +316,11 @@ else:
     gap = {**mixed, LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953))[LIST],
            f"{RUNS}/953": {"id": 953, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1},
            f"{RUNS}/953/attempts/1/jobs?per_page=100": _jobs(953, conclusion="success")}
-    for routes, rounds in ((baseline, 4), (mixed, 4), (gap, None)):
+    carry = tmp_path / "previous-findings.json"
+    carry.write_text(json.dumps({**json.loads(PRODUCER_FIXTURE.read_bytes()), "previous_run_id": 903}))
+    for routes, rounds, action in (
+        (baseline, 4, "enable"), (mixed, 4, "enable"), (gap, None, "stale_ledger"),
+    ):
         (tmp_path / "routes.json").write_text(json.dumps(routes))
         terminal = json.loads(produce(IDENTITY, quality, exit_code))
         assert terminal["gate_result"] == result
@@ -324,7 +330,11 @@ else:
         proc = subprocess.run(
             [sys.executable, str(MODULE_PATH.with_name("followup_round.py")), "--repository", REPO,
              "--repository-id", str(REPO_ID), "--pr-number", str(PR), "--run-id", str(CURRENT),
-             "--tier", "personal", "--head-sha", IDENTITY.head_sha, "--previous-json", str(PRODUCER_FIXTURE)],
+             "--tier", "personal", "--head-sha", IDENTITY.head_sha, "--previous-json", str(carry)],
             check=True, capture_output=True, text=True, timeout=30,
         )
-        assert proc.stdout == f"action=enable prev_head_sha={prev_head}\n"
+        assert proc.stderr == ""
+        assert proc.stdout == (
+            f"action=enable prev_head_sha={prev_head}\n" if action == "enable"
+            else f"action=skip reason={action}\n"
+        )
