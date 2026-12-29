@@ -50,15 +50,16 @@ urllib.request.urlopen = urlopen
              "FIXTURE_ARTIFACT_COUNT": "0" if truncated else "501"},
         capture_output=True, text=True, timeout=10,
     )
-    assert proc.returncode == 1, proc.stderr
-    terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
+    terminal_path = summary.with_name("gate-terminal.json")
+    assert proc.returncode == 1 and terminal_path.is_file(), proc.stderr + proc.stdout
+    terminal = json.loads(terminal_path.read_bytes())
     row = AGG._terminal_row(terminal, repository="zlxlabs/gate", repository_id=IDENTITY.repository_id,
                             pr_number=IDENTITY.pr)
     row["primary_audit"] = json.loads(audit_path.read_bytes())  # Same input as panel publication.
     assert [parse_qs(urlsplit(req["path"]).query)["prefix"] for req in server.received] == [
         [f"d30/{IDENTITY.repository_id}/{AGG.DISPOSITION_ARTIFACT_PREFIX}"],
     ]
-    return proc, terminal, AGG.render_status_panel([row]), summary.read_text()
+    return proc, terminal, AGG.render_status_panel(row), summary.read_text()
 
 
 def test_high_volume_repo_uses_only_silo_for_dispositions(tmp_path, scan_s3):

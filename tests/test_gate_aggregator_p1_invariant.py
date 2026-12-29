@@ -37,7 +37,6 @@ def test_terminal_pass_requires_all_p1_resolved(tmp_path, monkeypatch, severity)
     (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit), encoding="utf-8")
     summary = tmp_path / "summary.md"
     monkeypatch.setenv("GH_TOKEN", "fixture-token")
-    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (), AGG.HistoryLoad()))
 
     for receipts, expected_rc, expected_result, expected_reason, remaining in (
         ((_receipt(audit),), 0, "pass", "primary_pass", []),
@@ -132,7 +131,6 @@ def test_rejected_receipt_does_not_release_current_gate(tmp_path, monkeypatch):
     summary = tmp_path / "summary.md"
     receipt = _receipt(audit, disposition="rejected", counterevidence=None, reason="legacy rejection")
     monkeypatch.setenv("GH_TOKEN", "fixture-token")
-    monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (), AGG.HistoryLoad()))
     monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **_: AGG.DispositionScan((receipt,)))
     assert AGG.main(_cli_args(audit_dir, summary)) == 1
     terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())

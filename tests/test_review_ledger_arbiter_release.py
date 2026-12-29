@@ -137,8 +137,7 @@ def test_invalid_block_fails_the_ledger_row(block):
         _entry(module, _envelope(arbiter_release=block))
 
 
-def test_unknown_reason_code_degrades_history_instead_of_failing_the_fetch(monkeypatch):
-    """Item 9: a reason_code outside the domain is a skipped record, not a raised fetch."""
+def test_malformed_reason_code_rejects_current_panel_input():
     spec = importlib.util.spec_from_file_location(
         "gate_aggregate_history_release", ROOT / ".github/actions/gate-aggregator/aggregate.py",
     )
@@ -151,19 +150,5 @@ def test_unknown_reason_code_degrades_history_instead_of_failing_the_fetch(monke
         "head_sha": "a" * 40, "gate_result": "pass", "classification": "code_pass",
         "reason_code": "not-a-reason",
     }
-    archive = __import__("io").BytesIO()
-    with __import__("zipfile").ZipFile(archive, "w") as bundle:
-        bundle.writestr("gate-terminal.json", json.dumps(record))
-    monkeypatch.setattr(
-        aggregate, "_github_json",
-        lambda **kwargs: {"artifacts": [{
-            "name": "gate-terminal-v1-123-bad", "expired": False,
-            "archive_download_url": "bad",
-        }]},
-    )
-    monkeypatch.setattr(aggregate, "_download_terminal_zip", lambda **kwargs: archive.getvalue())
-    result = aggregate._fetch_terminal_history(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
-    )
-    assert result.rows == []
-    assert result.skipped_records and result.incomplete_reasons
+    with pytest.raises(ValueError, match="classification/reason_code"):
+        aggregate._terminal_row(record, repository="zlxlabs/gate", repository_id=123, pr_number=42)

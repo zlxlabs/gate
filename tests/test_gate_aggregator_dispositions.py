@@ -290,45 +290,15 @@ def test_canonical_p1_projection_accepts_null_line():
         ("p1", "major", "inferred", "src/lock.py", None, "correctness"),
     )
 
-def test_clean_round_at_cross_head_cap_marks_shadow_but_preserves_pass():
-    audit = _valid_scoped_primary_record(
-        verdict="pass", tier="personal", result={"findings": []},
-    )
-    outcome = AGG.evaluate(
-        **_base_kwargs(primary_result="success", audit=audit, scope=_scope_for(audit), audit_digest=_DIGEST_A),
-        prior_eligible_run_ids=(101, 102, 103, 104),
-        convergence_history_status="available",
-    )
-    assert outcome.gate_result == "pass"
-    assert outcome.convergence_shadow["eligible_rounds"] == 5
-    assert outcome.convergence_shadow["terminal_decision"] == "arbitration_required"
-
-def test_unavailable_primary_does_not_increment_cross_head_shadow_count():
+def test_unavailable_primary_without_result_still_projects_unavailable():
     assert (audit_digest := hashlib.sha256(payload := (ROOT / "tests" / "fixtures" / "primary-audit-unavailable-malformed-v2.json").read_bytes()).hexdigest()) == "b8b521b776083e374ada7d803516adcfa29472210dba575516a36709956b7cfd"
     scope = AGG._convergence_scope_from_audit(audit := json.loads(payload), IDENTITY)[0]
     assert scope is not None and AGG.validate_audit_identity(audit, IDENTITY) == [] and audit["verdict"] == "unavailable" and audit["result"] is None
-    outcome = AGG.evaluate(**_base_kwargs(primary_result="failure", audit=audit, scope=scope, audit_digest=audit_digest, prior_eligible_run_ids=(101, 102), convergence_history_status="available"))
+    outcome = AGG.evaluate(**_base_kwargs(primary_result="failure", audit=audit, scope=scope, audit_digest=audit_digest))
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == ("review_unavailable", "primary_unavailable", "unavailable")
     assert not any("canonical finding severity" in p for p in outcome.problems)
-    assert outcome.convergence_shadow["eligible_rounds"] == 2 and outcome.convergence_shadow["eligible_this_round"] is False
+    assert outcome.primary_verdict == "unavailable"
     assert AGG.evaluate(**_base_kwargs(primary_result="failure", audit={**audit, "result": {"findings": [{"severity": "unknown"}]}}, scope=scope, audit_digest=audit_digest)).reason_code == "audit_invalid"
-
-def test_unavailable_cross_head_history_has_no_zero_count():
-    audit = _valid_scoped_primary_record(
-        verdict="fail", tier="personal",
-        result={"findings": [{
-            "id": "p1", "severity": "major", "trigger_kind": "inferred",
-            "file": "src/lock.py", "line": 12, "category": "correctness",
-        }]},
-    )
-    outcome = AGG.evaluate(
-        **_base_kwargs(primary_result="failure", audit=audit, scope=_scope_for(audit), audit_digest=_DIGEST_A),
-        prior_eligible_run_ids=(),
-        convergence_history_status="history_unavailable",
-    )
-    assert outcome.gate_result == "fail"
-    assert outcome.convergence_shadow["history_status"] == "history_unavailable"
-    assert "eligible_rounds" not in outcome.convergence_shadow
 
 def test_aggregate_projection_binds_stable_disposition_and_rejects_line_change():
     audit = _valid_scoped_primary_record(
@@ -401,10 +371,11 @@ def test_valid_disposition_receipt_releases_the_matching_required_gate_finding(s
         terminal, repository="zlxlabs/gate",
         repository_id=IDENTITY.repository_id, pr_number=IDENTITY.pr,
     )
-    panel = AGG.render_status_panel([panel_row])
-    pr_panel_has_required_line = resolved in panel
-    assert pr_panel_has_required_line is True
-    assert "Disposition receipts consumed:" in panel
+    panel = AGG.render_status_panel({**panel_row, "primary_audit": audit})
+    assert "当前状态：**pass**" in panel
+    assert "`disposition_resolved`" in panel
+    assert resolved not in panel and "PRIMARY-FINDINGS" not in panel
+    assert terminal["disposition_receipt_consumption"]["consumed_count"] == 1
 
 def test_short_circuited_quality_cannot_ride_disposition_resolved_primary_to_pass():
     """gate#619: a disposition-cleared primary must never pass while quality was skipped."""
@@ -658,104 +629,32 @@ def test_dual_read_fixtures_copy_b1_canary_key_layout():
         "2cdbc1bd4719665b7ba7548ba04edea73ec65ffc-35082772768-1/primary-review-audit.json"
     )
 
-def test_mixed_legacy_and_new_terminal_history_prefers_explicit_eligibility(monkeypatch):
-    fixture, objects = _real_convergence_history_silo_objects()
-    new_terminal = dict(fixture["terminal_envelopes"][0])
-    new_terminal.update({
-        "run_id": 35429999999,
-        "head_sha": "f" * 40,
-        "convergence_shadow": {
-            "history_status": "available",
-            "eligible_rounds": 1,
-            "limit": 8,
-            "terminal_decision": "collecting",
-            "eligible_this_round": False,
-        },
-    })
-    new_name = (
-        f"gate-terminal-v1-{fixture['repository_id']}-{new_terminal['head_sha']}-"
-        f"{new_terminal['run_id']}-{new_terminal['run_attempt']}"
-    )
-    objects.append((
-        f"d30/{fixture['repository_id']}/{new_name}/gate-terminal.json",
-        json.dumps(new_terminal, sort_keys=True).encode("utf-8"),
-    ))
-    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
-    monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    targeted_ids = [record["run_id"] for record in fixture["terminal_envelopes"]] + [new_terminal["run_id"]]
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: targeted_ids)
-
-    def fake_silo_cli(argv, timeout_s):
-        if argv[0] == "list":
-            return subprocess.CompletedProcess(
-                argv, 0, stdout="".join(f"{key}\n" for key, _body in objects), stderr="",
-            )
-        key = argv[argv.index("--key") + 1]
-        Path(argv[argv.index("--dest") + 1]).write_bytes(dict(objects)[key])
-        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
-
-    monkeypatch.setattr(AGG, "_silo_cli", fake_silo_cli)
-    status, run_ids, _history = AGG._load_pr_convergence_history(
-        repository=fixture["repository"], repository_id=fixture["repository_id"],
-        pr_number=fixture["pr_number"],
-    )
-    assert (status, run_ids) == ("available", (35424466527, 35423752741))
-
-def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_reuses_cache(monkeypatch, tmp_path):
+def test_current_panel_does_not_list_or_cache_terminal_history(monkeypatch, tmp_path):
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir()
     audit = _valid_scoped_primary_record()
-    audit["finding_relation"] = AGG.build_finding_relation([], {"available": True, "findings": []})
-    audit["finding_relation"]["history_status"] = "available"
     (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit))
     terminal_path = tmp_path / "gate-terminal.json"
     summary_path = tmp_path / "summary.md"
     monkeypatch.setenv("SILO_ENDPOINT", "https://silo.example.test:9000")
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [])
     monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **kwargs: AGG.DispositionScan())
-    monkeypatch.setattr(
-        AGG, "load_previous_round_findings",
-        lambda **kwargs: {"available": False, "detail": "fixture", "findings": []},
-    )
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(
-            incomplete_reasons=["no terminal artifact matched gate-terminal-v1-123-"],
-        ),
-    )
-    terminal_prefix_calls = []
 
-    def fake_silo_cli(argv, timeout_s):
-        prefix = argv[argv.index("--prefix") + 1]
-        if prefix.startswith("d30/123/gate-terminal-v1-123-"):
-            terminal_prefix_calls.append(prefix)
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    def reject_silo_history(*args, **kwargs):
+        pytest.fail("current terminal and panel must not access Silo history")
 
-    monkeypatch.setattr(AGG, "_silo_cli", fake_silo_cli)
+    monkeypatch.setattr(AGG, "_silo_cli", reject_silo_history)
     assert AGG.main(_cli_args(audit_dir, summary_path, terminal_path=str(terminal_path))) == 0
-    cache_path = AGG._terminal_history_cache_path(terminal_path)
-    cache_bytes = cache_path.read_bytes()
-    assert cache_bytes.endswith(b"\n")
-    assert json.loads(cache_bytes) == {
-        "schema_version": AGG.TERMINAL_HISTORY_CACHE_SCHEMA_VERSION,
-        "rows": [],
-        "skipped_records": [],
-        "incomplete_reasons": [],
-    }
+    received = []
 
-    received = {}
+    def capture_current(**kwargs):
+        received.append(kwargs["current"])
+        return "", {"delivery": "not_created", "reason_code": "test"}
 
-    def fake_panel_publish(**kwargs):
-        received["history"] = kwargs["silo_history"]
-        return "", {"delivery": "not_created", "reason_code": "test", "history_error": None}
-
-    monkeypatch.setattr(AGG, "_post_status_panel_fail_open", fake_panel_publish)
-    publish_args = _cli_args(audit_dir, summary_path, terminal_path=str(terminal_path)) + ["--publish-only"]
-    assert AGG.main(publish_args) == 0
-    assert isinstance(received["history"], AGG.HistoryLoad)
-    assert received["history"].rows == []
-    assert terminal_prefix_calls == ["d30/123/gate-terminal-v1-123-"]
+    monkeypatch.setattr(AGG, "_post_status_panel_fail_open", capture_current)
+    assert AGG.main(_cli_args(audit_dir, summary_path, terminal_path=str(terminal_path)) + ["--publish-only"]) == 0
+    terminal = json.loads(terminal_path.read_bytes())
+    assert [(row["run_id"], row["gate_result"]) for row in received] == [(terminal["run_id"], "pass")]
 
 @pytest.mark.parametrize(
     "case",

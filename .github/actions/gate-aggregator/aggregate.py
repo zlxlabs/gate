@@ -871,7 +871,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
     if relation is not None:
         outcome.finding_relation = _close_consumed_false_positive_carry(relation, findings, outcome.disposition_audit)
         detail = relation.get("history_detail", "")
-        if relation["history_status"] == "unknown" and detail != "silo-ledger-latest-absent":
+        if relation.get("history_status") == "unknown" and detail != "silo-ledger-latest-absent":
             note = f"GATE-PREVIOUS-HISTORY-DEGRADED: history_detail={detail}"
             print(note)
             outcome.notes.append(note)
