@@ -396,11 +396,18 @@ def test_aggregate_projection_binds_stable_disposition_and_rejects_line_change()
     )
 
 @pytest.mark.parametrize("severity", ["major", "blocker"])
-def test_valid_disposition_receipt_releases_the_matching_required_gate_finding(severity):
+def test_disposition_receipt_only_releases_non_blocker_required_gate_findings(severity):
     audit = _failing_scoped_audit(severity=severity)
     scope = _scope_for(audit)
     receipt = _false_positive_receipt(scope)
     outcome = _evaluate_failing_primary(audit, waiver_receipts=(receipt,))
+    if severity == "blocker":
+        block = _terminal_for(outcome)["disposition_receipt_consumption"]
+        assert outcome.gate_result == "fail"
+        assert block["remaining_p1_ids"] == ["p1"]
+        assert block["rejected_reasons"] == {"blocker_not_releasable": 1}
+        assert outcome.recorded_disposition_claims == []
+        return
     resolved = _resolved_line(receipt)
     assert outcome.gate_result == "pass"
     assert outcome.ok is True
@@ -575,7 +582,7 @@ def test_partial_disposition_records_claim_and_keeps_only_uncovered_finding_bloc
         result={
             "findings": [
                 {"id": "keep", "severity": "major", "file": "src/keep.py", "line": 10, "category": "correctness"},
-                {"id": "drop", "severity": "blocker", "trigger_kind": "inferred", "file": "src/drop.py", "line": 12, "category": "correctness"},
+                {"id": "drop", "severity": "major", "trigger_kind": "inferred", "file": "src/drop.py", "line": 12, "category": "correctness"},
             ]
         },
     )

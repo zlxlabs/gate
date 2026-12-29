@@ -39,8 +39,13 @@ def test_terminal_pass_requires_all_p1_resolved(tmp_path, monkeypatch, severity)
     monkeypatch.setenv("GH_TOKEN", "fixture-token")
     monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **_: ("available", (), AGG.HistoryLoad()))
 
+    with_receipt = (
+        ((_receipt(audit),), 0, "pass", "primary_pass", [])
+        if severity == "major" else
+        ((_receipt(audit),), 1, "fail", "primary_findings", [finding_id])
+    )
     for receipts, expected_rc, expected_result, expected_reason, remaining in (
-        ((_receipt(audit),), 0, "pass", "primary_pass", []),
+        with_receipt,
         ((), 1, "fail", "primary_findings", [finding_id]),
     ):
         monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **_: AGG.DispositionScan(tuple(receipts)))
@@ -81,7 +86,7 @@ def _render_previous(tmp_path, monkeypatch, ledger_bytes, receipt):
     ({"epoch": "f" * 64}, "epoch_mismatch_stale"),
 ])
 def test_previous_only_releases_with_active_receipt(tmp_path, monkeypatch, capsys, changes, reason):
-    audit = _audit("fail", "blocker")
+    audit = _audit("fail", "major")
     finding = audit["result"]["findings"][0]
     proc, ledger_path, _ = _run_live_record_cli(tmp_path / "ledger", audit=audit)
     assert proc.returncode == 0, proc.stderr

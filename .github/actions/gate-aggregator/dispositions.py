@@ -490,6 +490,8 @@ def validate_disposition_receipt(
             if ambiguous is not None:
                 return ambiguous
 
+    # Legacy three-field tuples remain readable, but cannot authorize release
+    # without a category. Check the bound finding, not the receipt's fields.
     if isinstance(finding, tuple):
         finding = _primary_finding_record(finding)
     if finding is None or (

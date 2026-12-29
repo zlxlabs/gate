@@ -17,10 +17,12 @@ from test_gate_disposition_issue_receipt import REPOSITORY, SCOPE, _allowlisted_
 
 
 FINDING_CASES = [
-    pytest.param("correctness", "inferred", id="ordinary"),
-    pytest.param("security", "inferred", id="security"),
-    pytest.param("test_integrity", "inferred", id="test-integrity"),
-    pytest.param("correctness", "measured", id="measured"),
+    pytest.param("correctness", "inferred", "major", id="ordinary"),
+    pytest.param("security", "inferred", "major", id="security"),
+    pytest.param("test_integrity", "inferred", "major", id="test-integrity"),
+    pytest.param("correctness", "measured", "major", id="measured"),
+    pytest.param(" \t", "inferred", "major", id="blank-category"),
+    pytest.param("correctness", "inferred", "blocker", id="blocker"),
 ]
 DISPOSITION_CASES = [
     pytest.param("false-positive", "block", id="false-positive"),
@@ -28,18 +30,24 @@ DISPOSITION_CASES = [
 ]
 
 
-@pytest.mark.parametrize("category,trigger_kind", FINDING_CASES)
+@pytest.mark.parametrize("category,trigger_kind,severity", FINDING_CASES)
 @pytest.mark.parametrize("disposition,gate_action", DISPOSITION_CASES)
-def test_disposition_cli_redlines_and_receipt_round_trip(tmp_path, disposition, gate_action, category, trigger_kind):
+def test_disposition_cli_redlines_and_receipt_round_trip(
+    tmp_path, disposition, gate_action, category, trigger_kind, severity,
+):
     repo, sha, relpath, literal = _seed_caller_repo(tmp_path)
     result, output = _issue(
         tmp_path / "issue", disposition=disposition, tracking_issue="#12",
         counterevidence=_allowlisted_ce(sha, relpath=relpath, literal=literal),
         repo_dir=repo, head_sha=sha, category=category, trigger_kind=trigger_kind,
-        gate_action=gate_action, matrix=True,
+        gate_action=gate_action, matrix=True, severity=severity,
     )
     if category in ("security", "test_integrity"):
         expected_error = "PROTECTED_CATEGORY_NOT_DISPOSABLE"
+    elif not category.strip():
+        expected_error = "FINDING_CATEGORY_INVALID"
+    elif severity == "blocker":
+        expected_error = "BLOCKER_NOT_RELEASABLE"
     elif trigger_kind == "measured":
         expected_error = (
             "FINDING_TRIGGER_NOT_INFERRED" if disposition == "false-positive"
@@ -83,12 +91,14 @@ def test_disposition_cli_redlines_and_receipt_round_trip(tmp_path, disposition, 
     assert recorded.remaining_p1_ids == ()
 
 
-@pytest.mark.parametrize("category,trigger_kind", FINDING_CASES)
+@pytest.mark.parametrize("category,trigger_kind,severity", FINDING_CASES)
 @pytest.mark.parametrize("disposition,gate_action", DISPOSITION_CASES)
 @pytest.mark.parametrize("stable_key", [True, False], ids=["key-bound", "id-bound"])
-def test_disposition_gate_consumes_only_ordinary_receipts(disposition, gate_action, category, trigger_kind, stable_key):
+def test_disposition_gate_consumes_only_ordinary_receipts(
+    disposition, gate_action, category, trigger_kind, severity, stable_key,
+):
     finding = {
-        "id": "p1", "severity": "major", "trigger_kind": trigger_kind, "gate_action": gate_action,
+        "id": "p1", "severity": severity, "trigger_kind": trigger_kind, "gate_action": gate_action,
         "file": "src/lock.py", "line": 12, "category": category,
     }
     audit = _valid_scoped_primary_record(
@@ -107,6 +117,10 @@ def test_disposition_gate_consumes_only_ordinary_receipts(disposition, gate_acti
     block = _terminal_for(outcome)["disposition_receipt_consumption"]
     if category in ("security", "test_integrity"):
         reason = "protected_category_not_disposable"
+    elif not category.strip():
+        reason = "finding_category_invalid"
+    elif severity == "blocker":
+        reason = "blocker_not_releasable"
     elif trigger_kind == "measured":
         reason = (
             "finding_trigger_not_inferred" if disposition == "false-positive"
@@ -123,14 +137,43 @@ def test_disposition_gate_consumes_only_ordinary_receipts(disposition, gate_acti
     assert block["rejected_reasons"] == {reason: 1}
 
 
-@pytest.mark.parametrize("category,trigger_kind", FINDING_CASES)
-def test_neighbor_replay_checks_current_finding_redlines(category, trigger_kind):
-    current = (("new-id", "major", trigger_kind, _REPLAY_FILE, 190, category),)
+@pytest.mark.parametrize("category,trigger_kind,severity", FINDING_CASES)
+def test_neighbor_replay_checks_current_finding_redlines(category, trigger_kind, severity):
+    current = (("new-id", severity, trigger_kind, _REPLAY_FILE, 190, category),)
     *_context, status = _replay_status(current)
     if category in ("security", "test_integrity"):
         expected = (False, False, "protected_category_not_disposable")
+    elif not category.strip():
+        expected = (False, False, "finding_category_invalid")
+    elif severity == "blocker":
+        expected = (False, False, "blocker_not_releasable")
     elif trigger_kind == "measured":
         expected = (False, False, "finding_trigger_not_inferred")
     else:
         expected = (True, True, "active_false_positive")
     assert (status.valid, status.active, status.reason_code) == expected
+
+
+@pytest.mark.parametrize("disposition,gate_action", DISPOSITION_CASES)
+@pytest.mark.parametrize("finding", [
+    pytest.param(("p1", "major", "inferred"), id="legacy-missing-category"),
+    pytest.param(("p1", "major", "inferred", "src/lock.py", 12, ["correctness"]), id="non-string-category"),
+])
+def test_id_bound_receipt_rejects_unclassifiable_primary_findings(disposition, gate_action, finding):
+    audit = _valid_scoped_primary_record(verdict="fail")
+    scope = _scope_for(audit)
+    digest = CONV.canonical_audit_digest(audit)
+    primary = CONV.CanonicalPrimary(
+        schema_version=1, repository_id=scope.repository_id, pr_number=scope.pr_number,
+        head_sha=scope.head_sha, run_id=audit["run_id"], run_attempt=audit["run_attempt"],
+        verdict="fail", p1_ids=("p1",), p1_findings=(finding,),
+    )
+    make_receipt = _false_positive_receipt if disposition == "false-positive" else _deferred_receipt
+    receipt = make_receipt(scope, audit_digest=digest)
+    recorded = CONV.record_dispositions(
+        primary.p1_ids, (receipt,), scope=scope, primary=primary, audit_digest=digest,
+        repository=REPOSITORY, gate_actions={"p1": gate_action},
+    )
+    assert recorded.recorded_receipts == ()
+    assert recorded.rejected_receipts == ((receipt, "finding_category_invalid"),)
+    assert recorded.remaining_p1_ids == ("p1",)

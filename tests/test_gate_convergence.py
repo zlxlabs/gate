@@ -74,7 +74,10 @@ def _primary(scope=SCOPE, *, run_id=1, run_attempt=1, verdict="pass", p1_ids=())
         run_attempt=run_attempt,
         verdict=verdict,
         p1_ids=tuple(p1_ids),
-        p1_findings=tuple((finding_id, "major", "inferred") for finding_id in p1_ids),
+        p1_findings=tuple(
+            (finding_id, "major", "inferred", "src/lock.py", line, "correctness")
+            for line, finding_id in enumerate(p1_ids, start=12)
+        ),
     )
 
 
@@ -946,7 +949,7 @@ def test_repeated_non_active_disposition_is_never_activated_by_deduplication(ina
         receipt = replace(receipt, epoch="expired-epoch")
         expected_reason = "epoch_mismatch_stale"
     else:
-        primary = replace(primary, p1_findings=(("p1", "major", "measured"),))
+        primary = replace(primary, p1_findings=(("p1", "major", "measured", "src/lock.py", 12, "correctness"),))
         receipt = _disposition(primary=primary)
         expected_reason = "finding_trigger_not_inferred"
 
