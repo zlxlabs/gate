@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
-import json
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,21 +30,6 @@ _COUNTEREVIDENCE_ARGV = _load_sibling(
 
 P1_SEVERITIES = _GATE_ACTION.P1_SEVERITIES
 KNOWN_SEVERITIES = _GATE_ACTION.KNOWN_SEVERITIES
-# Replay anchors (design §4.2): 187↔190 / 116↔118 / 37↔40. |Δline|<=4 covers
-# those pairs; |Δline|==5 must not match. Category is not part of neighbor identity.
-NEIGHBOR_LINE_TOLERANCE = 4
-# Strategy/identity fields that still bind a receipt across heads. Code-changing
-# Scope fields (base_sha, head_sha, diff_digest, caller_sha, reusable_workflow_sha)
-# are excluded: a new commit is gated by the anchor window and current-head
-# rerun, not by epoch (§8 revision 1: policy change voids a receipt, code change
-# does not).
-NEIGHBOR_POLICY_SCOPE_FIELDS = (
-    "repository_id",
-    "pr_number",
-    "policy_version",
-    "policy_digest",
-    "tier",
-)
 SUPPORTED_TIERS = _GATE_ACTION.SUPPORTED_TIERS
 DISPOSITION_KINDS = frozenset({"false-positive", "deferred", "rejected"})  # + "rejected" per gate-hub design 261122 §8.9: sol_verify origin only, owner-protected categories refused at issuance
 DISPOSITION_RECEIPT_SCHEMA_VERSION = 3
@@ -212,21 +196,8 @@ class DispositionReceipt:
         if self.tracking_issue is not None:
             payload["tracking_issue"] = self.tracking_issue
         return payload
-@dataclass(frozen=True)
-class NeighborEvidence:
-    """Caller-injected facts for neighbor consumption after head/digest drift.
 
-    Field names are a locked contract with the wiring card. This module never
-    collects these values; omitted evidence is a no-op (existing reasons).
-    """
 
-    current_head_sha: str
-    anchor_line_current: int
-    anchor_window_touched: bool
-    rerun_argv: list[str]
-    rerun_exit_code: int
-    rerun_match_count: int
-    receipt_scope: Scope
 @dataclass(frozen=True)
 class DispositionStatus:
     """Receipt claim diagnostics; ``active`` means current-target match, never authorization."""
@@ -236,9 +207,6 @@ class DispositionStatus:
     active: bool
     reason: str
     reason_code: str = ""
-    matched_by: str = ""
-    audit_digest_drift: bool = False
-    matched_finding_id: str = ""
 
     @property
     def finding_id(self) -> str:
@@ -263,50 +231,8 @@ class DispositionAudit:
 
 def _sha256(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
-def neighbor_finding_key(finding: Any) -> tuple[str, int] | None:
-    """Return ``(file, line)`` when ``finding`` may join neighbor identity.
 
-    Two findings are neighbor-identical iff both yield a key, the files are
-    equal, and ``abs(Δline) <= NEIGHBOR_LINE_TOLERANCE``. Category is not
-    consulted. Non-int / missing / null ``line``, empty ``file``, or a
-    non-P1 severity make the finding ineligible (returns ``None``).
-    """
 
-    if not isinstance(finding, dict):
-        return None
-    file = finding.get("file")
-    line = finding.get("line")
-    if not isinstance(file, str) or not file:
-        return None
-    if type(line) is not int:
-        return None
-    if finding.get("severity") not in P1_SEVERITIES:
-        return None
-    return (file, line)
-def _decode_canonical_finding_key(finding_key: str) -> dict[str, Any] | None:
-    """Invert ``canonical_finding_key`` tagged JSON into a finding dict."""
-
-    try:
-        payload = json.loads(finding_key)
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    decoded: dict[str, Any] = {}
-    for field in _GATE_ACTION.CANONICAL_FINDING_KEY_FIELDS:
-        tagged = payload.get(field)
-        if not isinstance(tagged, list) or not tagged:
-            continue
-        tag = tagged[0]
-        if tag == "missing" and len(tagged) == 1:
-            continue
-        if tag == "null" and len(tagged) == 1:
-            decoded[field] = None
-        elif tag == "value" and len(tagged) == 2:
-            decoded[field] = tagged[1]
-        else:
-            return None
-    return decoded
 def _canonical_finding_sort_key(item: dict[str, Any]) -> str:
     return canonical_finding_key(item)
 def canonical_audit_binding(audit: Any) -> dict[str, Any]:

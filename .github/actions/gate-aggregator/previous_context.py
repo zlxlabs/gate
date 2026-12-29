@@ -2,12 +2,19 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
+import re
+import subprocess
 import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from functools import cache, partial
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 from gate_aggregate_decision import _convergence_scope_from_audit
 from gate_aggregate_models import Identity, Outcome, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_TERMINAL_TIER
@@ -83,16 +90,153 @@ if _CARRY_FINDINGS is None:
     sys.modules[_CARRY_FINDINGS_NAME] = _CARRY_FINDINGS
     _CARRY_FINDINGS_SPEC.loader.exec_module(_CARRY_FINDINGS)
 
-_NEIGHBOR_EVIDENCE_NAME = "gate_neighbor_evidence_from_aggregate"
-_NEIGHBOR_EVIDENCE = sys.modules.get(_NEIGHBOR_EVIDENCE_NAME)
-if _NEIGHBOR_EVIDENCE is None:
-    _NEIGHBOR_EVIDENCE_SPEC = importlib.util.spec_from_file_location(
-        _NEIGHBOR_EVIDENCE_NAME, Path(__file__).with_name("neighbor_evidence.py")
-    )
-    assert _NEIGHBOR_EVIDENCE_SPEC and _NEIGHBOR_EVIDENCE_SPEC.loader
-    _NEIGHBOR_EVIDENCE = importlib.util.module_from_spec(_NEIGHBOR_EVIDENCE_SPEC)
-    sys.modules[_NEIGHBOR_EVIDENCE_NAME] = _NEIGHBOR_EVIDENCE
-    _NEIGHBOR_EVIDENCE_SPEC.loader.exec_module(_NEIGHBOR_EVIDENCE)
+GATE_ROOT = Path(__file__).resolve().parents[3]
+_ANCHOR_TIMEOUT_S = 30
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
+
+
+class _CallerGitUnavailable(RuntimeError):
+    """Caller Git evidence could not be read."""
+
+
+@cache
+def _load_gate_source(path: Path):
+    spec = importlib.util.spec_from_file_location("gate_source", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except FileNotFoundError as error:
+        raise _CallerGitUnavailable(f"source_module_unavailable: {error.filename}") from error
+    return module
+
+
+@contextmanager
+def _anchor_git(repository, token, heads, remaining):
+    if os.environ.get("GATE_HUB_GIT_MIRROR_DIR", "").strip():
+        source = _load_gate_source(GATE_ROOT / "scripts" / "gate_source.py")
+        try:
+            if source.declared_mode() == source.MODE_SERVICE:
+                with source.consume_mirror(
+                    repository, heads, deadline_epoch=int(time.time() + remaining()),
+                ) as mirror:
+                    env = dict(source.mirror_git_env(mirror), GIT_DIR=str(mirror))
+                    yield partial(subprocess.run, cwd=mirror, env=env, capture_output=True), True
+                return
+        except source.SourceError as error:
+            raise _CallerGitUnavailable(str(error)) from error
+
+    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+    with tempfile.TemporaryDirectory(prefix="gate-anchor-caller-") as repo:
+        run_git = partial(subprocess.run, cwd=repo, capture_output=True)
+        setup = [
+            ["init", "--quiet"], ["remote", "add", "origin", f"https://github.com/{repository}.git"],
+            ["config", "http.extraheader", f"AUTHORIZATION: basic {auth}"],
+        ]
+        for sha in heads:
+            setup.append(["fetch", "--depth", "1", "origin", sha])
+            setup.append(["cat-file", "-e", f"{sha}^{{commit}}"])
+        for args in setup:
+            try:
+                proc = run_git(["git", *args], timeout=remaining())
+            except subprocess.TimeoutExpired as error:
+                raise _CallerGitUnavailable("git_fetch_timeout") from error
+            except OSError as error:
+                raise _CallerGitUnavailable("git_fetch_failed") from error
+            if proc.returncode:
+                raise _CallerGitUnavailable("git_fetch_failed")
+        yield run_git, False
+
+
+def collect_anchor_updates(
+    *, findings: Sequence[Any], repository: str, previous_head_sha: str,
+    current_head_sha: str, token: str,
+) -> Optional[dict[str, Optional[int]]]:
+    """Remap exact old-source anchors; None values mark replaced/deleted lines."""
+    candidates = {}
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        finding_id, path, line, quote = (finding.get(k) for k in ("id", "file", "line", "quote"))
+        if (
+            isinstance(finding_id, str) and finding_id and isinstance(path, str)
+            and "\0" not in path and "\\" not in path
+            and not {"", ".", "..", ".git"}.intersection(path.lower().split("/"))
+            and type(line) is int and line > 0 and isinstance(quote, str) and quote
+        ):
+            candidates.setdefault(path, []).append((finding_id, line, quote))
+    if not candidates:
+        return {}
+    heads = (previous_head_sha, current_head_sha)
+    if heads[0] == heads[1] or not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in heads):
+        print("GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=round_heads_invalid_or_unchanged")
+        return None
+    if not repository or not token:
+        print("GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=repository_or_token_missing")
+        return None
+    deadline = time.monotonic() + _ANCHOR_TIMEOUT_S
+
+    def remaining():
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise subprocess.TimeoutExpired("GATE-ANCHOR-CLOSURE deadline", _ANCHOR_TIMEOUT_S)
+        return budget
+
+    try:
+        with _anchor_git(repository, token, heads, remaining) as (run_git, from_mirror):
+            return _project_anchor_updates(run_git, from_mirror, heads, candidates, remaining)
+    except _CallerGitUnavailable as error:
+        reason = str(error)
+    except subprocess.TimeoutExpired:
+        reason = "git_diff_timeout"
+    except OSError:
+        reason = "git_diff_failed"
+    print(f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={reason}")
+    return None
+
+
+def _project_anchor_updates(run_git, from_mirror, heads, candidates, remaining):
+    def git(*argv):
+        return run_git(["git", *argv], timeout=remaining())
+
+    def tree(sha, *paths):
+        return git("--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--", *paths)
+
+    updates = {}
+    for path, anchors in candidates.items():
+        ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
+        if ancestors:
+            parents = tree(heads[1], *ancestors)
+            if from_mirror and parents.returncode:
+                raise _CallerGitUnavailable("git_tree_lookup_failed")
+            raw = parents.stdout
+            if parents.returncode or (raw and not raw.endswith(b"\0")) or any(
+                not entry.startswith(b"040000 tree ") for entry in raw.split(b"\0")[:-1]
+            ):
+                continue
+        diff = git("--literal-pathspecs", "diff", "--unified=0", *heads, "--", path)
+        if diff.returncode:
+            raise _CallerGitUnavailable("git_diff_failed")
+        hunks = [(int(start), int(old or 1), int(new or 1))
+                 for start, old, new in _HUNK_RE.findall(diff.stdout.decode("utf-8", errors="replace"))]
+        old_file = git("show", f"{heads[0]}:{path}")
+        if old_file.returncode:
+            if from_mirror:
+                entry = tree(heads[0], path)
+                if entry.returncode or entry.stdout:
+                    raise _CallerGitUnavailable("git_show_failed")
+            continue
+        try:
+            old_lines = old_file.stdout.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            continue
+        for finding_id, line, quote in anchors:
+            if line <= len(old_lines) and old_lines[line - 1] == quote:
+                replaced = any(old > 0 and start <= line < start + old for start, old, _ in hunks)
+                updates[finding_id] = None if replaced else line + sum(
+                    new - old for start, old, new in hunks if start + max(0, old - 1) < line
+                )
+    return updates
 
 def _ledger_latest_key(repository_id: int, pr_number: int, _ports: Any = None) -> str:
     return (
@@ -368,7 +512,7 @@ def _annotate_primary_audit_cli(argv: list[str], _ports: Any = None) -> int:
                 if _ports.validate_audit_identity(audit, identity):
                     print("GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=current_audit_invalid")
                 else:
-                    anchor_updates = _ports._NEIGHBOR_EVIDENCE.collect_anchor_updates(
+                    anchor_updates = collect_anchor_updates(
                         findings=relation_previous["findings"], repository=os.environ.get("GITHUB_REPOSITORY", ""),
                         previous_head_sha=previous.get("head_sha") or "",
                         current_head_sha=identity.head_sha,

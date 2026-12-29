@@ -1,4 +1,4 @@
-"""Neighbor matching, disposition receipt decisions, and receipt consumption."""
+"""Validate and consume dispositions against the exact current audit."""
 from __future__ import annotations
 
 import importlib.util
@@ -33,13 +33,13 @@ if _RECEIPTS is None:
 
 from gate_convergence_contract import (
     DEFERRED_RECEIPT_REJECT_REASON, DISPOSITION_KINDS, DISPOSITION_RECEIPT_SCHEMA_VERSION,
-    NEIGHBOR_LINE_TOLERANCE, NEIGHBOR_POLICY_SCOPE_FIELDS, P1_SEVERITIES, SUPPORTED_TIERS,
+    P1_SEVERITIES, SUPPORTED_TIERS,
     CanonicalPrimary, DispositionAudit, DispositionReceipt, DispositionStatus,
-    NeighborEvidence, Scope, _GATE_ACTION, _approved_at_has_time,
-    _current_p1_keys, _decode_canonical_finding_key, _nonempty_text, _strict_int,
+    Scope, _GATE_ACTION, _approved_at_has_time,
+    _current_p1_keys, _nonempty_text, _strict_int,
     _primary_finding_record, _receipt_audit_digest_matches,
     _sha256, _stable_primary_matches, canonical_finding_key,
-    counterevidence_argv_reason, narrow_stable_key_matches_by_id, neighbor_finding_key,
+    counterevidence_argv_reason, narrow_stable_key_matches_by_id,
 )
 from gate_disposition_receipts import _counterevidence_reason, _tracking_issue_reason
 
@@ -64,26 +64,6 @@ def _scope_errors(scope: Scope) -> list[str]:
     if scope.tier not in SUPPORTED_TIERS:
         errors.append(f"unknown tier {scope.tier!r}")
     return errors
-
-
-def _neighbor_primary_matches(
-    anchor_file: str,
-    anchor_line: int,
-    primary: CanonicalPrimary,
-) -> list[tuple[str, dict[str, Any]]]:
-    matches: list[tuple[str, dict[str, Any]]] = []
-    if not isinstance(primary.p1_findings, tuple):
-        return matches
-    for finding in primary.p1_findings:
-        record = _primary_finding_record(finding)
-        if record is None or len(finding) != 6:
-            continue
-        key = neighbor_finding_key(record)
-        if key is None:
-            continue
-        if key[0] == anchor_file and abs(key[1] - anchor_line) <= NEIGHBOR_LINE_TOLERANCE:
-            matches.append((record["id"], record))
-    return matches
 
 
 def _actionable_disposition_reason(
@@ -132,9 +112,6 @@ def _disposition_status(
     active: bool,
     reason: str,
     message: str | None = None,
-    matched_by: str = "",
-    audit_digest_drift: bool = False,
-    matched_finding_id: str = "",
 ) -> DispositionStatus:
     return DispositionStatus(
         receipt=receipt,
@@ -142,9 +119,6 @@ def _disposition_status(
         active=active,
         reason=reason if message is None else message,
         reason_code=reason,
-        matched_by=matched_by,
-        audit_digest_drift=audit_digest_drift,
-        matched_finding_id=matched_finding_id,
     )
 
 
@@ -169,125 +143,6 @@ def _ambiguous_finding_key_status(
             f"duplicate key is resolved. Current P1 keys: "
             f"{json.dumps(list(_current_p1_keys(primary)), ensure_ascii=False, separators=(",", ":"))}"
         ),
-    )
-
-
-def _argv_matches_except_head(left: Any, right: Any) -> bool:
-    """True when allowlisted git-grep argv pairs differ only at head (index 6)."""
-
-    if not isinstance(left, list) or not isinstance(right, list):
-        return False
-    if len(left) != 9 or len(right) != 9:
-        return False
-    return left[:6] == right[:6] and left[7:] == right[7:]
-
-
-def _counterevidence_expired(receipt: DispositionReceipt) -> DispositionStatus:
-    return _disposition_status(
-        receipt, valid=False, active=False, reason="counterevidence_expired",
-    )
-
-
-def _neighbor_epoch_mismatch(receipt: DispositionReceipt, evidence: NeighborEvidence, scope: Scope) -> bool:
-    receipt_scope = evidence.receipt_scope
-    if not isinstance(receipt_scope, Scope) or _scope_errors(receipt_scope):
-        return True
-    if _sha256(receipt_scope.as_dict()) != receipt.epoch:
-        return True
-    if receipt_scope.head_sha != receipt.head_sha:
-        return True
-    return any(
-        getattr(receipt_scope, field) != getattr(scope, field)
-        for field in NEIGHBOR_POLICY_SCOPE_FIELDS
-    )
-
-
-def _neighbor_evidence_for(
-    receipt: DispositionReceipt,
-    neighbor_evidence: Mapping[str, NeighborEvidence] | None,
-) -> NeighborEvidence | DispositionStatus | None:
-    if (
-        receipt.disposition != "false-positive"
-        or not receipt.finding_key
-        or neighbor_evidence is None
-        or receipt.finding_key not in neighbor_evidence
-    ):
-        return None
-    evidence = neighbor_evidence[receipt.finding_key]
-    if not isinstance(evidence, NeighborEvidence):
-        return _counterevidence_expired(receipt)
-    return evidence
-
-
-def _consume_neighbor_disposition(
-    receipt: DispositionReceipt,
-    *,
-    evidence: NeighborEvidence,
-    scope: Scope,
-    primary: CanonicalPrimary,
-    audit_digest: str,
-    digest_ok: bool,
-) -> DispositionStatus:
-    if isinstance(receipt.counterevidence, dict):
-        if receipt.counterevidence.get("match_expectation", "present") != "present":
-            return _counterevidence_expired(receipt)
-    if evidence.current_head_sha != scope.head_sha:
-        return _counterevidence_expired(receipt)
-    if evidence.anchor_window_touched:
-        return _counterevidence_expired(receipt)
-    rerun_argv = evidence.rerun_argv if isinstance(evidence.rerun_argv, list) else []
-    if (
-        counterevidence_argv_reason(rerun_argv, scope.head_sha) is not None
-        or type(evidence.rerun_exit_code) is not int
-        or evidence.rerun_exit_code != 0
-        or type(evidence.rerun_match_count) is not int
-        or evidence.rerun_match_count < 1
-    ):
-        return _counterevidence_expired(receipt)
-    receipt_argv: Any = None
-    if isinstance(receipt.counterevidence, dict):
-        rerun = receipt.counterevidence.get("gate_rerun")
-        if isinstance(rerun, dict):
-            receipt_argv = rerun.get("argv")
-    if not _argv_matches_except_head(rerun_argv, receipt_argv):
-        return _counterevidence_expired(receipt)
-    decoded = _decode_canonical_finding_key(receipt.finding_key)
-    if decoded is None or neighbor_finding_key(decoded) is None:
-        matches: list[tuple[str, dict[str, Any]]] = []
-    else:
-        matches = _neighbor_primary_matches(
-            decoded["file"], evidence.anchor_line_current, primary,
-        )
-    if len(matches) == 0:
-        return _disposition_status(
-            receipt, valid=False, active=False,
-            reason="finding_not_current_p1",
-            message=_actionable_disposition_reason(
-                "finding_not_current_p1", receipt, scope=scope, primary=primary,
-                audit_digest=audit_digest,
-            ),
-        )
-    if len(matches) >= 2:
-        return _disposition_status(
-            receipt, valid=False, active=False,
-            reason="finding_key_neighbor_ambiguous",
-            message=(
-                f"finding_key_neighbor_ambiguous: finding key {receipt.finding_key!r} "
-                f"matches {len(matches)} current P1 findings within neighbor tolerance, "
-                f"so the disposition target cannot be determined; current head_sha "
-                f"{scope.head_sha!r}."
-            ),
-        )
-    match_id, finding = matches[0]
-    # The neighbor key omits category, so an ordinary finding may now be security or test_integrity.
-    if (rejection := _GATE_ACTION.disposition_release_rejection(finding, receipt.disposition)) is not None:
-        return _disposition_status(receipt, valid=False, active=False, reason=rejection)
-    return _disposition_status(
-        receipt, valid=True, active=True,
-        reason=f"active_{receipt.disposition.replace('-', '_')}",
-        matched_by="neighbor",
-        audit_digest_drift=not digest_ok,
-        matched_finding_id=match_id,
     )
 
 
@@ -317,7 +172,6 @@ def validate_disposition_receipt(
     audit_digest: str,
     legacy_raw_audit_digest: str | None = None,
     repository: str | None = None,
-    neighbor_evidence: Mapping[str, NeighborEvidence] | None = None,
     gate_actions: Mapping[str, str] | None = None,
 ) -> DispositionStatus:
     """Validate one receipt against the current canonical audit round.
@@ -393,25 +247,7 @@ def validate_disposition_receipt(
     digest_ok = _receipt_audit_digest_matches(
         receipt.audit_digest, audit_digest, legacy_raw_audit_digest,
     )
-    evidence = _neighbor_evidence_for(receipt, neighbor_evidence)
-    if isinstance(evidence, DispositionStatus):
-        return evidence
-    if head_ok and epoch_ok and digest_ok:
-        pass
-    elif evidence is not None:
-        if _neighbor_epoch_mismatch(receipt, evidence, scope):
-            return _disposition_status(
-                receipt, valid=False, active=False, reason="epoch_mismatch_stale",
-                message=_actionable_disposition_reason(
-                    "epoch_mismatch_stale", receipt, scope=scope, primary=primary,
-                    audit_digest=audit_digest,
-                ),
-            )
-        return _consume_neighbor_disposition(
-            receipt, evidence=evidence, scope=scope, primary=primary,
-            audit_digest=audit_digest, digest_ok=digest_ok,
-        )
-    elif not head_ok:
+    if not head_ok:
         return _disposition_status(
             receipt, valid=False, active=False, reason="head_sha_mismatch",
             message=_actionable_disposition_reason(
@@ -427,7 +263,7 @@ def validate_disposition_receipt(
                 audit_digest=audit_digest,
             ),
         )
-    else:
+    elif not digest_ok:
         return _disposition_status(
             receipt, valid=False, active=False, reason="audit_digest_mismatch",
             message=_actionable_disposition_reason(
@@ -524,7 +360,6 @@ def disposition_status(
     audit_digest: str,
     legacy_raw_audit_digest: str | None = None,
     repository: str | None = None,
-    neighbor_evidence: Mapping[str, NeighborEvidence] | None = None,
     gate_actions: Mapping[str, str] | None = None,
 ) -> DispositionStatus:
     """Return the observational status view used by ledger/human summaries."""
@@ -536,7 +371,6 @@ def disposition_status(
         audit_digest=audit_digest,
         legacy_raw_audit_digest=legacy_raw_audit_digest,
         repository=repository,
-        neighbor_evidence=neighbor_evidence,
         gate_actions=gate_actions,
     )
 
@@ -550,7 +384,6 @@ def record_dispositions(
     audit_digest: str,
     legacy_raw_audit_digest: str | None = None,
     repository: str | None = None,
-    neighbor_evidence: Mapping[str, NeighborEvidence] | None = None,
     gate_actions: Mapping[str, str] | None = None,
 ) -> DispositionAudit:
     """Validate receipts and return the current P1s they cover exactly."""
@@ -572,7 +405,6 @@ def record_dispositions(
                 receipt, scope=scope, primary=primary, audit_digest=audit_digest,
                 legacy_raw_audit_digest=legacy_raw_audit_digest,
                 repository=repository,
-                neighbor_evidence=neighbor_evidence,
                 gate_actions=gate_actions,
             )
             statuses.append(status)
@@ -585,7 +417,6 @@ def record_dispositions(
             receipt, scope=scope, primary=primary, audit_digest=audit_digest,
             legacy_raw_audit_digest=legacy_raw_audit_digest,
             repository=repository,
-            neighbor_evidence=neighbor_evidence,
             gate_actions=gate_actions,
         )
         if status.active and status.valid:
@@ -597,9 +428,7 @@ def record_dispositions(
         statuses.append(status)
         if status.active and status.valid:
             target_id = receipt.finding_id
-            if status.matched_finding_id:
-                target_id = status.matched_finding_id
-            elif receipt.finding_key:
+            if receipt.finding_key:
                 stable_matches = narrow_stable_key_matches_by_id(
                     _stable_primary_matches(receipt.finding_key, primary, gate_actions), receipt.finding_id,
                 )

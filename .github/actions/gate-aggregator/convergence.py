@@ -49,19 +49,17 @@ from gate_convergence_contract import (
     COUNTEREVIDENCE_RERUN_TIMEOUT_S, DEFERRED_RECEIPT_REJECT_REASON,
     DISPOSITION_KINDS, DISPOSITION_REASON_DISPLAY_MAX, DISPOSITION_RECEIPT_KIND,
     DISPOSITION_RECEIPT_SCHEMA_VERSION, GATE_ACTION_ISSUANCE_ERROR,
-    KNOWN_SEVERITIES, NEIGHBOR_LINE_TOLERANCE, NEIGHBOR_POLICY_SCOPE_FIELDS,
-    P1_SEVERITIES, SUPPORTED_TIERS,
+    KNOWN_SEVERITIES, P1_SEVERITIES, SUPPORTED_TIERS,
     CanonicalPrimary, ConvergenceError, DispositionAudit,
-    DispositionReceipt, DispositionStatus, NeighborEvidence, ReceiptValidationError,
+    DispositionReceipt, DispositionStatus, ReceiptValidationError,
     Scope, ScopeValidationError, _GATE_ACTION, _approved_at_has_time,
     _audit_digest_errors, _bounded_disposition_text, _canonical_finding_sort_key,
-    _canonical_json, _current_p1_keys, _decode_canonical_finding_key,
+    _canonical_json, _current_p1_keys,
     _nonempty_text, _primary_finding_record, _receipt_audit_digest_matches,
     _sha256, _strict_int, _stable_primary_matches,
     canonical_audit_binding, canonical_audit_digest, canonical_finding_key,
     coverable_matches, counterevidence_argv_reason, deferred_gate_rejected,
     gate_coverable, gate_coverable_error, narrow_stable_key_matches_by_id,
-    neighbor_finding_key,
 )
 from gate_disposition_receipts import (
     _behavior_gate_replay_reason, _counterevidence_reason, _tracking_issue_reason,
@@ -69,9 +67,7 @@ from gate_disposition_receipts import (
 )
 from gate_dispositions import (
     _actionable_disposition_reason, _ambiguous_finding_key_status,
-    _argv_matches_except_head, _consume_neighbor_disposition,
-    _counterevidence_expired, _disposition_status, _legacy_disposition_stub,
-    _neighbor_epoch_mismatch, _neighbor_evidence_for, _neighbor_primary_matches,
+    _disposition_status, _legacy_disposition_stub,
     _scope_errors, disposition_status, record_dispositions, validate_disposition_receipt,
 )
 

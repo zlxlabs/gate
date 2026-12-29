@@ -12,7 +12,6 @@ from test_gate_aggregator import (
     _terminal_for,
     _valid_scoped_primary_record,
 )
-from test_gate_convergence import _REPLAY_FILE, _replay_status
 from test_gate_disposition_issue_receipt import REPOSITORY, SCOPE, _allowlisted_ce, _issue, _seed_caller_repo
 
 
@@ -135,23 +134,6 @@ def test_disposition_gate_consumes_only_ordinary_receipts(
     assert block["consumed_count"] == 0
     assert block["remaining_p1_ids"] == ["p1"]
     assert block["rejected_reasons"] == {reason: 1}
-
-
-@pytest.mark.parametrize("category,trigger_kind,severity", FINDING_CASES)
-def test_neighbor_replay_checks_current_finding_redlines(category, trigger_kind, severity):
-    current = (("new-id", severity, trigger_kind, _REPLAY_FILE, 190, category),)
-    *_context, status = _replay_status(current)
-    if category in ("security", "test_integrity"):
-        expected = (False, False, "protected_category_not_disposable")
-    elif not category.strip():
-        expected = (False, False, "finding_category_invalid")
-    elif severity == "blocker":
-        expected = (False, False, "blocker_not_releasable")
-    elif trigger_kind == "measured":
-        expected = (False, False, "finding_trigger_not_inferred")
-    else:
-        expected = (True, True, "active_false_positive")
-    assert (status.valid, status.active, status.reason_code) == expected
 
 
 @pytest.mark.parametrize("disposition,gate_action", DISPOSITION_CASES)
