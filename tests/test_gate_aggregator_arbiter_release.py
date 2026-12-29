@@ -22,6 +22,7 @@ from test_gate_aggregator import (
     IDENTITY,
     _DIGEST_A,
     _base_kwargs,
+    _cli_args,
     _scope_for,
     _valid_scoped_primary_record,
 )
@@ -166,6 +167,37 @@ def _golden_terminal(audit, consumed):
         runner="self", outcome=outcome,
     )
     return json.dumps(terminal, ensure_ascii=False, indent=2) + "\n"
+
+
+def test_cli_only_releases_block_for_saas(tmp_path, monkeypatch):
+    for name in ("GITHUB_TOKEN", "GH_TOKEN", "SILO_ACCESS_KEY", "AWS_ACCESS_KEY_ID"):
+        monkeypatch.delenv(name, raising=False)
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir()
+    audit_path = audit_dir / "primary-review-audit.json"
+    terminal_path = tmp_path / "gate-terminal.json"
+
+    for tier, gate_result in (("personal", "fail"), ("internal", "fail"), ("saas", "pass")):
+        audit = _valid_scoped_primary_record(
+            verdict="fail", tier=tier,
+            blocking_matrix={"version": 1, "tier": tier},
+            result={"findings": [_finding("p1", gate_action="block")]},
+        )
+        audit_path.write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+        release = _bound_record(audit, _overturn())
+        rc = AGG.main(_cli_args(audit_dir, tmp_path / "summary", primary_result="failure") + [
+            "--arbiter-release-b64", _b64(release),
+            "--arbiter-release-mode", "agent_comment",
+            "--arbiter-release-switch", "1",
+        ])
+        terminal = json.loads(terminal_path.read_bytes())
+        assert terminal["gate_result"] == gate_result, (tier, terminal)
+        assert rc == (0 if gate_result == "pass" else 1)
+        if tier == "saas":
+            assert terminal["reason_code"] == "arbiter_release_resolved"
+            assert [item["finding_id"] for item in terminal["arbiter_release"]["released"]] == ["p1"]
+        else:
+            assert "arbiter_release" not in terminal
 
 
 def test_short_circuited_quality_cannot_ride_arbiter_release_to_pass():

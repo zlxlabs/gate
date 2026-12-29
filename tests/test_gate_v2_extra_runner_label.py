@@ -17,6 +17,7 @@ import re
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +44,8 @@ _GHA_LITERAL = re.compile(r"('(?:[^']|'')*')")
 _GHA_NS = {
     "_gha_fromJSON": json.loads,
     "_gha_toJSON": lambda v: json.dumps(v, separators=(",", ":")),
+    "_gha_startsWith": lambda text, prefix: text.casefold().startswith(prefix.casefold()),
+    "_gha_endsWith": lambda text, suffix: text.casefold().endswith(suffix.casefold()),
     "_gha_format": lambda fmt, *a: re.sub(r"\{(\d+)\}", lambda m: str(a[int(m.group(1))]), fmt),
 }
 
@@ -60,7 +63,7 @@ def _gha_python(src):
     """Translate the GHA expression subset gate-v2 uses into Python source."""
     def chunk(text):
         text = text.replace("&&", " and ").replace("||", " or ")
-        text = re.sub(r"\b(fromJSON|toJSON|format)\(", r"_gha_\1(", text)
+        text = re.sub(r"\b(fromJSON|toJSON|format|startsWith|endsWith)\(", r"_gha_\1(", text)
         return re.sub(
             r"\b([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*)+)",
             lambda m: m.group(1) + "".join(f"[{p!r}]" for p in m.group(2)[1:].split(".")),
@@ -117,6 +120,30 @@ def test_runs_on_parts_match_the_pre_change_baseline():
         assert guard == old_guard, job
         assert _render_slot(hosted, "") == ["ubuntu-latest"], job
         assert _render_slot(slot, "") == old_labels, job
+
+
+@pytest.mark.parametrize("job", ("classify_pr_paths", "gate", "ledger"))
+@pytest.mark.parametrize(("event_name", "head_repo", "author", "lane"), [
+    ("pull_request", "org/repo", "dependabot[bot]", "ubuntu-latest"),
+    ("pull_request", "org/repo", None, "ubuntu-latest"),
+    ("pull_request", "org/repo", "", "ubuntu-latest"),
+    ("pull_request", "org/repo", False, "ubuntu-latest"),
+    ("pull_request", "org/repo", 123, "ubuntu-latest"),
+    ("pull_request", "org/repo", {"login": "human"}, "ubuntu-latest"),
+    ("pull_request", "other/fork", "human", "ubuntu-latest"),
+    ("pull_request", "org/repo", "human", "codex"),
+    ("workflow_dispatch", None, None, "codex"),
+])
+def test_control_runner_routes_by_pr_author(job, event_name, head_repo, author, lane):
+    raw, _ = _workflow()
+    expression = raw["jobs"][job]["runs-on"].strip()[3:-2].strip()
+    inputs = {"runner": "self", "control_runner": "", "extra_runner_label_review": ""}
+    github = {
+        "event_name": event_name, "repository": "org/repo",
+        "event": {"pull_request": {"head": {"repo": {"full_name": head_repo}}, "user": {"login": author}}},
+    }
+    actual = eval(_gha_python(expression), {"__builtins__": {}}, {**_GHA_NS, "inputs": inputs, "github": github})
+    assert actual == ([lane] if lane == "ubuntu-latest" else ["self-hosted", "linux", lane])
 
 
 def test_a_label_replaces_the_lane_label_only_on_jobs_of_its_own_runner_class():
