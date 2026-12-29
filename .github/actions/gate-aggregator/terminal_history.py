@@ -9,7 +9,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 from gate_aggregate_models import (
     GATE_RESULT_DOMAIN, HistoryLoad, Identity,
@@ -316,7 +316,9 @@ def _pr_target_run_ids(
     listed must degrade to history_unavailable, never to a smaller count.
     `run_attempts` (optional out-map) receives the latest attempt number of
     every listed run of the caller workflow, so the history loader can require
-    a Silo terminal for each earlier attempt without a second request.
+    a Silo terminal for each earlier attempt without a second request. A
+    caller-workflow run without a strict positive `run_attempt` fails the
+    listing; runs of other workflows are ignored and never validated.
 
     `event=pull_request` matches the only trigger the Required Gate caller
     template declares (terminal records exist for pull_request runs only) and
@@ -347,7 +349,7 @@ def _pr_target_run_ids(
     repo_id = _repo_id(base.get("repo")) if isinstance(base, dict) else None
     workflow_by_run: dict[int, int] = {}
     owners_by_run: dict[int, set[frozenset[int] | None]] = {}
-    attempts_by_run: dict[int, int] = {}
+    attempts_by_run: dict[int, list[tuple[bool, Any]]] = {}
     for run in workflow_runs:
         if not isinstance(run, dict) or not _is_strict_int(run.get("id")) or run["id"] <= 0:
             raise ValueError("Actions run has an invalid id")
@@ -356,11 +358,7 @@ def _pr_target_run_ids(
             raise ValueError("Actions run has an invalid workflow_id")
         if workflow_by_run.setdefault(run["id"], workflow_id) != workflow_id:
             raise ValueError("Actions run has conflicting workflow identities")
-        run_attempt = run.get("run_attempt", 1)
-        if not _is_strict_int(run_attempt) or run_attempt <= 0:
-            raise ValueError("Actions run has an invalid run_attempt")
-        if attempts_by_run.setdefault(run["id"], run_attempt) != run_attempt:
-            raise ValueError("Actions run has conflicting run_attempt values")
+        attempts_by_run.setdefault(run["id"], []).append(("run_attempt" in run, run.get("run_attempt")))
         owners_by_run.setdefault(run["id"], set()).add(_same_repo_pr_numbers(run, repo_id))
     caller_id = workflow_by_run.get(current_run_id)
     if caller_id is None:
@@ -368,8 +366,19 @@ def _pr_target_run_ids(
     unique_run_ids = [run_id for run_id, workflow_id in workflow_by_run.items() if workflow_id == caller_id]
     if len(unique_run_ids) > MAX_TARGETED_HISTORY_RUNS:
         return None
+    target_attempts: dict[int, int] = {}
+    for run_id in unique_run_ids:
+        listed = attempts_by_run[run_id]
+        if not all(present for present, _ in listed):
+            raise ValueError("Actions run is missing run_attempt")
+        run_attempt = listed[0][1]
+        if not _is_strict_int(run_attempt) or run_attempt <= 0:
+            raise ValueError("Actions run has an invalid run_attempt")
+        if any(other != run_attempt for _, other in listed[1:]):
+            raise ValueError("Actions run has conflicting run_attempt values")
+        target_attempts[run_id] = run_attempt
     if run_attempts is not None:
-        run_attempts.update({run_id: attempts_by_run[run_id] for run_id in unique_run_ids})
+        run_attempts.update(target_attempts)
     # Apply the existing cap before removing non-producers. Duplicate list
     # entries must agree on ownership; unknown ownership is not a vote to drop.
     return [
@@ -380,7 +389,7 @@ def _pr_target_run_ids(
 
 
 def _gate_skipped_for_draft(
-    *, token: str, repository: str, run_id: int, _ports: Any, attempts: Optional[Iterable[int]] = None,
+    *, token: str, repository: str, run_id: int, _ports: Any,
 ) -> bool:
     url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
     run = _ports._github_json(token=token, url=url)
@@ -390,12 +399,9 @@ def _gate_skipped_for_draft(
         or not _is_strict_int(run.get("run_attempt")) or run["run_attempt"] <= 0
     ):
         return False
-    # Every attempt the run metadata reports must be proven, plus any earlier
-    # attempt the caller already knows is missing from Silo.
-    required = set(range(1, run["run_attempt"] + 1)) | set(attempts or ())
     return all(
         _attempt_skipped_for_draft(token=token, run_url=url, run_id=run_id, attempt=attempt, _ports=_ports)
-        for attempt in sorted(required)
+        for attempt in range(1, run["run_attempt"] + 1)
     )
 
 
@@ -505,12 +511,16 @@ def _load_pr_convergence_history(
         non_producers: set[int] = set()
         try:
             for run_id in target_run_ids:
+                if run_id not in run_attempts:
+                    # Never guess an attempt number: an unknown one could hide
+                    # an earlier attempt that already ran.
+                    raise ValueError("Targeted run attempt is unavailable")
                 silo_attempts = {row["run_attempt"] for row in history.rows if row["run_id"] == run_id}
                 if run_id == current_run_id:
                     # Only the live attempt is exempt from terminal publication.
                     # The run listing reports the latest attempt, so a rerun is
                     # recognised even when the caller did not pass its number.
-                    live_attempt = max(current_run_attempt or 0, run_attempts.get(run_id, 1))
+                    live_attempt = max(current_run_attempt or 0, run_attempts[run_id])
                     if live_attempt <= 1:
                         continue
                     run_url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
@@ -526,19 +536,29 @@ def _load_pr_convergence_history(
                 # A finished run owes a terminal for every attempt it ran; one
                 # Silo row must not hide a missing earlier attempt. Only a run
                 # without any Silo row can be a non-producer.
-                missing = [
-                    attempt for attempt in range(1, run_attempts.get(run_id, 1) + 1) if attempt not in silo_attempts
-                ]
+                missing = [attempt for attempt in range(1, run_attempts[run_id] + 1) if attempt not in silo_attempts]
                 if not missing:
                     continue
-                if not _gate_skipped_for_draft(
-                    token=token, repository=repository, run_id=run_id, _ports=_ports, attempts=missing,
-                ):
+                run_url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
+                if silo_attempts:
+                    # The run produced a terminal, so its conclusion may be a
+                    # failure; only the missing attempts need a draft proof.
+                    proven = all(
+                        _attempt_skipped_for_draft(
+                            token=token, run_url=run_url, run_id=run_id, attempt=attempt, _ports=_ports,
+                        )
+                        for attempt in missing
+                    )
+                else:
+                    # No Silo record at all: the whole run must prove it never
+                    # produced one, including attempts only its detail reports.
+                    proven = _gate_skipped_for_draft(token=token, repository=repository, run_id=run_id, _ports=_ports)
+                    if proven:
+                        non_producers.add(run_id)
+                if not proven:
                     print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal")
                     history.incomplete_reasons.append(f"Silo terminal missing for run {run_id} attempt {missing[0]}")
                     return "history_unavailable", (), history
-                if not silo_attempts:
-                    non_producers.add(run_id)
         except _PublishBudgetExhausted:
             raise
         except Exception as exc:

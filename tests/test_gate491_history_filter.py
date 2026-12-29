@@ -28,7 +28,7 @@ def _association(number, *, head_repo=REPOSITORY):
 
 
 def _run(run_id, *pulls):
-    return {"id": run_id, "workflow_id": 70, "repository": REPOSITORY,
+    return {"id": run_id, "workflow_id": 70, "run_attempt": 1, "repository": REPOSITORY,
             "head_repository": REPOSITORY, "pull_requests": list(pulls)}
 
 

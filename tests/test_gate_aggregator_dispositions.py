@@ -690,7 +690,7 @@ def test_mixed_legacy_and_new_terminal_history_prefers_explicit_eligibility(monk
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     targeted_ids = [record["run_id"] for record in fixture["terminal_envelopes"]] + [new_terminal["run_id"]]
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: targeted_ids)
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: kwargs["run_attempts"].update({run_id: 1 for run_id in targeted_ids}) or targeted_ids)
 
     def fake_silo_cli(argv, timeout_s):
         if argv[0] == "list":

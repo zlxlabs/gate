@@ -353,7 +353,7 @@ def test_cli_convergence_keeps_unknown_history_and_verified_lower_bound(
 def test_main_terminal_convergence_reads_target_run_gap_and_quality_fail_primary_pass(monkeypatch, tmp_path):
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [700, IDENTITY.run_id])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: kwargs["run_attempts"].update({700: 1, IDENTITY.run_id: 1}) or [700, IDENTITY.run_id])
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
     monkeypatch.setattr(AGG, "_github_json", lambda **kwargs: {"id": 700, "status": "in_progress"})
     observed = []

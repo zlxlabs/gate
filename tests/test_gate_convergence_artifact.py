@@ -806,7 +806,7 @@ def test_history_budget_exhaustion_is_greppable_and_bounded(monkeypatch, capsys)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     monkeypatch.setenv("GATE_HISTORY_RECONSTRUCTION_BUDGET_SECONDS", "1")
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [101, 102, 103])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: kwargs["run_attempts"].update({101: 1, 102: 1, 103: 1}) or [101, 102, 103])
     keys = [
         f"d30/123/gate-terminal-v1-123-{'a' * 40}-{run_id}-1/gate-terminal.json"
         for run_id in (101, 102, 103)

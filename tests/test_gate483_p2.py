@@ -172,8 +172,8 @@ else:
             return _response({"total_count": 5, "workflow_runs": [
                 # Shape and workflow IDs from PR #490's real Actions listing;
                 # run IDs here match our local CLI-produced terminal fixtures.
-                {"id": 104, "workflow_id": 310062981, "path": ".github/workflows/ci.yml"},
-                *({"id": run, "workflow_id": 310062982, "path": ".github/workflows/gate.yml"}
+                {"id": 104, "workflow_id": 310062981, "run_attempt": 1, "path": ".github/workflows/ci.yml"},
+                *({"id": run, "workflow_id": 310062982, "run_attempt": 1, "path": ".github/workflows/gate.yml"}
                   for run in (103, 102, 101, 100)),
             ]})
         queried.append(path)
