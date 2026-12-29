@@ -764,6 +764,8 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         return _render_findings_summary_cli(argv_list[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quality-result", required=True, help="needs.quality.result")
+    parser.add_argument("--quality-reusable", choices=("true", "false"), default="false")
+    parser.add_argument("--reuse-caller-checks", default="")
     parser.add_argument("--caller-checks", default="", help="needs.quality.outputs.caller_checks (not_started|passed|failed|signal_terminated; empty when the evidence step never ran)")
     parser.add_argument("--caller-signal", default="", help="needs.quality.outputs.caller_signal (signal number when caller_checks=signal_terminated)")
     parser.add_argument("--preflight-job-result", default="")
@@ -955,8 +957,27 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         audit_source_attempt=audit_source_attempt,
         tier=scope.tier if scope is not None else None,
     )
+    relation = None
+    if isinstance(audit, dict):
+        if "finding_relation" in audit:
+            relation = validate_finding_relation_block(audit["finding_relation"])
+        else:
+            print("GATE-FINDING-RELATION-DEGRADED: source=primary-audit detail=unknown")
+            current_findings = [
+                {key: value for key, value in item.items()
+                 if key not in {"relation_to_previous", "previous_finding_id"}}
+                if isinstance(item, dict) else item
+                for item in findings
+            ]
+            relation = build_finding_relation(current_findings, {"available": False})
+            relation["history_status"] = "unknown"
+            relation = validate_finding_relation_block(relation)
+        relation.pop("previous_head_sha", None)
     outcome = evaluate(
         quality_result=args.quality_result,
+        quality_reusable=args.quality_reusable == "true",
+        reuse_caller_checks=args.reuse_caller_checks,
+        finding_conflict=relation is not None and relation["counts"]["conflict"] > 0,
         caller_checks=args.caller_checks,
         caller_signal=args.caller_signal,
         preflight_result=args.preflight_result,
@@ -986,21 +1007,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         arbiter_release=arbiter_release,
         arbiter_enforce_result=args.arbiter_enforce_result,
     )
-    if isinstance(audit, dict):
-        if "finding_relation" in audit:
-            relation = validate_finding_relation_block(audit["finding_relation"])
-        else:
-            print("GATE-FINDING-RELATION-DEGRADED: source=primary-audit detail=unknown")
-            current_findings = [
-                {key: value for key, value in item.items()
-                 if key not in {"relation_to_previous", "previous_finding_id"}}
-                if isinstance(item, dict) else item
-                for item in findings
-            ]
-            relation = build_finding_relation(current_findings, {"available": False})
-            relation["history_status"] = "unknown"
-            relation = validate_finding_relation_block(relation)
-        relation.pop("previous_head_sha", None)
+    if relation is not None:
         outcome.finding_relation = _close_consumed_false_positive_carry(
             relation, findings, outcome.disposition_audit,
         )
@@ -1014,11 +1021,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
                     f"previous_run_id={previous_id} prior_run_ids={prior_ids}")
             print(note)
             outcome.notes.append(note)
-        if relation["counts"]["conflict"] and outcome.gate_result == "pass":
-            (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
-                False, "fail", "code_fail", "primary_findings",
-            )
-            outcome.problems.append("cross-round finding conflict requires manual review (manual_required)")
     fail_count, reconsider = _compute_pr_primary_convergence(
         silo_terminal_history if silo_terminal_history is not None else HistoryLoad(),
         identity=identity, primary_result=args.primary_result, outcome=outcome,

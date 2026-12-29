@@ -286,6 +286,9 @@ def evaluate(
     neighbor_evidence: Optional[dict[str, Any]] = None,
     arbiter_release: Any = None,
     arbiter_enforce_result: str = "",
+    quality_reusable: bool = False,
+    reuse_caller_checks: str = "",
+    finding_conflict: bool = False,
 ) -> Outcome:
     """The pure decision core — no I/O, no GitHub API, fully unit-testable.
 
@@ -301,18 +304,31 @@ def evaluate(
     notes: list[str] = []
     problems: list[str] = []
     synthetic: Optional[dict[str, Any]] = None
-    # A deterministic preflight block takes precedence over review and over
-    # any disposition receipt.  A failed job without a block is infrastructure.
+    # A preflight failure wins the decision, but does not invalidate review evidence.
+    preflight_result = (preflight_result or "").strip()
+    preflight_failure = None
     if preflight_job_result:
         if preflight_result == "blocked" and preflight_job_result in ("success", "failure"):
-            return Outcome(ok=False, problems=["preflight blocked"], classification="ci_failure", reason_code="preflight_failed", gate_result="fail")
-        if preflight_job_result != "success" or preflight_result != "success" or preflight_reason != "none":
-            return Outcome(ok=False, problems=["preflight unavailable or inconsistent"], classification="review_unavailable", reason_code="preflight_infra", gate_result="unavailable")
-    if not isinstance(pr_author, str) or not pr_author:
-        return Outcome(ok=False, problems=["PR author missing or is not a non-empty string — fail-closed"], classification="review_unavailable", reason_code="primary_unavailable", gate_result="unavailable")
-    if pr_author == "dependabot[bot]" and not (is_draft is True and primary_result == "skipped"):
-        return Outcome(ok=False, problems=["Dependabot PR author has no trusted primary review — fail-closed"], classification="review_unavailable", reason_code="primary_unavailable", gate_result="unavailable")
+            preflight_failure = ("ci_failure", "preflight_failed", "fail", "preflight blocked")
+        elif preflight_job_result != "success" or preflight_result != "success" or preflight_reason != "none":
+            preflight_failure = ("review_unavailable", "preflight_infra", "unavailable", "preflight unavailable or inconsistent")
+    elif preflight_result == "blocked":
+        preflight_failure = (
+            "ci_failure", "quality_failure", "fail",
+            "PR size preflight blocked (PR exceeds the single-review budget) — split the PR and retry",
+        )
+    elif preflight_result == "unavailable":
+        preflight_failure = (
+            "review_unavailable", "quality_infra", "unavailable",
+            "PR size preflight was unavailable (git measurement failed) — treated as an infrastructure problem, not a size decision",
+        )
+
     invalid_inputs = []
+    author_problem = None
+    if not isinstance(pr_author, str) or not pr_author:
+        author_problem = "PR author missing or is not a non-empty string — fail-closed"
+    elif pr_author == "dependabot[bot]" and not (is_draft is True and primary_result == "skipped"):
+        author_problem = "Dependabot PR author has no trusted primary review — fail-closed"
     if runner not in RUNNER_DOMAIN:
         invalid_inputs.append(f"runner input {runner!r} is not a recognized value (expected one of {RUNNER_DOMAIN!r}) — fail-closed")
     if quality_result not in QUALITY_RESULT_DOMAIN:
@@ -329,27 +345,33 @@ def evaluate(
         invalid_inputs.append("is_fork must be a genuine boolean — fail-closed")
     if not isinstance(classify_review_expected, str):
         invalid_inputs.append("classify_review_expected must be a string — fail-closed")
-    caller_checks = (caller_checks or "").strip()
+    reuse_requested = quality_reusable is True and quality_result == "skipped"
+    caller_checks = ((reuse_caller_checks if reuse_requested else caller_checks) or "").strip()
     if caller_checks not in ("",) + CALLER_CHECKS_DOMAIN:
         invalid_inputs.append(f"caller_checks input {caller_checks!r} is not a recognized value (expected one of {CALLER_CHECKS_DOMAIN!r} or empty when the evidence step never ran) — fail-closed")
-    preflight_result = (preflight_result or "").strip()
     if preflight_result not in PREFLIGHT_RESULT_DOMAIN:
         invalid_inputs.append(f"preflight_result input {preflight_result!r} is not a recognized value — fail-closed")
-    if invalid_inputs:
+    if preflight_failure:
+        problems.append(preflight_failure[3])
+    if author_problem or invalid_inputs:
+        if preflight_failure:
+            classification, reason_code, gate_result, _ = preflight_failure
+            return Outcome(ok=False, problems=problems, classification=classification,
+                           reason_code=reason_code, gate_result=gate_result)
+        if author_problem:
+            return Outcome(ok=False, problems=[author_problem], classification="review_unavailable",
+                           reason_code="primary_unavailable", gate_result="unavailable")
         return Outcome(ok=False, problems=invalid_inputs)
 
-    quality_reason = None if quality_result == "success" else {"failure": "quality_failure", "cancelled": "quality_cancelled", "skipped": "quality_skipped"}[quality_result]
     primary_classification = primary_reason = None
     audit_available = False
     primary_verdict: Optional[str] = None
-    convergence_eligible = False
     audit_source = artifact_name = None
     skip_reason = None
-
-    if quality_result == "success":
-        notes.append("quality: success")
-    else:
-        problems.append(f"quality job result is {quality_result!r} (required: success)")
+    quality_reused = reuse_requested and caller_checks == "passed"
+    quality_succeeded = quality_result == "success" or quality_reused
+    if quality_succeeded:
+        notes.append("quality: verified reuse" if quality_reused else "quality: success")
 
     if primary_result == "skipped":
         if is_draft:
@@ -402,13 +424,11 @@ def evaluate(
                 primary_classification, primary_reason = "integration_error", "audit_source_mismatch"
             else:
                 audit_available = verdict in ("pass", "fail", "unavailable")
-                convergence_eligible = audit_available
-                artifact_name = audit_artifact_name if isinstance(audit_artifact_name, str) and audit_artifact_name else None
+                artifact_name = audit_artifact_name
                 notes.append(f"primary audit source run_attempt={audit_source} (current run_attempt={identity.run_attempt})")
                 if verdict == "pass":
                     if primary_result != "success":
                         audit_available = False
-                        convergence_eligible = False
                         audit_source = artifact_name = None
                         problems.append(
                             f"primary audit verdict is 'pass' but the job result is {primary_result!r} — inconsistent, fail-closed"
@@ -418,14 +438,12 @@ def evaluate(
                         notes.append("primary: pass")
                         primary_classification, primary_reason = "code_pass", "primary_pass"
                 elif verdict == "fail":
-                    problems.append("primary review verdict is 'fail'")
                     primary_classification, primary_reason = "code_fail", "primary_findings"
                 elif verdict == "unavailable":
                     problems.append("primary review verdict is 'unavailable'")
                     primary_classification, primary_reason = "review_unavailable", "primary_unavailable"
                 else:
                     audit_available = False
-                    convergence_eligible = False
                     audit_source = artifact_name = None
                     problems.append(
                         f"primary audit verdict {verdict!r} is not accepted: canary-stage primary never legitimately writes "
@@ -434,125 +452,25 @@ def evaluate(
                     primary_classification, primary_reason = "integration_error", "audit_invalid"
                 if primary_result == "success" and verdict in ("fail", "unavailable"):
                     audit_available = False
-                    convergence_eligible = False
                     audit_source = artifact_name = None
+                    problems.append(f"primary job succeeded but audit verdict is {verdict!r} — inconsistent, fail-closed")
                     primary_classification, primary_reason = "integration_error", "job_audit_mismatch"
                 if audit_available:
                     primary_verdict = verdict
 
-    # gate#199: a primary that was expected but produced no conclusion
-    # (cancelled job, missing/invalid audit) means there is no reviewer
-    # verdict to trust — the gate cannot attribute the run to a code
-    # problem, so the primary leg outranks the quality leg. An expected
-    # skip (draft/fork/hosted) is a verdict in itself and stays below
-    # quality: a genuinely red quality run on a draft is still a code
-    # problem. code_pass/code_fail keep the old quality-first order (the
-    # primary=success + quality=infra-failure residual is left for the
-    # follow-up card, not flipped here).
-    if primary_classification in ("integration_error", "review_unavailable"):
-        classification, reason_code = primary_classification, primary_reason
-    elif quality_reason is not None:
-        if quality_reason == "quality_failure":
-            # gate#199 根治：quality=failure 是 job 级标量，混同了门禁控制面
-            # 步骤失败与业务检查真失败。只有结构化证据明确表明预算
-            # blocked，才把 preflight 红归因于代码改动；测量 unavailable
-            # 必须优先留在基础设施桶，即使其他业务步骤也失败；不能
-            # 冒充超预算，也不能放行。
-            if preflight_result == "blocked":
-                problems.append("PR size preflight blocked (PR exceeds the single-review budget) — split the PR and retry")
-                classification, reason_code = "ci_failure", "quality_failure"
-            elif preflight_result == "unavailable":
-                problems.append(
-                    "PR size preflight was unavailable (git measurement failed) — "
-                    "treated as an infrastructure problem, not a size decision"
-                )
-                classification, reason_code = "review_unavailable", "quality_infra"
-            elif caller_checks == "signal_terminated":
-                sig = (caller_signal or "").strip() or "unknown"
-                problems.append(
-                    f"quality tests were terminated by signal {sig} — "
-                    "infrastructure (host memory/eviction), not a code problem"
-                )
-                classification, reason_code = "review_unavailable", "quality_infra"
-            elif caller_checks == "failed":
-                problems.append("quality business checks reported failure (caller_checks=failed) — a code problem")
-                classification, reason_code = "ci_failure", "quality_failure"
-            else:
-                evidence = caller_checks if caller_checks else "missing (the evidence record step never ran)"
-                problems.append(
-                    f"quality job failed but the business checks show no failure (caller_checks={evidence}) — "
-                    "treated as an infrastructure problem, not a code problem"
-                )
-                classification, reason_code = "review_unavailable", "quality_infra"
-        else:
-            classification, reason_code = "ci_failure", quality_reason
+    # Project releases only from a validated audit, regardless of the winning verdict.
+    disposition_audit = release_block = None
+    if scope is not None and audit_available and audit_digest is not None:
+        p1_findings = () if primary_verdict == "unavailable" and audit.get("result") is None else _canonical_p1_findings(audit)
     else:
-        classification, reason_code = primary_classification, primary_reason
-    # A structured unavailable result is a measurement failure, not a size
-    # verdict. Keep the gate closed even if a malformed caller reports a
-    # successful quality job.
-    if (
-        preflight_result == "unavailable"
-        and quality_result in ("success", "failure")
-        and primary_classification not in ("code_fail", "integration_error")
-        and (classification, reason_code) != ("review_unavailable", "quality_infra")
-    ):
-        problems.append(
-            "PR size preflight was unavailable (git measurement failed) — "
-            "treated as an infrastructure problem, not a size decision"
-        )
-        classification, reason_code = "review_unavailable", "quality_infra"
-    elif (
-        preflight_result == "blocked"
-        and quality_result == "success"
-        and primary_classification not in ("code_fail", "integration_error")
-    ):
-        problems.append(
-            "PR size preflight reported a budget block despite a successful quality job — "
-            "fail-closed as a quality failure"
-        )
-        classification, reason_code = "ci_failure", "quality_failure"
-    elif (
-        preflight_result in ("", "skipped", "cancelled")
-        and quality_result == "success"
-        and primary_classification == "code_pass"
-    ):
-        problems.append(
-            "PR size preflight evidence was missing or non-terminal — "
-            "treated as an infrastructure problem, not a size decision"
-        )
-        classification, reason_code = "review_unavailable", "quality_infra"
-
-    # A cancelled upstream control-plane job is a superseded half-run, not a
-    # review round.  Keep it unavailable and explicitly ineligible so its
-    # terminal record cannot poison the next overlapping run's baseline.
-    if quality_result == "cancelled" or arbiter_enforce_result == "cancelled":
-        source = "quality" if quality_result == "cancelled" else "reply_arbiter_enforce"
-        problems.append(f"{source} job was cancelled before completion — superseded run is unavailable")
-        classification = "review_unavailable"
-        if primary_result != "cancelled":
-            reason_code = "quality_cancelled"
-    outcome = Outcome(
-        ok=False, notes=notes, problems=problems, synthetic_audit=synthetic,
-        classification=classification, reason_code=reason_code,
-        disposition_scan_issues=disposition_scan_issues,
-        skip_reason=skip_reason,
-        audit_available=audit_available, primary_verdict=primary_verdict,
-        audit_source_attempt=audit_source, audit_artifact_name=artifact_name,
-    )
-    release_block = None
-    # Dispositions can affect the verdict only after audit identity and job
-    # verdict checks have succeeded.
-    if scope is not None and convergence_eligible and audit_digest is not None and isinstance(audit, dict):
-        p1_findings = () if audit.get("verdict") == "unavailable" and audit.get("result") is None else _canonical_p1_findings(audit)
-        if p1_findings is None:
-            outcome.primary_verdict = None
-            outcome.ok = False
-            outcome.classification = "integration_error"
-            outcome.reason_code = "audit_invalid"
-            outcome.gate_result = "unavailable"
-            outcome.problems.append("canonical finding severity is missing, unknown, or malformed — fail-closed")
-            return outcome
+        p1_findings = ()
+    if p1_findings is None:
+        primary_verdict = None
+        audit_available = False
+        audit_source = artifact_name = None
+        primary_classification, primary_reason = "integration_error", "audit_invalid"
+        problems.append("canonical finding severity is missing, unknown, or malformed — fail-closed")
+    elif scope is not None and audit_available and audit_digest is not None:
         p1_ids = tuple(item[0] for item in p1_findings)
         primary = _CONVERGENCE.CanonicalPrimary(
             schema_version=1,
@@ -572,7 +490,7 @@ def evaluate(
             projection if projection is not None else (p1_ids, primary, None, None)
         )
         if invalid_note:
-            outcome.notes.append(invalid_note)
+            notes.append(invalid_note)
         disposition_audit = _CONVERGENCE.record_dispositions(
             disposition_ids,
             waiver_receipts,
@@ -596,77 +514,88 @@ def evaluate(
                     if finding_id not in released_ids
                 ),
             )
-        outcome.disposition_audit = disposition_audit
+
+    remaining = disposition_audit is not None and bool(disposition_audit.remaining_p1_ids)
+    releasing_receipts = disposition_audit is not None and any(
+        r.disposition in ("false-positive", "deferred") for r in disposition_audit.recorded_receipts
+    )
+    findings_cleared = not remaining and (releasing_receipts or release_block is not None)
+    would_pass_primary = not remaining and (
+        primary_classification == "code_pass" or (primary_classification == "code_fail" and findings_cleared)
+    )
+
+    quality_failure = None
+    if caller_checks == "failed":
+        problems.append("quality business checks reported failure (caller_checks=failed) — a code problem")
+        quality_failure = ("ci_failure", "quality_failure")
+    elif caller_checks == "signal_terminated":
+        sig = (caller_signal or "").strip() or "unknown"
+        problems.append(f"quality tests were terminated by signal {sig} — infrastructure (host memory/eviction), not a code problem")
+        quality_failure = ("review_unavailable", "quality_infra")
+    elif quality_result == "failure":
+        evidence = caller_checks or "missing (the evidence record step never ran)"
+        problems.append(f"quality job failed but the business checks show no failure (caller_checks={evidence}) — treated as an infrastructure problem, not a code problem")
+        quality_failure = ("review_unavailable", "quality_infra")
+    elif not quality_succeeded and quality_result != "cancelled":
+        problems.append(f"quality job result is {quality_result!r} (required: success)")
+        quality_failure = ("ci_failure", "quality_skipped")
+
+    # Choose once from highest to lowest priority; evidence remains intact.
+    if preflight_failure:
+        classification, reason_code, _, _ = preflight_failure
+    elif quality_succeeded and preflight_result != "success" and would_pass_primary:
+        # Compatibility for callers without preflight job metadata: a review
+        # cannot pass on missing or non-terminal measurement evidence.
+        problems.append("PR size preflight evidence was missing or non-terminal — treated as an infrastructure problem, not a size decision")
+        classification, reason_code = "review_unavailable", "quality_infra"
+    elif primary_result == "cancelled":
+        classification, reason_code = "review_unavailable", "primary_cancelled"
+    elif quality_result == "cancelled" or arbiter_enforce_result == "cancelled":
+        source = "quality" if quality_result == "cancelled" else "reply_arbiter_enforce"
+        problems.append(f"{source} job was cancelled before completion — superseded run is unavailable")
+        classification, reason_code = "review_unavailable", "quality_cancelled"
+    elif primary_classification in ("integration_error", "review_unavailable"):
+        classification, reason_code = primary_classification, primary_reason
+    elif quality_failure:
+        classification, reason_code = quality_failure
+    elif remaining and disposition_scan_issues:
+        problems.append("disposition receipt scan incomplete; unresolved blocking findings cannot be adjudicated")
+        classification, reason_code = "review_unavailable", "disposition_scan_incomplete"
+    elif would_pass_primary and finding_conflict:
+        problems.append("cross-round finding conflict requires manual review (manual_required)")
+        classification, reason_code = "code_fail", "primary_findings"
+    elif remaining or (primary_classification == "code_fail" and not findings_cleared):
+        problems.append("primary review verdict is 'fail'" if primary_classification == "code_fail"
+                        else "primary review still has unresolved blocking findings")
+        classification, reason_code = "code_fail", "primary_findings"
+    elif primary_classification == "code_fail":
         if release_block is not None:
-            outcome.arbiter_release = release_block
-        recorded_claim_lines = list(_CONVERGENCE.recorded_disposition_lines(disposition_audit))
-        if recorded_claim_lines:
-            outcome.recorded_disposition_claims = recorded_claim_lines
-        qualified_release = release_block is not None
-        releasing_receipts = any(
-            r.disposition in ("false-positive", "deferred")
-            for r in disposition_audit.recorded_receipts
-        )
-        if (
-            outcome.classification == "code_fail"
-            and outcome.reason_code == "primary_findings"
-            and audit["verdict"] == "fail"
-            and (releasing_receipts or qualified_release)
-            and not disposition_audit.remaining_p1_ids
-        ):
-            outcome.classification = "code_pass"
-            if qualified_release:
-                outcome.reason_code = "arbiter_release_resolved"
-                outcome.notes.append(
-                    "qualified arbiter releases cleared the remaining blocking findings for this head and audit"
-                )
-            else:
-                outcome.reason_code = "disposition_resolved"
-                outcome.notes.append("all current P1 findings are covered by active evidence-bound gate-disposition receipts")
-            outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
-    # No classification path can publish pass while a blocking finding remains.
-    gate_result = {"code_pass": "pass", "code_fail": "fail", "expected_skip": "skipped", "ci_failure": "fail", "review_unavailable": "unavailable", "integration_error": "unavailable"}[outcome.classification]
-    remaining = outcome.disposition_audit and outcome.disposition_audit.remaining_p1_ids
-    if remaining and disposition_scan_issues and (gate_result == "pass" or outcome.reason_code == "primary_findings"):
-        gate_result = "unavailable"
-        outcome.classification, outcome.reason_code = "review_unavailable", "disposition_scan_incomplete"
-        outcome.problems = [problem for problem in outcome.problems if problem != "primary review verdict is 'fail'"]
-        outcome.problems.append("disposition receipt scan incomplete; unresolved blocking findings cannot be adjudicated")
-    elif remaining and gate_result == "pass":
-        gate_result = "fail"
-        outcome.classification, outcome.reason_code = "code_fail", "primary_findings"
-        outcome.problems.append("primary review still has unresolved blocking findings")
-    # Preserve existing failures, but never let even a resolved primary review
-    # or an expected skip mask structured business failure.
-    if quality_result == "success" and caller_checks == "failed":
-        outcome.problems.append(
-            "quality business checks reported failure (caller_checks=failed) despite a successful quality job"
-        )
-        if gate_result in ("pass", "skipped") and preflight_result != "unavailable":
-            outcome.classification, outcome.reason_code = "ci_failure", "quality_failure"
-            gate_result = "fail"
-    # The early unavailable check skips code_fail so unresolved findings stay
-    # on the review. Disposition receipts and a qualified arbiter release flip
-    # that review to pass/skipped afterwards; the failed size measurement is
-    # still not recoverable, for every caller_checks value.
-    if (
-        gate_result in ("pass", "skipped")
-        and preflight_result == "unavailable"
-        and quality_result in ("success", "failure")
-    ):
-        outcome.classification, outcome.reason_code = "review_unavailable", "quality_infra"
-        gate_result = "unavailable"
-        preflight_problem = (
-            "PR size preflight was unavailable (git measurement failed) — "
-            "treated as an infrastructure problem, not a size decision"
-        )
-        if preflight_problem not in outcome.problems:
-            outcome.problems.append(preflight_problem)
-    outcome.gate_result = gate_result
-    outcome.ok = gate_result in ("pass", "skipped")
+            classification, reason_code = "code_pass", "arbiter_release_resolved"
+            notes.append("qualified arbiter releases cleared the remaining blocking findings for this head and audit")
+        else:
+            classification, reason_code = "code_pass", "disposition_resolved"
+            notes.append("all current P1 findings are covered by active evidence-bound gate-disposition receipts")
+    else:
+        classification, reason_code = primary_classification, primary_reason
+
+    gate_result = {
+        "code_pass": "pass", "code_fail": "fail", "expected_skip": "skipped", "ci_failure": "fail",
+        "review_unavailable": "unavailable", "integration_error": "unavailable",
+    }[classification]
+    outcome = Outcome(
+        ok=gate_result in ("pass", "skipped"), classification=classification, reason_code=reason_code,
+        gate_result=gate_result, notes=notes, problems=problems, synthetic_audit=synthetic,
+        skip_reason=skip_reason, audit_available=audit_available, primary_verdict=primary_verdict,
+        audit_source_attempt=audit_source, audit_artifact_name=artifact_name,
+        disposition_audit=disposition_audit, disposition_scan_issues=disposition_scan_issues,
+        recorded_disposition_claims=(list(_CONVERGENCE.recorded_disposition_lines(disposition_audit))
+                                     if disposition_audit is not None else []),
+        arbiter_release=release_block,
+    )
     if scope is not None:
         eligible_this_round = (
             gate_result in ("pass", "fail")
+            and preflight_failure is None
             and quality_result != "cancelled"
             and arbiter_enforce_result != "cancelled"
             and audit_available

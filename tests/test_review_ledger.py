@@ -1739,6 +1739,7 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
     def aggregate(run_id, attempt):
         return agg.main([
             "--quality-result", "success", "--primary-result", "failure", "--runner", "self",
+            "--preflight-result", "success", "--preflight-job-result", "success", "--preflight-reason", "none",
             "--is-draft", "false", "--review-expected", "true", "--pr-author-json",
             json.dumps("zj1123581321"), "--repository-id", "123",
             "--repository", "zlxlabs/gate", "--head-sha", sha, "--run-id", str(run_id),

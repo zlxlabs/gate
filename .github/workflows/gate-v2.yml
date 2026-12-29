@@ -2786,6 +2786,9 @@ jobs:
     # step stayed success. Aggregation and panel publish are GitHub-API bound;
     # remaining headroom covers runner jitter. Do not split this required job.
     timeout-minutes: 15
+    outputs:
+      terminal_json_gz_b64: ${{ steps.encode-gate-terminal.outputs.terminal_json_gz_b64 }}
+      terminal_key: ${{ steps.encode-gate-terminal.outputs.terminal_key }}
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SILO_ACCESS_KEY }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SILO_SECRET_KEY }}
@@ -2889,8 +2892,10 @@ jobs:
       - name: Aggregate required verdict
         id: aggregate-required-verdict
         env:
-          QUALITY_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && 'success' || needs.quality.result }}
-          QUALITY_CALLER_CHECKS: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          QUALITY_REUSABLE: ${{ needs.classify_pr_paths.outputs.quality_reusable || 'false' }}
+          REUSE_CALLER_CHECKS: ${{ needs.classify_pr_paths.outputs.reuse_caller_checks }}
+          QUALITY_CALLER_CHECKS: ${{ needs.quality.outputs.caller_checks }}
           QUALITY_CALLER_SIGNAL: ${{ needs.quality.outputs.caller_signal }}
           QUALITY_PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
           PREFLIGHT_JOB_RESULT: ${{ needs.preflight.result }}
@@ -2925,9 +2930,13 @@ jobs:
           TERMINAL_PATH: ${{ runner.temp }}/gate-terminal.json
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -eo pipefail
+          rm -f "$TERMINAL_PATH"
           python3 -c 'import os; raw=os.environ.get("PRIMARY_RESULT_RAW", ""); result=os.environ["PRIMARY_RESULT"]; print(f"::warning::PRIMARY_RESULT normalized from {raw!r} to {result!r}") if raw != result else None'
           python3 _gate-aggregator-src/.github/actions/gate-aggregator/aggregate.py \
             --quality-result "$QUALITY_RESULT" \
+            --quality-reusable "$QUALITY_REUSABLE" \
+            --reuse-caller-checks "$REUSE_CALLER_CHECKS" \
             --caller-checks "$QUALITY_CALLER_CHECKS" \
             --caller-signal "$QUALITY_CALLER_SIGNAL" \
             --preflight-result "$QUALITY_PREFLIGHT_RESULT" \
@@ -2955,6 +2964,29 @@ jobs:
             --arbiter-release-b64 "$ARBITER_RELEASE_B64" \
             --arbiter-release-mode "$ARBITER_RELEASE_MODE" \
             --arbiter-release-switch "$ARBITER_RELEASE_SWITCH_STATE"
+
+      - name: Encode gate terminal for ledger
+        id: encode-gate-terminal
+        if: always() && steps.aggregate-required-verdict.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          TERMINAL_PATH: ${{ runner.temp }}/gate-terminal.json
+          TERMINAL_KEY: gate-terminal-v1-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          # Publish the archive identity even when the payload cannot be sent.
+          printf 'terminal_key=%s\n' "$TERMINAL_KEY" >> "$GITHUB_OUTPUT"
+          if [ ! -s "$TERMINAL_PATH" ]; then
+            echo '::error::gate terminal missing or empty; cannot publish the ledger output' >&2
+            exit 1
+          fi
+          payload=$(gzip -n -9 -c "$TERMINAL_PATH" | base64 -w0)
+          # Stay below Linux's per-environment-variable limit at the consumer.
+          if [ "${#payload}" -gt 120000 ]; then
+            echo '::error::gate terminal gzip+base64 exceeds the single environment variable budget (120000 chars)' >&2
+            exit 1
+          fi
+          printf 'terminal_json_gz_b64=%s\n' "$payload" >> "$GITHUB_OUTPUT"
 
       # gate-silo-region: bookkeeping
       - name: Upload gate terminal envelope
@@ -3012,10 +3044,7 @@ jobs:
         if: always() && (steps.upload-gate-terminal.outcome == 'success' || steps.retry-upload-gate-terminal.outcome == 'success')
         env:
           GH_TOKEN: ${{ github.token }}
-          QUALITY_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && 'success' || needs.quality.result }}
-          QUALITY_CALLER_CHECKS: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}
-          QUALITY_CALLER_SIGNAL: ${{ needs.quality.outputs.caller_signal }}
-          QUALITY_PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
           PRIMARY_RESULT_RAW: ${{ needs.primary.result }}
           PRIMARY_RESULT: ${{ needs.primary.result == 'success' && 'success' || needs.primary.result == 'failure' && 'failure' || needs.primary.result == 'cancelled' && 'cancelled' || needs.primary.result == 'skipped' && 'skipped' || 'cancelled' }}
           RUNNER_MODE: ${{ inputs.runner }}
@@ -3034,9 +3063,6 @@ jobs:
           python3 -c 'import os; raw=os.environ.get("PRIMARY_RESULT_RAW", ""); result=os.environ["PRIMARY_RESULT"]; print(f"::warning::PRIMARY_RESULT normalized from {raw!r} to {result!r}") if raw != result else None'
           python3 _gate-aggregator-src/.github/actions/gate-aggregator/aggregate.py \
             --quality-result "$QUALITY_RESULT" \
-            --caller-checks "$QUALITY_CALLER_CHECKS" \
-            --caller-signal "$QUALITY_CALLER_SIGNAL" \
-            --preflight-result "$QUALITY_PREFLIGHT_RESULT" \
             --primary-result "$PRIMARY_RESULT" \
             --runner "$RUNNER_MODE" \
             --is-draft "$IS_DRAFT" \
@@ -3055,7 +3081,7 @@ jobs:
       - name: Warn when gate terminal upload fails after retry
         if: always() && steps.upload-gate-terminal.outcome == 'failure' && steps.retry-upload-gate-terminal.outcome == 'failure'
         shell: bash
-        run: echo "::warning::Gate terminal envelope upload failed after retry; ledger may lack terminal input"
+        run: echo "::warning::Gate terminal envelope upload failed after retry (d30 archive)"
 
       - name: Diagnose silo network after job failure
         if: failure()
@@ -3128,91 +3154,36 @@ jobs:
           else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
           fi
 
-      # gate-silo-region: bookkeeping
       - name: Resolve v2 ledger artifacts
-        # Terminal/input resolution for the ledger row; audit no longer resolves
-        # here (it arrives via the primary job output). A failed step remains
-        # visible in its outcome, while step-level `continue-on-error: true`
-        # keeps this job's check green and existing conditions skip unavailable inputs.
+        # Quality input presence comes from the producer, not storage.
         id: resolve-ledger-artifacts
         if: always()
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ github.token }}
-          REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
           REPO_ID: ${{ github.repository_id }}
           INPUT_PREFIX: review-ledger-input-v2-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-
-          TERMINAL_PREFIX: gate-terminal-v1-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-
           CURRENT_ATTEMPT: ${{ github.run_attempt }}
           REVIEW_EXPECTED: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && needs.classify_pr_paths.outputs.review_expected != 'false' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
           QUALITY_LEDGER_INPUT_UPLOAD: ${{ needs.quality.outputs.ledger_input_upload }}
-          QUALITY_JOB_RESULT: ${{ needs.quality.result }}
           QUALITY_REUSABLE: ${{ needs.classify_pr_paths.outputs.quality_reusable }}
           REUSE_SOURCE_RUN_ID: ${{ needs.classify_pr_paths.outputs.reuse_source_run_id }}
-          QUALITY_RESULT: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && 'success' || needs.quality.result }}
-          QUALITY_CALLER_CHECKS: ${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
           QUALITY_PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
           PREFLIGHT_JOB_RESULT: ${{ needs.preflight.result }}
-          PRIMARY_RESULT_RAW: ${{ needs.primary.result }}
-          PRIMARY_RESULT: ${{ needs.primary.result == 'success' && 'success' || needs.primary.result == 'failure' && 'failure' || needs.primary.result == 'cancelled' && 'cancelled' || needs.primary.result == 'skipped' && 'skipped' || 'cancelled' }}
         run: |
           echo "::notice::step-start: Resolve v2 ledger artifacts"
           set -euo pipefail
-          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || { echo "::error::SILO_ACCESS_KEY 未传入" >&2; exit 1; }
-          silo_resolve() {
-            local tier="$1" prefix="$2"
-            "$SILO_EXEC" resolve \
-              --tier "$tier" --repo-id "$REPO_ID" --name-prefix "$prefix" --attempt "$CURRENT_ATTEMPT"
-          }
-          resolve_or_empty() {
-            local tier="$1" prefix="$2"
-            local out rc
-            set +e
-            out="$(silo_resolve "$tier" "$prefix")"
-            rc=$?
-            set -e
-            if [ "$rc" -eq 1 ]; then
-              exit 1
-            fi
-            if [ "$rc" -eq 2 ]; then
-              out=""
-            elif [ "$rc" -ne 0 ]; then
-              exit "$rc"
-            fi
-            printf '%s' "$out"
-          }
-          # canonical audit no longer resolves from Silo (design A.3): the
-          # ledger reads it from the primary job output in the next step; only
-          # the terminal envelope still resolves here.
-          INPUT_RESOLVE=""
-          TERMINAL_RESOLVE="$(resolve_or_empty d30 "$TERMINAL_PREFIX")"
-          export INPUT_RESOLVE TERMINAL_RESOLVE
           python3 - "$CURRENT_ATTEMPT" "$REVIEW_EXPECTED" "$GITHUB_OUTPUT" <<'PY'
-          import json
           import os
-          import subprocess
           import sys
-          from datetime import datetime
-          from pathlib import Path
 
-          argv = sys.argv[1:]
-          current_text, expected_text, output_path = argv[:3]
-          jobs_listing_path = argv[3] if len(argv) > 3 else ""
-          attempt_listing_path = argv[4] if len(argv) > 4 else ""
+          current_text, expected_text, output_path = sys.argv[1:]
           current = int(current_text)
           if expected_text not in {"true", "false"}:
               raise SystemExit("REVIEW_EXPECTED must be true or false")
-          quality_result = (os.environ.get("QUALITY_RESULT") or "").strip()
-          primary_result = (os.environ.get("PRIMARY_RESULT") or "").strip()
-          primary_result_raw = os.environ.get("PRIMARY_RESULT_RAW", "")
-          if primary_result_raw != primary_result:
-              print(f"::warning::PRIMARY_RESULT normalized from {primary_result_raw!r} to {primary_result!r}")
-          RESULT_DOMAIN = {"success", "failure", "cancelled", "skipped"}
-          if quality_result not in RESULT_DOMAIN:
+          quality_result = os.environ["QUALITY_RESULT"]
+          if quality_result not in {"success", "failure", "cancelled", "skipped"}:
               raise SystemExit("QUALITY_RESULT must be one of success, failure, cancelled, skipped")
-          if primary_result not in RESULT_DOMAIN:
-              raise SystemExit("PRIMARY_RESULT must be one of success, failure, cancelled, skipped")
           preflight_job_result = os.environ.get("PREFLIGHT_JOB_RESULT", "")
           current_preflight_result = os.environ.get("QUALITY_PREFLIGHT_RESULT", "")
           preflight_short_circuited = quality_result == "skipped" and (
@@ -3238,7 +3209,7 @@ jobs:
               quality_upload == "unknown"
               and os.environ.get("QUALITY_REUSABLE") == "true"
               and bool(os.environ.get("REUSE_SOURCE_RUN_ID", "").strip())
-              and os.environ.get("QUALITY_JOB_RESULT") == "skipped"
+              and quality_result == "skipped"
           )
           quality_input_optional = preflight_short_circuited or quality_upstream_skipped or quality_reused_without_input
           if quality_upload == "success":
@@ -3256,152 +3227,10 @@ jobs:
           if quality_reused_without_input:
               print("::notice::ledger input skipped: verified quality reuse (gate#486); preflight/install fields will be null")
 
-          def parse_resolve(raw, missing_message, required):
-              text = (raw or "").strip()
-              if not text:
-                  if required:
-                      raise SystemExit(missing_message)
-                  return None
-              parts = text.split("\t")
-              if len(parts) != 3:
-                  raise SystemExit("Silo resolve output has invalid shape")
-              prefix, attempt_text, _name = parts
-              if not attempt_text.isdigit():
-                  raise SystemExit("Silo resolve attempt is not an integer")
-              attempt = int(attempt_text)
-              # resolve already selected attempt <= current; still refuse a future one.
-              if attempt > current:
-                  if required:
-                      raise SystemExit(missing_message)
-                  return None
-              return attempt, prefix, _name
-
-          # Review-not-expected (exempt / classify false / draft / hosted / fork)
-          # must still write a ledger row. required stays True when review is
-          # expected — missing terminal on that path remains fail-closed.
-          terminal_required = expected_text == "true"
-          terminal_artifact = parse_resolve(
-              os.environ.get("TERMINAL_RESOLVE"),
-              "No matching required gate terminal artifact found",
-              terminal_required,
-          )
-          if not terminal_required and terminal_artifact is None:
-              print("::notice::本轮未评审/豁免，无终态产物")
-
-          def is_gate_aggregator_job(name):
-              return name == "gate" or (
-                  isinstance(name, str) and (name.endswith(" / gate") or name.endswith(" / gate (draft)"))
-              )
-
-          def jobs_pages(payload):
-              pages = payload if isinstance(payload, list) else [payload]
-              jobs = []
-              for page in pages:
-                  if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
-                      raise SystemExit("current attempt jobs listing has invalid JSON shape")
-                  jobs.extend(page["jobs"])
-              return jobs
-
-          def attribution_repo():
-              repo = os.environ.get("REPOSITORY", "")
-              run_id = os.environ.get("RUN_ID", "")
-              if not repo or not run_id:
-                  raise SystemExit("cannot attribute missing current-attempt terminal: jobs listing not provided")
-              return repo, run_id
-
-          def load_current_attempt_jobs():
-              if jobs_listing_path:
-                  return json.loads(Path(jobs_listing_path).read_text(encoding="utf-8"))
-              repo, run_id = attribution_repo()
-              try:
-                  proc = subprocess.run(
-                      [
-                          "gh", "api",
-                          f"repos/{repo}/actions/runs/{run_id}/attempts/{current}/jobs",
-                          "--paginate", "--slurp",
-                      ],
-                      check=False, capture_output=True, text=True, timeout=30,
-                  )
-              except subprocess.TimeoutExpired:
-                  raise SystemExit("Resolve v2 ledger artifacts 超时：current-attempt jobs API 调用超过 30 秒")
-              if proc.returncode != 0:
-                  raise SystemExit("Jobs API call failed while attributing a missing current-attempt terminal")
-              return json.loads(proc.stdout)
-
-          def load_current_attempt_meta():
-              if attempt_listing_path:
-                  return json.loads(Path(attempt_listing_path).read_text(encoding="utf-8"))
-              repo, run_id = attribution_repo()
-              try:
-                  proc = subprocess.run(
-                      [
-                          "gh", "api",
-                          f"repos/{repo}/actions/runs/{run_id}/attempts/{current}",
-                      ],
-                      check=False, capture_output=True, text=True, timeout=30,
-                  )
-              except subprocess.TimeoutExpired:
-                  raise SystemExit("Resolve v2 ledger artifacts 超时：current-attempt metadata API 调用超过 30 秒")
-              if proc.returncode != 0:
-                  raise SystemExit("Jobs API call failed while attributing a missing current-attempt terminal")
-              return json.loads(proc.stdout)
-
-          def parse_utc_datetime(value):
-              if not isinstance(value, str) or not value:
-                  return None
-              text = value[:-1] + "+00:00" if value.endswith("Z") else value
-              try:
-                  parsed = datetime.fromisoformat(text)
-              except ValueError:
-                  return None
-              if parsed.tzinfo is None:
-                  return None
-              return parsed
-
-          RUN_STARTED_AT_ERROR = (
-              "Cannot attribute missing current-attempt terminal: run_started_at is missing or unparseable"
-          )
-
-          def parse_run_started_at(payload):
-              if isinstance(payload, list):
-                  if len(payload) != 1 or not isinstance(payload[0], dict):
-                      raise SystemExit("current attempt listing has invalid JSON shape")
-                  payload = payload[0]
-              if not isinstance(payload, dict):
-                  raise SystemExit("current attempt listing has invalid JSON shape")
-              parsed = parse_utc_datetime(payload.get("run_started_at"))
-              if parsed is None:
-                  raise SystemExit(RUN_STARTED_AT_ERROR)
-              return parsed
-
-          if terminal_artifact is not None and terminal_artifact[0] != current:
-              payload = load_current_attempt_jobs()
-              attempt_started = parse_run_started_at(load_current_attempt_meta())
-              aggregator_ran = False
-              for job in jobs_pages(payload):
-                  if not isinstance(job, dict) or not is_gate_aggregator_job(job.get("name")):
-                      continue
-                  job_started = parse_utc_datetime(job.get("started_at"))
-                  if job_started is None:
-                      raise SystemExit(
-                          "Cannot attribute missing current-attempt terminal: aggregator job started_at is missing or unparseable"
-                      )
-                  # timezone-aware datetime compare; copied jobs keep the prior
-                  # attempt's started_at, which is earlier than this attempt.
-                  if job_started >= attempt_started:
-                      aggregator_ran = True
-                      break
-              if aggregator_ran:
-                  raise SystemExit(
-                      "Aggregator ran on this attempt but did not produce a terminal artifact"
-                  )
-
           with open(output_path, "a", encoding="utf-8") as output:
               output.write(f"input_artifact_id={input_artifact[1] if input_artifact else ''}\n")
               output.write(f"input_source_attempt={input_artifact[0] if input_artifact else ''}\n")
               output.write(f"input_short_circuited={'true' if quality_input_optional and input_artifact is None else 'false'}\n")
-              output.write(f"terminal_artifact_id={terminal_artifact[1] if terminal_artifact else ''}\n")
-              output.write(f"terminal_source_attempt={terminal_artifact[0] if terminal_artifact else ''}\n")
               output.write(f"review_expected={expected_text}\n")
           PY
 
@@ -3491,24 +3320,59 @@ jobs:
           [ "$actual" = "$AUDIT_BYTES_DECLARED" ] || fail_loud "primary audit output truncated (declared=$AUDIT_BYTES_DECLARED actual=$actual)"
           mv "$tmp" "$AUDIT_DIR/$AUDIT_FILENAME"
 
-      # gate-silo-region: bookkeeping
-      - name: Download gate terminal envelope for ledger
-        id: download-gate-terminal-for-ledger
-        # Ledger-side input copy of the terminal envelope; step-level
-        # `continue-on-error: true` keeps this bookkeeping check green on Silo
-        # failure, while the existing input condition controls whether it runs.
-        if: always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''
+      - name: Read gate terminal from gate job output
+        id: read-gate-terminal-for-ledger
+        if: always()
         continue-on-error: true
         env:
-          ARTIFACT_PREFIX: ${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id }}
-          DEST: ${{ runner.temp }}/gate-terminal
+          TERMINAL_B64: ${{ needs.gate.outputs.terminal_json_gz_b64 }}
+          REVIEW_EXPECTED: ${{ steps.resolve-ledger-artifacts.outputs.review_expected }}
+          TERMINAL_PATH: ${{ runner.temp }}/gate-terminal/gate-terminal.json
+          REPOSITORY: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_ID: ${{ github.run_id }}
+          CURRENT_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          echo "::notice::step-start: Download gate terminal envelope for ledger"
+          echo "::notice::step-start: Read gate terminal from gate job output"
           set -euo pipefail
-          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || { echo "::error::SILO_ACCESS_KEY 未传入" >&2; exit 1; }
-          "$SILO_EXEC" get \
-            --prefix "$ARTIFACT_PREFIX" \
-            --dest "$DEST"
+          python3 - <<'PY'
+          import base64
+          import gzip
+          import json
+          import os
+          from pathlib import Path
+
+          encoded = os.environ["TERMINAL_B64"]
+          if not encoded:
+              if os.environ["REVIEW_EXPECTED"] != "false":
+                  raise SystemExit("::error::Required gate terminal job output missing")
+              print("::notice::No gate terminal job output; primary review was not expected")
+              raise SystemExit(0)
+          raw = gzip.decompress(base64.b64decode(encoded, validate=True))
+          record = json.loads(raw)
+          identity = {
+              "schema_version": 1, "kind": "gate_terminal", "repository": os.environ["REPOSITORY"],
+              "repository_id": int(os.environ["REPO_ID"]), "pr_number": int(os.environ["PR_NUMBER"]),
+              "head_sha": os.environ["HEAD_SHA"], "run_id": int(os.environ["RUN_ID"]),
+          }
+          if not isinstance(record, dict) or any(
+              type(record.get(key)) is not type(value) or record[key] != value
+              for key, value in identity.items()
+          ):
+              raise SystemExit("::error::Gate terminal job output does not match this run identity")
+          attempt = record.get("run_attempt")
+          # A partial rerun may inherit the gate job output from an earlier attempt of this run.
+          if type(attempt) is not int or not 1 <= attempt <= int(os.environ["CURRENT_ATTEMPT"]):
+              raise SystemExit("::error::Gate terminal job output has an invalid source attempt")
+          target = Path(os.environ["TERMINAL_PATH"])
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_bytes(raw)
+          name = f"gate-terminal-v1-{identity['repository_id']}-{identity['head_sha']}-{identity['run_id']}-{attempt}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"terminal_artifact_name={name}\n")
+          PY
 
       - name: Materialize current preflight ledger input
         if: always()
@@ -3524,8 +3388,7 @@ jobs:
           success() &&
           steps.resolve-ledger-artifacts.outcome == 'success' &&
           steps.read-primary-audit-for-ledger.outcome == 'success' &&
-          (steps.download-gate-terminal-for-ledger.outcome == 'skipped' ||
-          steps.download-gate-terminal-for-ledger.outcome == 'success')
+          steps.read-gate-terminal-for-ledger.outcome == 'success'
         run: 'echo "::notice::step-start: Build v2 review effectiveness ledger"'
 
       - name: Build v2 review effectiveness ledger
@@ -3534,15 +3397,14 @@ jobs:
           success() &&
           steps.resolve-ledger-artifacts.outcome == 'success' &&
           steps.read-primary-audit-for-ledger.outcome == 'success' &&
-          (steps.download-gate-terminal-for-ledger.outcome == 'skipped' ||
-          steps.download-gate-terminal-for-ledger.outcome == 'success')
+          steps.read-gate-terminal-for-ledger.outcome == 'success'
         timeout-minutes: 1
         uses: ./_gate-aggregator-src/.github/actions/review-ledger
         with:
           audit-path: ${{ runner.temp }}/primary-audit/primary-review-audit.json
           preflight-path: ${{ runner.temp }}/current-preflight.json
           install-path: ${{ runner.temp }}/review-ledger-input/install-result.json
-          terminal-path: ${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != '' && format('{0}/gate-terminal/gate-terminal.json', runner.temp) || '' }}
+          terminal-path: ${{ steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name != '' && format('{0}/gate-terminal/gate-terminal.json', runner.temp) || '' }}
           record-output: ${{ runner.temp }}/review-ledger/review-record-v1.json
           codex-expected: ${{ github.event.pull_request.draft != true && github.event.pull_request.head.repo.full_name == github.repository && inputs.runner == 'self' && needs.classify_pr_paths.outputs.review_expected != 'false' && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"' }}
           codex-waived: false
@@ -3719,17 +3581,20 @@ jobs:
 
       # gate-silo-region: bookkeeping
       - name: Archive gate terminal envelope permanently
-        if: always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''
+        if: always() && (steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name != '' || needs.gate.outputs.terminal_key != '')
         continue-on-error: true
         env:
-          ARTIFACT_PREFIX: ${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id }}
+          ARTIFACT_NAME: ${{ steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name || needs.gate.outputs.terminal_key }}
           REPO_ID: ${{ github.repository_id }}
           TERMINAL_PATH: ${{ runner.temp }}/gate-terminal/gate-terminal.json
           ARCHIVE_READBACK_PATH: ${{ runner.temp }}/review-ledger/gate-terminal-archive-readback.json
         run: |
           echo "::notice::step-start: Archive gate terminal envelope permanently"
           set -euo pipefail
-          ARTIFACT_NAME="${ARTIFACT_PREFIX##*/}"
+          if [ ! -s "$TERMINAL_PATH" ]; then
+            echo "::warning::GATE-ARCHIVE-DEFERRED kind=gate-terminal-archive key=archive/$REPO_ID/$ARTIFACT_NAME/gate-terminal.json reason=source_file_missing"
+            exit 1
+          fi
           if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then
             echo "SILO_ACCESS_KEY 未传入 — 记账降级为补传登记" >&2
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=gate-terminal-archive key=archive/$REPO_ID/$ARTIFACT_NAME/gate-terminal.json reason=missing_credentials"
@@ -3874,7 +3739,6 @@ jobs:
             scripts/silo_exec.sh
             scripts/scrub_outbound.py
             scripts/reply_arbiter_enforce.py
-            .github/actions/gate-aggregator
           GATE_GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -3904,62 +3768,6 @@ jobs:
           python3 _gate-silo-src/scripts/reply_arbiter_enforce.py preflight \
             --audit "$AUDIT_PATH" --head "$CHECKOUT_HEAD" --out "$PREFLIGHT_OUT"
           while IFS= read -r pair; do echo "$pair" >> "$GITHUB_OUTPUT"; done < "$PREFLIGHT_OUT"
-
-      - name: Resolve prior eligible primary rounds
-        # --prior-rounds 是不含本轮的合格主审轮数，与 followup_round 同一计数单位：
-        # 终态历史里 _eligible_primary_round 为真的行按 run id 去重。历史不可用或解析
-        # 失败时显式降级为 0 并在 stderr 打 GATE-ARBITER-PRIOR-ROUNDS-DEGRADED，从不写死
-        # 常量。降级输出仍是 0，本步不失败，后续模型腿照常跑。
-        id: enforce_prior_rounds
-        if: steps.enforce_preflight.outputs.status == 'ok'
-        env:
-          REPOSITORY: ${{ github.repository }}
-          REPOSITORY_ID: ${{ github.repository_id }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          RUN_ID: ${{ github.run_id }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set +e
-          prior_rounds=$(python3 - "$REPOSITORY" "$REPOSITORY_ID" "$PR_NUMBER" "$RUN_ID" <<'PY'
-          import contextlib
-          import importlib.util
-          import sys
-          from pathlib import Path
-
-          module_path = Path("_gate-silo-src/.github/actions/gate-aggregator/aggregate.py")
-          spec = importlib.util.spec_from_file_location("gate_arbiter_prior_rounds_aggregate", module_path)
-          module = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(module)
-          repository, repository_id, pr_number, run_id = sys.argv[1:5]
-          # The history loader annotates its own degradation on stdout; this
-          # step's stdout is the round count, so those lines go to stderr.
-          with contextlib.redirect_stdout(sys.stderr):
-              status, _prior_ids, history = module._load_pr_convergence_history(
-              repository=repository, repository_id=int(repository_id),
-              pr_number=int(pr_number), current_run_id=int(run_id),
-          )
-          if status != "available":
-              raise SystemExit("history_unavailable")
-          run_ids = {
-              row["run_id"] for row in history.rows
-              if row.get("_eligible_primary_round") is True and row.get("run_id") != int(run_id)
-          }
-          if any(type(item) is not int or item <= 0 for item in run_ids):
-              raise SystemExit("prior_run_ids_invalid")
-          print(len(run_ids))
-          PY
-          )
-          rc=$?
-          set -e
-          case "$prior_rounds" in
-            ''|*[!0-9]*) rc=1 ;;
-          esac
-          if [ "$rc" -ne 0 ]; then
-            printf 'GATE-ARBITER-PRIOR-ROUNDS-DEGRADED: source=pr-convergence-history detail=%s\n' \
-              "${prior_rounds:-history_unavailable}" >&2
-            prior_rounds=0
-          fi
-          echo "prior_rounds=$prior_rounds" >> "$GITHUB_OUTPUT"
 
       - name: Materialize review scope commits
         # 与 primary 同一口径：入口的 resolve_review_diff_scope 需要本地可解析
@@ -4051,7 +3859,6 @@ jobs:
           REVIEW_RUN_MODE: PAYLOAD_ONLY
           GATE_TIER: ${{ inputs.tier }}
           REVIEW_GATE_TIMEOUT_S: "900"
-          PRIOR_ROUNDS: ${{ steps.enforce_prior_rounds.outputs.prior_rounds }}
           REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
@@ -4083,7 +3890,7 @@ jobs:
             python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-arbiter" \
               --primary-audit "$AUDIT_PATH" \
               --author-replies "$REPLIES_OUT" \
-              --out "$ARBITER_OUT" --prior-rounds "$PRIOR_ROUNDS" \
+              --out "$ARBITER_OUT" --prior-rounds 0 \
               >"$ARBITER_STDERR" 2>&1
             arb_rc=$?
           else
@@ -4091,7 +3898,7 @@ jobs:
             if [ "$agent_status" = "error" ]; then author_source=fetch_failed; fi
             python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-arbiter" \
               --primary-audit "$AUDIT_PATH" \
-              --out "$ARBITER_OUT" --prior-rounds "$PRIOR_ROUNDS" \
+              --out "$ARBITER_OUT" --prior-rounds 0 \
               >"$ARBITER_STDERR" 2>&1
             arb_rc=$?
           fi

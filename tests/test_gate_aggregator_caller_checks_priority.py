@@ -45,9 +45,9 @@ def test_failed_caller_checks_do_not_mask_unavailable_preflight():
 @pytest.mark.parametrize("primary_result,expected", [
     ("cancelled", ("review_unavailable", "primary_cancelled", "unavailable")),
     ("success", ("integration_error", "audit_missing", "unavailable")),
-    ("failure", ("code_fail", "primary_findings", "fail")),
+    ("failure", ("ci_failure", "quality_failure", "fail")),
 ], ids=["cancelled-review", "missing-audit", "blocking-findings"])
-def test_failed_caller_checks_do_not_mask_primary_failure(primary_result, expected):
+def test_failed_caller_checks_rank_below_integration_but_above_findings(primary_result, expected):
     audit = _valid_primary_record(verdict="fail") if primary_result == "failure" else None
     outcome = AGG.evaluate(**_base_kwargs(
         quality_result="success", caller_checks="failed", primary_result=primary_result, audit=audit,
@@ -121,12 +121,7 @@ def _resolved_primary(resolver):
 @pytest.mark.parametrize("caller_checks", ["passed", "failed"])
 @pytest.mark.parametrize("resolver", ["disposition", "release"])
 def test_resolved_primary_stays_closed_when_preflight_unavailable(caller_checks, resolver):
-    """Clearing findings must not publish pass while size measurement failed.
-
-    Goes red if the terminal recheck is removed or limited to
-    caller_checks=failed: the passed cases then return ok=True and
-    gate_result=pass.
-    """
+    """Clearing findings must not publish pass while size measurement failed."""
     audit, scope, extra = _resolved_primary(resolver)
     outcome = AGG.evaluate(**_base_kwargs(
         quality_result="success", caller_checks=caller_checks, primary_result="failure",
@@ -144,6 +139,37 @@ def test_resolved_primary_stays_closed_when_preflight_unavailable(caller_checks,
     assert any("caller_checks=failed" in problem for problem in outcome.problems) is (
         caller_checks == "failed"
     )
+
+
+@pytest.mark.parametrize("resolver", ["disposition", "release"])
+@pytest.mark.parametrize("preflight,expected", [
+    ("unavailable", ("review_unavailable", "preflight_infra", "unavailable")),
+    ("blocked", ("ci_failure", "preflight_failed", "fail")),
+    ("success", ("ci_failure", "quality_failure", "fail")),
+])
+def test_structured_preflight_and_caller_failure_keep_terminal_review_evidence(resolver, preflight, expected):
+    audit, scope, extra = _resolved_primary(resolver)
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="success", caller_checks="failed", primary_result="failure",
+        preflight_result=preflight, preflight_job_result="success",
+        preflight_reason="none" if preflight == "success" else "not_none",
+        audit=audit, scope=scope, audit_digest=_DIGEST_A, repository="zlxlabs/gate",
+        **extra,
+    ))
+    assert not outcome.ok
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == expected
+    assert outcome.disposition_audit.remaining_p1_ids == ()
+    terminal = AGG.build_terminal_envelope(
+        repository="zlxlabs/gate", identity=_base_kwargs()["identity"], quality_result="success",
+        primary_result="failure", review_expected=True, is_draft=False, runner="self", outcome=outcome,
+    )
+    assert terminal["audit"]["available"] is True
+    assert terminal["primary_verdict"] == "fail"
+    assert terminal["disposition_receipt_consumption"]["remaining_p1_ids"] == []
+    if resolver == "release":
+        assert terminal["arbiter_release"] == extra["arbiter_release"]
+    else:
+        assert terminal["disposition_receipt_consumption"]["consumed_count"] == 1
 
 
 @pytest.mark.parametrize("resolver", ["disposition", "release"])
