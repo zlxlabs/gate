@@ -2,16 +2,20 @@ import hashlib
 
 from test_gate_aggregator import (
     AGG,
+    CONV,
     IDENTITY,
     MODULE_PATH,
     Path,
     ROOT,
     _FakeResponse,
     _cli_args,
+    _false_positive_receipt,
     _panel_terminal_row,
+    _scope_for,
     _valid_primary_record,
+    _valid_scoped_primary_record,
+    _zip_receipt_bytes,
     ast,
-    io,
     json,
     os,
     patch,
@@ -21,7 +25,6 @@ from test_gate_aggregator import (
     sys,
     threading,
     urllib,
-    zipfile,
 )
 
 def test_status_panel_publisher_creates_once_then_patches(monkeypatch):
@@ -227,73 +230,9 @@ def test_non_fallback_http_error_is_reported_as_identity_failure(monkeypatch, st
     assert receipt["http_status"] == status
     assert receipt["error_category"] == ("server_error" if status == 500 else "http_error")
 
-def test_targeted_history_run_count_is_bounded(monkeypatch):
-    calls = []
-    monkeypatch.setattr(AGG, "_github_json", lambda **kwargs: calls.append(kwargs["url"]) or {"artifacts": []})
-
-    result = AGG._fetch_terminal_history(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        target_run_ids=list(range(1, AGG.MAX_TARGETED_HISTORY_RUNS + 7)),
-    )
-
-    assert len(calls) == AGG.MAX_TARGETED_HISTORY_RUNS
-    assert any("bounded_scan" in reason for reason in result.incomplete_reasons)
-
-def test_repo_wide_history_scan_stops_at_page_limit(monkeypatch):
-    calls = []
-
-    def fake_json(**kwargs):
-        calls.append(kwargs["url"])
-        return {"artifacts": [{"name": f"unrelated-{len(calls)}-{index}"} for index in range(100)]}
-
-    monkeypatch.setattr(AGG, "_github_json", fake_json)
-    result = AGG._fetch_terminal_history(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
-    )
-
-    assert len(calls) == AGG.MAX_REPO_WIDE_HISTORY_PAGES
-    assert calls[-1].endswith(f"page={AGG.MAX_REPO_WIDE_HISTORY_PAGES}")
-    assert any("bounded_scan" in reason for reason in result.incomplete_reasons)
-
-def test_fetch_terminal_history_consumes_a_persisted_terminal_artifact(monkeypatch, tmp_path):
-    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
-    monkeypatch.delenv("GH_TOKEN", raising=False)
-    audit_dir = tmp_path / "audit"
-    audit_dir.mkdir()
-    (audit_dir / "primary-review-audit.json").write_text(json.dumps(_valid_primary_record()))
-    terminal_path = tmp_path / "gate-terminal.json"
-    summary_path = tmp_path / "summary.md"
-    assert AGG.main(_cli_args(audit_dir, summary_path, terminal_path=str(terminal_path))) == 0
-    terminal_bytes = terminal_path.read_bytes()
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("gate-terminal.json", terminal_bytes)
-
-    monkeypatch.setattr(
-        AGG, "_github_json",
-        lambda **kwargs: {"artifacts": [{
-            "name": "gate-terminal-v1-123-" + "a" * 40 + "-999-1",
-            "expired": False,
-            "archive_download_url": "https://api.github.com/archive/1",
-        }]},
-    )
-    monkeypatch.setattr(AGG, "_download_terminal_zip", lambda **kwargs: archive.getvalue())
-    rows = AGG._fetch_terminal_history(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
-    )
-    assert rows.rows[0]["run_id"] == IDENTITY.run_id
-    assert rows.rows[0]["gate_result"] == "pass"
-
-def test_terminal_artifact_redirect_drops_auth_for_blob_download(monkeypatch):
-    record = {
-        "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
-        "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 1,
-        "head_sha": "a" * 40, "gate_result": "pass", "classification": "code_pass",
-        "reason_code": "primary_pass",
-    }
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("gate-terminal.json", json.dumps(record))
+def test_disposition_artifact_redirect_drops_auth_for_blob_download(monkeypatch):
+    receipt = _false_positive_receipt(_scope_for(_valid_scoped_primary_record()))
+    archive = _zip_receipt_bytes({**receipt.as_dict(), "kind": CONV.DISPOSITION_RECEIPT_KIND})
     archive_url = "https://api.github.com/repos/zlxlabs/gate/actions/artifacts/9/zip"
     blob_url = "https://blob.example.test/signed-artifact.zip?sig=secret"
     calls = []
@@ -308,7 +247,7 @@ def test_terminal_artifact_redirect_drops_auth_for_blob_download(monkeypatch):
                 )
             assert request.full_url == blob_url
             assert "Authorization" not in headers
-            return _FakeResponse(archive.getvalue())
+            return _FakeResponse(archive)
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: RedirectStub())
     monkeypatch.setattr(
@@ -320,16 +259,17 @@ def test_terminal_artifact_redirect_drops_auth_for_blob_download(monkeypatch):
     monkeypatch.setattr(
         AGG, "_github_json",
         lambda **kwargs: {"artifacts": [{
-            "name": "gate-terminal-v1-123-valid", "expired": False,
+            "name": CONV.disposition_receipt_artifact_name(receipt), "expired": False,
             "archive_download_url": archive_url,
         }]},
     )
 
-    result = AGG._fetch_terminal_history(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
+    result = AGG._fetch_github_disposition_receipts(
+        token="tok", repository="zlxlabs/gate", repository_id=IDENTITY.repository_id, pr_number=IDENTITY.pr,
     )
 
-    assert [row["run_id"] for row in result.rows] == [9]
+    assert result.complete
+    assert result.receipts == (receipt,)
     assert [call[0] for call in calls] == [archive_url, blob_url]
     assert calls[0][1]["Authorization"] == "Bearer tok"
     assert "Authorization" not in calls[1][1]

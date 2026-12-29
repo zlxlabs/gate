@@ -152,11 +152,12 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
         "--quality-result", "success", "--primary-result", "success", "--runner", "self",
         "--is-draft", "false", "--is-fork", "false", "--classify-review-expected", "true",
         "--review-expected", "true", "--repository-id", "12", "--repository", "owner/repo",
-        "--head-sha", "a" * 40, "--run-id", "8", "--run-attempt", "1", "--pr-number", "7",
+        "--head-sha", "a" * 40, "--run-id", "8", "--run-attempt", "2", "--pr-number", "7",
         "--pr-author-json", '"fixture"', "--audit-dir", str(audit_dir),
     ])
     assert result in (0, 1)
-    assert history_calls == [{"repository": "owner/repo", "repository_id": 12, "pr_number": 7, "current_run_id": 8}]
+    assert history_calls == [{"repository": "owner/repo", "repository_id": 12, "pr_number": 7,
+                              "current_run_id": 8, "current_run_attempt": 2}]
     assert receipt_calls == [{"token": "fixture-token", "repository": "owner/repo", "repository_id": 12, "pr_number": 7}]
 
 
@@ -164,9 +165,7 @@ def test_card3_modules_form_downward_acyclic_dag_and_pure_modules_do_not_import_
     names = PURE | CARD3
     all_dependencies = {name: _all_module_dependencies(name) for name in names}
     assert all_dependencies["gate_io.py"] == {"aggregate_models.py", "convergence.py"}
-    assert all_dependencies["terminal_history.py"] == {
-        "aggregate_models.py", "decision.py", "convergence.py", "gate_action.py", "gate_io.py",
-    }
+    assert all_dependencies["terminal_history.py"] == {"aggregate_models.py"}
     assert all_dependencies["previous_context.py"] == {
         "aggregate_models.py", "finding_relations.py", "convergence.py", "gate_io.py",
         "terminal_history.py", "carry_findings.py", "neighbor_evidence.py", "decision.py",
@@ -177,9 +176,7 @@ def test_card3_modules_form_downward_acyclic_dag_and_pure_modules_do_not_import_
     assert edges["finding_relations.py"] == {"aggregate_models.py"}
     assert edges["decision.py"] == {"aggregate_models.py", "disposition_projection.py"}
     assert edges["gate_io.py"] == {"aggregate_models.py"}
-    assert edges["terminal_history.py"] == {
-        "aggregate_models.py", "decision.py", "gate_io.py",
-    }
+    assert edges["terminal_history.py"] == {"aggregate_models.py"}
     assert edges["previous_context.py"] == {
         "aggregate_models.py", "finding_relations.py", "gate_io.py", "terminal_history.py", "decision.py",
     }
@@ -253,7 +250,7 @@ history_calls, receipt_calls = [], []
 aggregate._load_pr_convergence_history = lambda **kwargs: (history_calls.append(kwargs) or ("available", (), aggregate.HistoryLoad()))
 aggregate._fetch_disposition_receipts = lambda **kwargs: (receipt_calls.append(kwargs) or aggregate.DispositionScan())
 aggregate.main(["--quality-result","success","--primary-result","success","--runner","self","--is-draft","false","--is-fork","false","--classify-review-expected","true","--review-expected","true","--repository-id","12","--repository","owner/repo","--head-sha","a"*40,"--run-id","8","--run-attempt","1","--pr-number","7","--pr-author-json",'"fixture"',"--audit-dir",str(audit_dir)])
-assert history_calls == [{"repository":"owner/repo","repository_id":12,"pr_number":7,"current_run_id":8}]
+assert history_calls == [{"repository":"owner/repo","repository_id":12,"pr_number":7,"current_run_id":8,"current_run_attempt":1}]
 assert receipt_calls == [{"token":"fixture-token","repository":"owner/repo","repository_id":12,"pr_number":7}]
 '''
     completed = subprocess.run(

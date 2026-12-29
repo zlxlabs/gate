@@ -690,7 +690,7 @@ def test_mixed_legacy_and_new_terminal_history_prefers_explicit_eligibility(monk
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     targeted_ids = [record["run_id"] for record in fixture["terminal_envelopes"]] + [new_terminal["run_id"]]
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: targeted_ids)
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: kwargs["run_attempts"].update({run_id: 1 for run_id in targeted_ids}) or targeted_ids)
 
     def fake_silo_cli(argv, timeout_s):
         if argv[0] == "list":
@@ -724,12 +724,6 @@ def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_does_not_reload(
     monkeypatch.setattr(
         AGG, "load_previous_round_findings",
         lambda **kwargs: {"available": False, "detail": "fixture", "findings": []},
-    )
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(
-            incomplete_reasons=["no terminal artifact matched gate-terminal-v1-123-"],
-        ),
     )
     terminal_prefix_calls = []
 

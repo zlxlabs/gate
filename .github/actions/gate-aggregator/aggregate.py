@@ -100,7 +100,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -111,7 +110,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -207,7 +205,6 @@ from gate_aggregate_models import (  # noqa: E402
     FINDING_SUMMARY_MAX_TITLE_CHARS, FINDING_SUMMARY_UNAVAILABLE,
     GATE_RESULT_DOMAIN, GITHUB_API_TIMEOUT_SECONDS,
     HISTORY_RECONSTRUCTION_BUDGET_ENV, IDENTITY_QUINTUPLE,
-    MAX_REPO_WIDE_HISTORY_PAGES, MAX_TARGETED_HISTORY_RUNS,
     PANEL_BUCKET_BY_GATE_RESULT, PANEL_DELIVERY_KIND, PANEL_DELIVERY_SCHEMA_VERSION,
     PANEL_HISTORY_ROW_SCHEMA_VERSION, PANEL_MARKER, PREFLIGHT_RESULT_DOMAIN,
     PRIMARY_BUDGET_EXHAUSTED_EXIT_CODE, PRIMARY_BUDGET_EXHAUSTED_REASON,
@@ -313,33 +310,14 @@ def _gate_io_ports() -> SimpleNamespace:
 def _terminal_history_ports() -> SimpleNamespace:
     return SimpleNamespace(
         _terminal_row=_terminal_row,
-        _compute_pr_primary_convergence=_compute_pr_primary_convergence,
-        _read_terminal_zip=_read_terminal_zip,
-        _consume_terminal_artifact=_consume_terminal_artifact,
-        _fetch_github_terminal_history=_fetch_github_terminal_history,
         _terminal_artifact_run_id=_terminal_artifact_run_id,
         _silo_artifact_name=_silo_artifact_name,
         _consume_silo_terminal_json=_consume_silo_terminal_json,
         _fetch_silo_terminal_history=_fetch_silo_terminal_history,
         _pr_target_run_ids=_pr_target_run_ids,
-        _load_pr_convergence_history=_load_pr_convergence_history,
-        _merge_history_loads=_merge_history_loads,
-        _fetch_terminal_history=_fetch_terminal_history,
-        _download_terminal_zip=_download_terminal_zip,
         _github_json=_github_json,
-        _github_identity=_github_identity,
-        _fetch_panel_comments=_fetch_panel_comments,
-        _post_issue_comment=_post_issue_comment,
-        _patch_issue_comment=_patch_issue_comment,
-        _delete_issue_comment=_delete_issue_comment,
-        _read_audit_file=_read_audit_file,
-        _read_disposition_zip=_read_disposition_zip,
-        _fetch_github_disposition_receipts=_fetch_github_disposition_receipts,
         _silo_configured=_silo_configured,
         _silo_cli=_silo_cli,
-        _silo_objects_under=_silo_objects_under,
-        _fetch_silo_disposition_receipts=_fetch_silo_disposition_receipts,
-        _fetch_disposition_receipts=_fetch_disposition_receipts,
         _FINDING_RELATIONS=_FINDING_RELATIONS,
     )
 
@@ -492,24 +470,6 @@ def _compute_pr_primary_convergence(
     return _TERMINAL_HISTORY._compute_pr_primary_convergence(history=history, identity=identity, primary_result=primary_result, outcome=outcome, _ports=_terminal_history_ports())
 
 
-def _read_terminal_zip(raw: bytes) -> dict[str, Any]:
-    return _TERMINAL_HISTORY._read_terminal_zip(raw=raw, _ports=_terminal_history_ports())
-
-
-def _consume_terminal_artifact(
-    result: HistoryLoad, *, artifact: dict[str, Any], token: str, repository: str,
-    repository_id: int, pr_number: int,
-) -> bool:
-    return _TERMINAL_HISTORY._consume_terminal_artifact(result=result, artifact=artifact, token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_terminal_history_ports())
-
-
-def _fetch_github_terminal_history(
-    *, token: str, repository: str, repository_id: int, pr_number: int,
-    target_run_ids: Optional[list[int]] = None,
-) -> HistoryLoad:
-    return _TERMINAL_HISTORY._fetch_github_terminal_history(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, target_run_ids=target_run_ids, _ports=_terminal_history_ports())
-
-
 def _read_disposition_zip(raw: bytes) -> dict[str, Any]:
     return _GATE_IO._read_disposition_zip(raw=raw, _ports=_gate_io_ports())
 
@@ -560,29 +520,21 @@ def _fetch_silo_terminal_history(
     return _TERMINAL_HISTORY._fetch_silo_terminal_history(repository=repository, repository_id=repository_id, pr_number=pr_number, target_run_ids=target_run_ids, _ports=_terminal_history_ports())
 
 
-def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_run_id: int | None) -> Optional[list[int]]:
-    return _TERMINAL_HISTORY._pr_target_run_ids(token=token, repository=repository, pr_number=pr_number, current_run_id=current_run_id, _ports=_terminal_history_ports())
+def _pr_target_run_ids(
+    *, token: str, repository: str, pr_number: int, current_run_id: int | None,
+    run_attempts: Optional[dict[int, int]] = None,
+) -> Optional[list[int]]:
+    return _TERMINAL_HISTORY._pr_target_run_ids(token=token, repository=repository, pr_number=pr_number, current_run_id=current_run_id, run_attempts=run_attempts, _ports=_terminal_history_ports())
 
 
 def _load_pr_convergence_history(
     *, repository: str, repository_id: int, pr_number: int, current_run_id: int | None = None,
+    current_run_attempt: int | None = None,
 ) -> tuple[str, tuple[int, ...], HistoryLoad]:
     return _TERMINAL_HISTORY._load_pr_convergence_history(
         repository=repository, repository_id=repository_id, pr_number=pr_number,
-        current_run_id=current_run_id, _ports=_terminal_history_ports(),
+        current_run_id=current_run_id, current_run_attempt=current_run_attempt, _ports=_terminal_history_ports(),
     )
-
-
-def _merge_history_loads(github: HistoryLoad, silo: HistoryLoad) -> HistoryLoad:
-    return _TERMINAL_HISTORY._merge_history_loads(github=github, silo=silo, _ports=_terminal_history_ports())
-
-
-def _fetch_terminal_history(
-    *, token: str, repository: str, repository_id: int, pr_number: int,
-    target_run_ids: Optional[list[int]] = None,
-    silo_history: Optional[HistoryLoad] = None,
-) -> HistoryLoad:
-    return _TERMINAL_HISTORY._fetch_terminal_history(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, target_run_ids=target_run_ids, silo_history=silo_history, _ports=_terminal_history_ports())
 
 
 def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int) -> DispositionScan:
@@ -877,6 +829,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
             repository_id=identity.repository_id,
             pr_number=identity.pr,
             current_run_id=identity.run_id,
+            current_run_attempt=args.run_attempt,
         )
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token and scope is not None and not (is_draft and args.primary_result == "skipped"):

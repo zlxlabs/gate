@@ -834,7 +834,6 @@ from test_gate_aggregator_caller_checks import (
     _zip_receipt_bytes,
     _terminal_for,
     _canary_terminal_bytes,
-    _canary_terminal_zip,
     _primary_convergence_row,
     _primary_convergence_history,
     _run_pr_convergence_cli,

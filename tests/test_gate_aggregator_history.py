@@ -4,21 +4,17 @@ from test_gate_aggregator import (
     CONV,
     IDENTITY,
     Path,
-    _CANARY_ATTEMPT,
     _CANARY_REPO_ID,
     _CANARY_RUN_ID,
     _CANARY_TERMINAL_KEY,
-    _CANARY_TERMINAL_NAME,
     _DIGEST_A,
     _DIGEST_B,
     _TERMINAL_GOLDEN,
     _base_kwargs,
     _canary_terminal_bytes,
-    _canary_terminal_zip,
     _evaluate_failing_primary,
     _failing_scoped_audit,
     _false_positive_receipt,
-    _install_dual_read,
     _real_convergence_history_silo_objects,
     _relation_audit,
     _resolved_line,
@@ -26,11 +22,9 @@ from test_gate_aggregator import (
     _terminal_for,
     _valid_primary_record,
     _valid_scoped_primary_record,
-    io,
     json,
     pytest,
     subprocess,
-    zipfile,
 )
 
 PR9771_FIXTURE = (Path(__file__).resolve().parent / "fixtures" / "convergence_history"
@@ -174,7 +168,7 @@ def test_contaminated_fail_shadow_does_not_count_as_review_round():
     assert row["_eligible_primary_round"] is False
 
 
-def test_history_loader_skips_other_pr_and_bad_records_individually(monkeypatch):
+def test_history_loader_skips_other_pr_and_bad_records_individually():
     valid = {
         "schema_version": 1, "kind": "gate_terminal", "repository": "zlxlabs/gate",
         "repository_id": 123, "pr_number": 42, "run_id": 9, "run_attempt": 1,
@@ -183,33 +177,15 @@ def test_history_loader_skips_other_pr_and_bad_records_individually(monkeypatch)
     }
     other_pr = dict(valid, pr_number=77, run_id=8)
     bad_schema = dict(valid, schema_version=True, run_id=7)
-    archives = {
-        "valid": valid,
-        "other": other_pr,
-        "bad": bad_schema,
-    }
-    zipped = {}
-    for name, record in archives.items():
-        archive = io.BytesIO()
-        with zipfile.ZipFile(archive, "w") as bundle:
-            bundle.writestr("gate-terminal.json", json.dumps(record))
-        zipped[name] = archive.getvalue()
-    monkeypatch.setattr(
-        AGG, "_github_json",
-        lambda **kwargs: {"artifacts": [
-            {"name": "gate-terminal-v1-123-valid", "expired": False, "archive_download_url": "valid"},
-            {"name": "gate-terminal-v1-123-other", "expired": False, "archive_download_url": "other"},
-            {"name": "gate-terminal-v1-123-bad", "expired": False, "archive_download_url": "bad"},
-            {"name": "gate-terminal-v1-123-expired", "expired": True, "archive_download_url": "expired"},
-        ]},
-    )
-    monkeypatch.setattr(AGG, "_download_terminal_zip", lambda **kwargs: zipped[kwargs["url"]])
-    result = AGG._fetch_terminal_history(token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42)
+    result = AGG.HistoryLoad()
+    for name, record in (("valid", valid), ("other", other_pr), ("bad", bad_schema)):
+        AGG._consume_silo_terminal_json(
+            result, name=name, raw=json.dumps(record).encode(),
+            repository="zlxlabs/gate", repository_id=123, pr_number=42,
+        )
     assert [row["run_id"] for row in result.rows] == [9]
-    assert {entry["name"] for entry in result.skipped_records} == {
-        "gate-terminal-v1-123-other", "gate-terminal-v1-123-bad", "gate-terminal-v1-123-expired",
-    }
-    assert any("expired" in reason for reason in result.incomplete_reasons)
+    assert [entry["name"] for entry in result.skipped_records] == ["other", "bad"]
+    assert result.incomplete_reasons == ["silo object bad: ValueError: gate terminal artifact has an unsupported schema"]
 def test_cross_head_shadow_cap_records_arbitration_without_changing_gate_result():
     audit = _valid_scoped_primary_record(
         verdict="fail",
@@ -358,7 +334,7 @@ def test_convergence_history_without_silo_configuration_is_greppable(monkeypatch
 def test_convergence_history_silo_failure_is_greppable_and_unavailable(monkeypatch, capsys, error):
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [501])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(501))
 
     def fail_listing(**kwargs):
         raise error
@@ -370,29 +346,30 @@ def test_convergence_history_silo_failure_is_greppable_and_unavailable(monkeypat
     assert (status, run_ids) == ("history_unavailable", ())
     assert history.incomplete_reasons == [f"Silo terminal history unavailable: {type(error).__name__}"]
     assert f"GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason={type(error).__name__}" in capsys.readouterr().out
-def test_convergence_history_empty_silo_but_github_has_prior_terminal_is_unavailable(monkeypatch, capsys):
-    prior = AGG._terminal_row(
-        json.loads(_canary_terminal_bytes()),
-        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
-    )
+def test_convergence_history_empty_silo_with_prior_producer_is_unavailable(monkeypatch, capsys):
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [_CANARY_RUN_ID])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(_CANARY_RUN_ID))
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(rows=[prior]),
-    )
+    calls = []
+
+    def run_metadata(*, token, url):
+        calls.append(url)
+        return {"id": _CANARY_RUN_ID, "event": "pull_request", "status": "completed",
+                "conclusion": "failure", "run_attempt": 1}
+
+    monkeypatch.setattr(AGG, "_github_json", run_metadata)
     status, run_ids, history = AGG._load_pr_convergence_history(
         repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
+    assert calls == [f"https://api.github.com/repos/zlxlabs/gate/actions/runs/{_CANARY_RUN_ID}"]
     assert (status, run_ids) == ("history_unavailable", ())
-    assert history.incomplete_reasons == ["Silo empty but GitHub has terminal history"]
-    assert "silo_empty_but_github_has_terminal_history" in capsys.readouterr().out
+    assert history.incomplete_reasons == [f"Silo terminal missing for run {_CANARY_RUN_ID} attempt 1"]
+    assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal" in capsys.readouterr().out
 def test_convergence_history_malformed_silo_terminal_is_unavailable(monkeypatch, capsys):
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [_CANARY_RUN_ID])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(_CANARY_RUN_ID))
 
     def fake_silo_cli(argv, timeout_s):
         if argv[0] == "list":
@@ -407,28 +384,339 @@ def test_convergence_history_malformed_silo_terminal_is_unavailable(monkeypatch,
     assert (status, run_ids) == ("history_unavailable", ())
     assert history.incomplete_reasons
     assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=incomplete_terminal_history" in capsys.readouterr().out
-def test_convergence_history_empty_first_run_is_available_zero(monkeypatch):
+@pytest.mark.parametrize("current_attempt", [None, 1])
+def test_convergence_history_empty_first_run_is_available_zero(monkeypatch, current_attempt):
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [501])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(501))
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(
-            incomplete_reasons=["no terminal artifact matched run 501"],
-        ),
-    )
     status, run_ids, history = AGG._load_pr_convergence_history(
         repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42, current_run_id=501,
+        current_run_attempt=current_attempt,
     )
     assert (status, run_ids, history.rows, history.incomplete_reasons) == ("available", (), [], [])
+
+
+@pytest.mark.parametrize(
+    "current_attempt,silo_attempts,draft_skipped,proved_attempt,expected_status",
+    [
+        (2, (), False, 1, "history_unavailable"),
+        (2, (1,), False, None, "available"),
+        (2, (), True, 1, "available"),
+        (3, (2,), False, 1, "history_unavailable"),
+        (3, (1,), False, 2, "history_unavailable"),
+    ],
+    ids=["missing-first", "silo-first", "draft-first", "later-row-hides-gap", "missing-second"],
+)
+def test_convergence_history_checks_prior_attempts_of_current_run(
+    monkeypatch, capsys, current_attempt, silo_attempts, draft_skipped, proved_attempt, expected_status,
+):
+    run_id = _CANARY_RUN_ID
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(run_id))
+    rows = [AGG._terminal_row(
+        json.loads(_canary_terminal_bytes(run_attempt=attempt)),
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+    ) for attempt in silo_attempts]
+    monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=rows))
+    requests = []
+
+    def github_json(*, token, url):
+        requests.append(url)
+        jobs = [{"name": name, "status": "completed", "run_id": run_id, "run_attempt": proved_attempt,
+                 "conclusion": "skipped" if draft_skipped or name != "gate / primary" else "success"}
+                for name in ("gate / gate (draft)", "gate / primary", "gate / quality")]
+        return {"total_count": len(jobs), "jobs": jobs}
+
+    monkeypatch.setattr(AGG, "_github_json", github_json)
+    status, run_ids, history = AGG._load_pr_convergence_history(
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+        current_run_id=run_id, current_run_attempt=current_attempt,
+    )
+    assert (status, run_ids, history.target_run_ids, history.rows) == (expected_status, (), (run_id,), rows)
+    run_url = f"https://api.github.com/repos/zlxlabs/gate/actions/runs/{run_id}"
+    assert requests == ([] if proved_attempt is None else [f"{run_url}/attempts/{proved_attempt}/jobs?per_page=100"])
+    if expected_status == "history_unavailable":
+        assert history.incomplete_reasons == [f"Silo terminal missing for run {run_id} attempt {proved_attempt}"]
+        assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal" in capsys.readouterr().out
+    else:
+        assert history.incomplete_reasons == []
+
+
+_ABSENT = object()
+_RUNS_URL = "https://api.github.com/repos/zlxlabs/gate/actions/runs?event=pull_request&branch=feature%2Fx&per_page=100"
+
+
+def _targeting(run_attempts):
+    """Stand-in for the run listing that reports each run's latest attempt."""
+    def target(**kwargs):
+        kwargs["run_attempts"].update(run_attempts)
+        return list(run_attempts)
+    return target
+
+
+def _targeted(*run_ids):
+    """Stand-in for a run listing where every targeted run is on attempt 1."""
+    def target(**kwargs):
+        kwargs["run_attempts"].update({run_id: 1 for run_id in run_ids})
+        return list(run_ids)
+    return target
+
+
+def _draft_proof(requests, *, draft, conclusion="success", detail_attempts=2):
+    """GitHub metadata for one run: `detail_attempts` on the run resource and
+    Jobs where `draft` (bool, or the set of attempts) names draft skips."""
+    skipped = set(draft) if isinstance(draft, (set, frozenset)) else set(range(1, detail_attempts + 1) if draft else ())
+
+    def github_json(*, token, url):
+        requests.append(url)
+        run_id = int(url.split("/actions/runs/")[1].split("/")[0])
+        if "/attempts/" not in url:
+            return {"id": run_id, "event": "pull_request", "status": "completed",
+                    "conclusion": conclusion, "run_attempt": detail_attempts}
+        attempt = int(url.split("/attempts/")[1].split("/")[0])
+        jobs = [{"name": name, "status": "completed", "run_id": run_id, "run_attempt": attempt,
+                 "conclusion": "skipped" if attempt in skipped or name != "gate / primary" else "success"}
+                for name in ("gate / gate (draft)", "gate / primary", "gate / quality")]
+        return {"total_count": len(jobs), "jobs": jobs}
+
+    return github_json
+
+
+def _silo_rows(silo_attempts):
+    return [AGG._terminal_row(
+        json.loads(_canary_terminal_bytes(run_id=run_id, run_attempt=attempt)),
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+    ) for run_id, attempt in silo_attempts]
+
+
+def _load_history(monkeypatch, *, run_attempts, silo_attempts, github_json, current_attempt=None):
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    if run_attempts is not None:
+        monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeting(run_attempts))
+    rows = _silo_rows(silo_attempts)
+    monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=rows))
+    requests = []
+    monkeypatch.setattr(AGG, "_github_json", github_json([]))
+    return AGG._load_pr_convergence_history(
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+        current_run_id=_CANARY_RUN_ID, current_run_attempt=current_attempt,
+    ), requests
+
+
+@pytest.mark.parametrize(
+    "run_attempts,silo_attempts,draft,current_attempt,expected_status,expected_reason",
+    [
+        ({_CANARY_RUN_ID: 2}, (), False, None, "history_unavailable", f"run {_CANARY_RUN_ID} attempt 1"),
+        ({_CANARY_RUN_ID: 2}, ((_CANARY_RUN_ID, 1),), False, None, "available", None),
+        ({_CANARY_RUN_ID: 2}, (), True, None, "available", None),
+        ({_CANARY_RUN_ID: 2, 502: 2}, ((_CANARY_RUN_ID, 1),), False, None, "history_unavailable", "run 502 attempt 1"),
+        ({_CANARY_RUN_ID: 2, 502: 2}, ((_CANARY_RUN_ID, 1), (502, 2)), False, None, "history_unavailable", "run 502 attempt 1"),
+        ({_CANARY_RUN_ID: 2, 502: 2}, ((_CANARY_RUN_ID, 1), (502, 1), (502, 2)), False, None, "available", None),
+        ({_CANARY_RUN_ID: 2, 502: 2}, ((_CANARY_RUN_ID, 1), (502, 2)), True, None, "available", None),
+        ({_CANARY_RUN_ID: 3}, ((_CANARY_RUN_ID, 1),), False, 2, "history_unavailable", f"run {_CANARY_RUN_ID} attempt 2"),
+    ],
+    ids=[
+        "current-rerun-without-attempt-arg", "current-rerun-attempt-one-in-silo", "current-rerun-draft-first",
+        "prior-run-without-silo-records", "prior-run-only-latest-in-silo", "all-attempts-in-silo",
+        "prior-gap-proven-draft", "listing-attempt-above-passed-attempt",
+    ],
+)
+def test_convergence_history_requires_every_attempt_reported_by_run_listing(
+    monkeypatch, capsys, run_attempts, silo_attempts, draft, current_attempt, expected_status, expected_reason,
+):
+    # The run listing reports each run's latest attempt. Every earlier attempt
+    # already executed, so each owes a Silo terminal or a draft-skip proof,
+    # whether or not the caller passed current_run_attempt.
+    (status, run_ids, history), _ = _load_history(
+        monkeypatch, run_attempts=run_attempts, silo_attempts=silo_attempts,
+        github_json=lambda requests: _draft_proof(requests, draft=draft), current_attempt=current_attempt,
+    )
+    targets = (_CANARY_RUN_ID,) + ((502,) if 502 in run_attempts else ())
+    prior = tuple(row["run_id"] for row in history.rows if row["run_id"] == 502) if expected_status == "available" else ()
+    assert (status, run_ids, history.target_run_ids, history.rows) == (expected_status, prior, targets, _silo_rows(silo_attempts))
+    if expected_status == "history_unavailable":
+        assert history.incomplete_reasons == [f"Silo terminal missing for {expected_reason}"]
+        assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal" in capsys.readouterr().out
+    else:
+        assert history.incomplete_reasons == []
+
+
+@pytest.mark.parametrize(
+    "conclusion,draft,listed_attempts,silo_attempts,expected_status,expected_reason",
+    [
+        ("success", True, 2, ((502, 2),), "available", None),
+        ("failure", True, 2, ((502, 2),), "available", None),
+        ("failure", False, 2, ((502, 2),), "history_unavailable", "run 502 attempt 1"),
+        ("success", {1}, 1, (), "history_unavailable", "run 502 attempt 1"),
+    ],
+    ids=[
+        "prior-gap-draft-run-success", "prior-gap-draft-run-failure",
+        "prior-gap-not-draft-run-failure", "no-silo-detail-reports-extra-attempt",
+    ],
+)
+def test_convergence_history_prior_run_proof_depends_on_silo_records(
+    monkeypatch, capsys, conclusion, draft, listed_attempts, silo_attempts, expected_status, expected_reason,
+):
+    # A prior run that already produced a Silo terminal only owes a draft
+    # proof for its missing attempts, whatever its overall conclusion. A run
+    # with no Silo record must prove every attempt, including one that only
+    # the run detail (not the listing) reports.
+    requests = []
+    (status, run_ids, history), _ = _load_history(
+        monkeypatch, run_attempts={_CANARY_RUN_ID: 1, 502: listed_attempts}, silo_attempts=silo_attempts,
+        github_json=lambda _: _draft_proof(requests, draft=draft, conclusion=conclusion),
+    )
+    assert status == expected_status
+    assert history.target_run_ids == (_CANARY_RUN_ID, 502)
+    if expected_status == "history_unavailable":
+        assert run_ids == ()
+        assert history.incomplete_reasons == [f"Silo terminal missing for {expected_reason}"]
+        assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal" in capsys.readouterr().out
+    else:
+        assert run_ids == (502,)
+        assert history.incomplete_reasons == []
+    assert history.rows == _silo_rows(silo_attempts)
+    prior_url = f"https://api.github.com/repos/zlxlabs/gate/actions/runs/502"
+    if silo_attempts:
+        # Only the gap is proven; the run resource is not consulted.
+        assert requests == [f"{prior_url}/attempts/1/jobs?per_page=100"]
+    else:
+        assert requests[0] == prior_url
+        assert f"{prior_url}/attempts/2/jobs?per_page=100" in requests
+
+
+def _listing(requests, runs):
+    """Real `_pr_target_run_ids` over a mocked PR + run listing."""
+    def github_json(*, token, url):
+        requests.append(url)
+        if url.endswith("/pulls/42"):
+            return {"head": {"ref": "feature/x"}, "base": {"repo": {"id": _CANARY_REPO_ID}}}
+        if url == _RUNS_URL:
+            return {"total_count": len(runs), "workflow_runs": runs}
+        assert "/attempts/" in url, f"unexpected request {url}"
+        run_id = int(url.split("/actions/runs/")[1].split("/")[0])
+        jobs = [{"name": name, "status": "completed", "run_id": run_id, "run_attempt": 1,
+                 "conclusion": "skipped" if name != "gate / primary" else "success"}
+                for name in ("gate / primary", "gate / quality")]
+        return {"total_count": len(jobs), "jobs": jobs}
+
+    return github_json
+
+
+
+
+@pytest.mark.parametrize(
+    "current_attempt,other_run,expected_status,expected_reason",
+    [
+        (2, None, "history_unavailable", f"Silo terminal missing for run {_CANARY_RUN_ID} attempt 1"),
+        (_ABSENT, None, "history_unavailable", "GitHub run targeting unavailable: ValueError"),
+        (2, {"id": 9, "workflow_id": 11, "run_attempt": "2"}, "history_unavailable",
+         f"Silo terminal missing for run {_CANARY_RUN_ID} attempt 1"),
+        (2, {"id": 9, "workflow_id": 11}, "history_unavailable", f"Silo terminal missing for run {_CANARY_RUN_ID} attempt 1"),
+        (1, {"id": 9, "workflow_id": 11, "run_attempt": True}, "available", None),
+    ],
+    ids=[
+        "rerun-without-attempt-argument", "current-run-missing-run_attempt",
+        "unrelated-run-malformed-run_attempt", "unrelated-run-missing-run_attempt",
+        "unrelated-run-bool-run_attempt-first-attempt",
+    ],
+)
+def test_convergence_history_run_listing_attempts_reach_loader(
+    monkeypatch, capsys, current_attempt, other_run, expected_status, expected_reason,
+):
+    # followup_round.py loads history without current_run_attempt; the real
+    # run listing is the only source that can reveal the rerun there. A
+    # missing run_attempt is never defaulted to 1 for the caller workflow,
+    # while runs of other workflows are ignored.
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
+    requests = []
+    monkeypatch.setattr(AGG, "_github_json", _listing(requests, [r for r in (
+        {"id": _CANARY_RUN_ID, "workflow_id": 10, **({} if current_attempt is _ABSENT else {"run_attempt": current_attempt})},
+        other_run,
+    ) if r is not None]))
+    monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
+    status, run_ids, history = AGG._load_pr_convergence_history(
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42, current_run_id=_CANARY_RUN_ID,
+        **({} if current_attempt is _ABSENT else {"current_run_attempt": current_attempt}),
+    )
+    assert (status, run_ids) == (expected_status, ())
+    assert history.incomplete_reasons == ([] if expected_reason is None else [expected_reason])
+    assert not any("/actions/runs/9" in url for url in requests)
+    if expected_status == "history_unavailable" and "attempt" in expected_reason:
+        assert requests[-1].endswith(f"/actions/runs/{_CANARY_RUN_ID}/attempts/1/jobs?per_page=100")
+    else:
+        assert requests == [f"https://api.github.com/repos/zlxlabs/gate/pulls/42", _RUNS_URL]
+
+
+@pytest.mark.parametrize("bad_attempt", [_ABSENT, None, 0, -1, True, "2", 1.0],
+                         ids=["absent", "null", "zero", "negative", "bool", "string", "float"])
+def test_pr_target_run_ids_rejects_invalid_run_attempt_of_target_workflow(bad_attempt):
+    with pytest.raises(ValueError, match="run_attempt"):
+        def fake_github_json(*, token, url):
+            if "/pulls/42" in url:
+                return {"head": {"ref": "main"}}
+            run = {"id": 7, "workflow_id": 10, **({} if bad_attempt is _ABSENT else {"run_attempt": bad_attempt})}
+            # The unrelated workflow (11) carries the same defect and is ignored.
+            return {"total_count": 2, "workflow_runs": [run, {**run, "id": 3, "workflow_id": 11}]}
+
+        original = AGG._github_json
+        AGG._github_json = fake_github_json
+        try:
+            AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=7)
+        finally:
+            AGG._github_json = original
+
+
+def test_pr_target_run_ids_conflicting_run_attempt_fails_closed():
+    def fake_github_json(*, token, url):
+        if "/pulls/42" in url:
+            return {"head": {"ref": "main"}}
+        return {"total_count": 3, "workflow_runs": [
+            {"id": 7, "workflow_id": 10, "run_attempt": 1}, {"id": 7, "workflow_id": 10, "run_attempt": 2},
+            {"id": 3, "workflow_id": 11, "run_attempt": 1}, {"id": 3, "workflow_id": 11, "run_attempt": 2},
+        ]}
+
+    original = AGG._github_json
+    AGG._github_json = fake_github_json
+    try:
+        with pytest.raises(ValueError, match="conflicting run_attempt"):
+            AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=7)
+    finally:
+        AGG._github_json = original
+
+
+def test_pr_target_run_ids_reports_latest_attempt_per_run():
+    def fake_github_json(*, token, url):
+        if "/pulls/42" in url:
+            return {"head": {"ref": "main"}}
+        return {"total_count": 4, "workflow_runs": [
+            {"id": 8, "workflow_id": 10, "run_attempt": 2}, {"id": 7, "workflow_id": 11, "run_attempt": 3},
+            {"id": 7, "workflow_id": 11, "run_attempt": 3}, {"id": 3, "workflow_id": 11, "run_attempt": 1},
+        ]}
+
+    original = AGG._github_json
+    AGG._github_json = fake_github_json
+    try:
+        run_attempts = {}
+        assert AGG._pr_target_run_ids(
+            token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=7, run_attempts=run_attempts,
+        ) == [7, 3]
+        assert run_attempts == {7: 3, 3: 1}
+    finally:
+        AGG._github_json = original
+
+
 def test_convergence_history_loader_excludes_current_run_from_prior_eligible(monkeypatch):
     # rerun-gate (attempt >= 2) reuses attempt 1's audit, and attempt 1 may
     # already have written its gate_terminal to Silo under the same run_id.
     # That row is the current run, not a prior round, so it must not enter
     # prior_eligible_run_ids (otherwise aggregate compares previous_run_id
     # against the current run itself and reports stale history). The row
-    # stays in history.rows for the shadow count / panel cache.
+    # stays in history.rows for the PR-wide convergence projection.
     rows = [
         {"run_id": 10, "run_attempt": 1, "_eligible_primary_round": True},
         {"run_id": 11, "run_attempt": 1, "_eligible_primary_round": True},
@@ -436,7 +724,7 @@ def test_convergence_history_loader_excludes_current_run_from_prior_eligible(mon
     ]
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [10, 11, 12])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(10, 11, 12))
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=list(rows)))
     status, run_ids, history = AGG._load_pr_convergence_history(
         repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42, current_run_id=11,
@@ -480,31 +768,31 @@ def test_history_loader_run_targeting_failure_is_greppable(monkeypatch, capsys):
     assert (status, run_ids) == ("history_unavailable", ())
     assert history.incomplete_reasons == ["GitHub run targeting unavailable: ValueError"]
     assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=ValueError" in capsys.readouterr().out
-def test_history_loader_silo_empty_with_no_targeted_runs_skips_github_fallback(monkeypatch):
+def test_history_loader_silo_empty_with_no_targeted_runs_needs_no_producer_proof(monkeypatch):
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [])
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
 
     def must_not_run(**kwargs):
-        raise AssertionError("fallback must not run without targeted runs")
+        pytest.fail("no metadata request is needed without a prior run")
 
-    monkeypatch.setattr(AGG, "_fetch_github_terminal_history", must_not_run)
+    monkeypatch.setattr(AGG, "_github_json", must_not_run)
     status, run_ids, history = AGG._load_pr_convergence_history(
         repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
     assert (status, run_ids, history.rows, history.incomplete_reasons) == ("available", (), [], [])
-def test_history_loader_budget_exhaustion_in_github_fallback_is_greppable(monkeypatch, capsys):
+def test_history_loader_budget_exhaustion_during_producer_proof_is_greppable(monkeypatch, capsys):
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [501])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(501))
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(
-            incomplete_reasons=["history budget exhausted during targeted scan"],
-        ),
-    )
+
+    def exhaust_budget(*, token, url):
+        assert url == "https://api.github.com/repos/zlxlabs/gate/actions/runs/501"
+        raise AGG._PublishBudgetExhausted("HISTORY_RECONSTRUCTION")
+
+    monkeypatch.setattr(AGG, "_github_json", exhaust_budget)
     status, run_ids, history = AGG._load_pr_convergence_history(
         repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
@@ -519,8 +807,8 @@ def test_pr_target_run_ids_narrows_to_pr_branch(monkeypatch):
         if "/pulls/42" in url:
             return {"head": {"ref": "feature/分支"}}
         return {"total_count": 3, "workflow_runs": [
-            {"id": 8, "workflow_id": 10}, {"id": 7, "workflow_id": 11},
-            {"id": 3, "workflow_id": 11}, {"id": 7, "workflow_id": 11},
+            {"id": 8, "workflow_id": 10, "run_attempt": 1}, {"id": 7, "workflow_id": 11, "run_attempt": 1},
+            {"id": 3, "workflow_id": 11, "run_attempt": 1}, {"id": 7, "workflow_id": 11, "run_attempt": 1},
         ]}
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
@@ -537,7 +825,7 @@ def test_pr_target_run_ids_returns_none_when_more_runs_than_one_page(monkeypatch
             return {"head": {"ref": "main"}}
         return {
             "total_count": 150,
-            "workflow_runs": [{"id": run_id, "workflow_id": 10} for run_id in range(2000, 2000 + 100)],
+            "workflow_runs": [{"id": run_id, "workflow_id": 10, "run_attempt": 1} for run_id in range(2000, 2000 + 100)],
         }
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
@@ -546,7 +834,7 @@ def test_pr_target_run_ids_returns_none_when_page_full_without_total_count(monke
     def fake_github_json(*, token, url):
         if "/pulls/42" in url:
             return {"head": {"ref": "main"}}
-        return {"workflow_runs": [{"id": run_id, "workflow_id": 10} for run_id in range(2000, 2000 + 100)]}
+        return {"workflow_runs": [{"id": run_id, "workflow_id": 10, "run_attempt": 1} for run_id in range(2000, 2000 + 100)]}
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
     assert AGG._pr_target_run_ids(token="tok", repository="zlxlabs/gate", pr_number=42, current_run_id=2000) is None
@@ -556,7 +844,7 @@ def test_pr_target_run_ids_returns_none_when_targeted_cap_reached(monkeypatch):
             return {"head": {"ref": "main"}}
         return {
             "total_count": 60,
-            "workflow_runs": [{"id": run_id, "workflow_id": 10} for run_id in range(1000, 1000 + 60)],
+            "workflow_runs": [{"id": run_id, "workflow_id": 10, "run_attempt": 1} for run_id in range(1000, 1000 + 60)],
         }
 
     monkeypatch.setattr(AGG, "_github_json", fake_github_json)
@@ -584,12 +872,6 @@ def test_history_loader_run_list_truncation_is_history_unavailable(monkeypatch, 
         return AGG.HistoryLoad()
 
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", fake_silo)
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(
-            incomplete_reasons=["no terminal artifact matched run 3000"],
-        ),
-    )
     status, run_ids, history = AGG._load_pr_convergence_history(
         repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
@@ -632,7 +914,7 @@ def test_real_silo_d30_terminal_fixture_drives_terminal_row_and_history_loader(m
     monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     targeted_ids = [record["run_id"] for record in fixture["terminal_envelopes"]]
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: targeted_ids)
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", _targeted(*targeted_ids))
 
     def fake_silo_cli(argv, timeout_s):
         if argv[0] == "list":
@@ -659,67 +941,6 @@ def test_real_silo_d30_terminal_fixture_drives_terminal_row_and_history_loader(m
     assert all("findings" not in record and "result" not in record for record in fixture["terminal_envelopes"])
     assert all(row["_eligible_primary_round"] is True for row in rows)
     assert (status, run_ids) == ("available", (35424466527, 35423752741))
-@pytest.mark.parametrize(
-    "case",
-    ["github_only", "silo_only", "both_same", "both_empty", "github_fail", "silo_fail"],
-)
-def test_terminal_history_dual_read_table(monkeypatch, capsys, case):
-    github_zip = _canary_terminal_zip("fail")
-    silo_bytes = _canary_terminal_bytes("pass")
-    github_art = [{
-        "name": _CANARY_TERMINAL_NAME, "expired": False,
-        "archive_download_url": "https://api.github.com/artifacts/canary/zip",
-    }]
-    kwargs = dict(github_artifacts=[], github_blobs={}, silo_objects=[])
-    if case == "github_only":
-        kwargs = dict(github_artifacts=github_art, github_blobs={"https://api.github.com/artifacts/canary/zip": github_zip}, silo_objects=[])
-    elif case == "silo_only":
-        kwargs = dict(github_artifacts=[], github_blobs={}, silo_objects=[(_CANARY_TERMINAL_KEY, silo_bytes)])
-    elif case == "both_same":
-        kwargs = dict(
-            github_artifacts=github_art,
-            github_blobs={"https://api.github.com/artifacts/canary/zip": github_zip},
-            silo_objects=[(_CANARY_TERMINAL_KEY, silo_bytes)],
-        )
-    elif case == "github_fail":
-        kwargs = dict(
-            github_artifacts=[], github_blobs={}, silo_objects=[(_CANARY_TERMINAL_KEY, silo_bytes)],
-            github_error=RuntimeError("github listing down"),
-        )
-    elif case == "silo_fail":
-        kwargs = dict(
-            github_artifacts=github_art,
-            github_blobs={"https://api.github.com/artifacts/canary/zip": github_zip},
-            silo_objects=[],
-            silo_error=RuntimeError("silo listing down"),
-        )
-    _install_dual_read(monkeypatch, **kwargs)
-    result = AGG._fetch_terminal_history(
-        token="tok", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
-    )
-    warning = capsys.readouterr().out
-    rows_by_id = {(row["run_id"], row["run_attempt"]): row["gate_result"] for row in result.rows}
-    if case == "github_only":
-        assert rows_by_id == {(_CANARY_RUN_ID, _CANARY_ATTEMPT): "fail"}
-        assert "Silo terminal history unavailable" not in warning
-    elif case == "silo_only":
-        assert rows_by_id == {(_CANARY_RUN_ID, _CANARY_ATTEMPT): "pass"}
-        assert not any(reason.startswith("no terminal artifact matched gate-terminal-v1-") for reason in result.incomplete_reasons)
-        assert "Silo terminal history unavailable" not in warning
-    elif case == "both_same":
-        assert rows_by_id == {(_CANARY_RUN_ID, _CANARY_ATTEMPT): "pass"}
-        assert "Silo terminal history unavailable" not in warning
-    elif case == "both_empty":
-        assert result.rows == []
-        assert any("no terminal artifact matched" in reason for reason in result.incomplete_reasons)
-        assert "Silo terminal history unavailable" not in warning
-    elif case == "github_fail":
-        assert rows_by_id == {(_CANARY_RUN_ID, _CANARY_ATTEMPT): "pass"}
-        assert any("GitHub terminal history unavailable: RuntimeError" in reason for reason in result.incomplete_reasons)
-    elif case == "silo_fail":
-        assert rows_by_id == {(_CANARY_RUN_ID, _CANARY_ATTEMPT): "fail"}
-        assert "Silo terminal history unavailable: RuntimeError" in warning
-        assert any("Silo terminal history unavailable: RuntimeError" in reason for reason in result.incomplete_reasons)
 @pytest.mark.parametrize("case", ["pass", "fail", "manual_conflict"])
 def test_shadow_budget_preserves_existing_verdict_contract(case):
     if case == "pass":
