@@ -1098,24 +1098,26 @@ def test_gate_workflow_dual_writes_the_real_ledger_bytes_to_d30_and_archive(tmp_
     assert [record["body"] for record in server.received[:2]] == [ledger_bytes, ledger_bytes]
 
 
-def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
+@pytest.mark.parametrize("later_attempt", [False, True])
+def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path, later_attempt):
     workflow = yaml.safe_load((_REPO_ROOT / ".github/workflows/gate-v2.yml").read_text())
+    encode_terminal = next(step for step in workflow["jobs"]["gate"]["steps"] if step.get("id") == "encode-gate-terminal")
     steps = workflow["jobs"]["ledger"]["steps"]
     # design A.3: the audit now arrives via the primary job output
     read_audit = next(step for step in steps if step.get("name") == "Read canonical primary audit from primary job output for ledger")
     archive_audit = next(step for step in steps if step.get("name") == "Archive canonical primary audit permanently")
-    download_terminal = next(step for step in steps if step.get("name") == "Download gate terminal envelope for ledger")
+    read_terminal = next(step for step in steps if step.get("id") == "read-gate-terminal-for-ledger")
     archive_terminal = next(step for step in steps if step.get("name") == "Archive gate terminal envelope permanently")
     build_ledger = next(step for step in steps if step.get("name") == "Build v2 review effectiveness ledger")
     archive_ledger = next(step for step in steps if step.get("name") == "Upload v2 raw review ledger to permanent archive")
-    assert steps.index(read_audit) < steps.index(download_terminal) < steps.index(build_ledger)
+    assert steps.index(read_audit) < steps.index(read_terminal) < steps.index(build_ledger)
     assert steps.index(build_ledger) < steps.index(archive_ledger) < steps.index(archive_audit) < steps.index(archive_terminal)
-    assert download_terminal["if"] == "always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''"
+    assert read_terminal["if"] == "always()"
     assert archive_ledger["if"] == "always() && steps.build-review-ledger.outcome == 'success'"
     assert archive_audit["if"] == "always() && needs.primary.outputs.audit_key != ''"
-    assert archive_terminal["if"] == "always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''"
+    assert archive_terminal["if"] == "always() && steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name != ''"
     assert archive_audit["env"]["ARTIFACT_NAME"] == "${{ needs.primary.outputs.audit_key }}"
-    assert archive_terminal["env"]["ARTIFACT_PREFIX"] == "${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id }}"
+    assert archive_terminal["env"]["ARTIFACT_NAME"] == "${{ steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name }}"
     # bookkeeping (design A.4): failures degrade to deferred rows
     assert archive_audit["continue-on-error"] is True
     assert archive_terminal["continue-on-error"] is True
@@ -1126,12 +1128,12 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     audit_bytes = audit_path.read_bytes()
     audit = json.loads(audit_bytes)
     audit_source_attempt = int(audit["run_attempt"])
-    current_attempt = audit_source_attempt + 1
+    current_attempt = audit_source_attempt + int(later_attempt)
     audit_dir = tmp_path / "primary-audit"
     audit_dir.mkdir()
     (audit_dir / "primary-review-audit.json").write_bytes(audit_bytes)
+    gate_terminal_path = tmp_path / "gate-terminal.json"
     terminal_path = tmp_path / "gate-terminal" / "gate-terminal.json"
-    terminal_path.parent.mkdir()
     previous_path = tmp_path / "previous.json"
     previous_path.write_text(json.dumps({"available": False, "detail": "silo-ledger-latest-absent"}))
     subprocess.run([sys.executable, str(_REPO_ROOT / ".github/actions/gate-aggregator/aggregate.py"),
@@ -1169,14 +1171,31 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
             "--audit-source-attempt", str(audit_source_attempt),
             "--audit-artifact-name", source_audit_name,
             "--audit-dir", str(audit_dir),
-            "--terminal-path", str(terminal_path),
+            "--terminal-path", str(gate_terminal_path),
             "--summary-path", str(tmp_path / "summary.md"),
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    terminal_bytes = terminal_path.read_bytes()
+    terminal_bytes = gate_terminal_path.read_bytes()
+    encoded_path = tmp_path / "gate-output"
+    subprocess.run(["bash", "-c", encode_terminal["run"]], check=True, capture_output=True, timeout=10, env={
+        "PATH": os.environ["PATH"], "TERMINAL_PATH": str(gate_terminal_path), "GITHUB_OUTPUT": str(encoded_path),
+    })
+    key, payload = encoded_path.read_text().rstrip("\n").split("=", 1)
+    assert key == "terminal_json_gz_b64"
+    decoded_path = tmp_path / "ledger-output"
+    subprocess.run(["bash", "-c", read_terminal["run"]], check=True, capture_output=True, timeout=10, env={
+        "PATH": os.environ["PATH"], "TERMINAL_B64": payload, "REVIEW_EXPECTED": "true",
+        "REPOSITORY": audit["repository"], "REPO_ID": str(audit["repository_id"]), "PR_NUMBER": str(audit["pr"]),
+        "RUN_ID": str(audit["run_id"]), "CURRENT_ATTEMPT": str(current_attempt), "HEAD_SHA": audit["head_sha"],
+        "TERMINAL_PATH": str(terminal_path), "GITHUB_OUTPUT": str(decoded_path),
+    })
+    assert terminal_path.read_bytes() == terminal_bytes
+    archive_key, decoded_terminal_name = decoded_path.read_text().rstrip("\n").split("=", 1)
+    assert archive_key == "terminal_artifact_name"
+    assert decoded_terminal_name == terminal_name
     assert (audit_dir / "primary-review-audit.json").read_bytes() == annotated_audit_bytes
     ledger_path = tmp_path / "ledger.jsonl"
     ledger_path.write_bytes(b'{"source":"ledger"}\n')
@@ -1186,7 +1205,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     server = _start_record_server()
     archive_cases = (
         (archive_audit, "AUDIT_PATH", audit_dir / "primary-review-audit.json", source_audit_name, annotated_audit_bytes),
-        (archive_terminal, "TERMINAL_PATH", terminal_path, terminal_name, terminal_bytes),
+        (archive_terminal, "TERMINAL_PATH", terminal_path, decoded_terminal_name, terminal_bytes),
     )
     try:
         ledger_archive = _run_gate_silo_step(

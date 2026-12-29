@@ -14,12 +14,8 @@ from scripts.quality_reuse import RECEIPT_FIELDS, artifact_name_for
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/gate-v2.yml"
 UPLOAD_SHA = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
-REUSE_GATE = "needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped'"
-QUALITY_RESULT = f"${{{{ {REUSE_GATE} && 'success' || needs.quality.result }}}}"
-QUALITY_CALLER_CHECKS = (
-    f"${{{{ {REUSE_GATE} && needs.classify_pr_paths.outputs.reuse_caller_checks "
-    "|| needs.quality.outputs.caller_checks }}"
-)
+QUALITY_RESULT = "${{ needs.quality.result }}"
+QUALITY_CALLER_CHECKS = "${{ needs.quality.outputs.caller_checks }}"
 QUALITY_PREFLIGHT_RESULT = "${{ needs.preflight.outputs.preflight_result }}"
 
 
@@ -71,7 +67,7 @@ def test_classify_lookup_is_ready_same_repo_only_and_fail_closed():
         assert argument in run
 
 
-def test_quality_skip_and_all_aggregator_consumers_translate_reused_evidence():
+def test_quality_skip_and_aggregate_forward_raw_reuse_evidence():
     jobs = _workflow()["jobs"]
     quality = jobs["quality"]
     assert quality["needs"] == ["classify_pr_paths", "preflight"]
@@ -89,14 +85,22 @@ def test_quality_skip_and_all_aggregator_consumers_translate_reused_evidence():
         if step.get("name") in {"Aggregate required verdict", "Publish gate status panel"}
     }
     assert set(gate_consumers) == {"Aggregate required verdict", "Publish gate status panel"}
-    for step in gate_consumers.values():
-        assert step["env"]["QUALITY_RESULT"] == QUALITY_RESULT
-        assert step["env"]["QUALITY_CALLER_CHECKS"] == QUALITY_CALLER_CHECKS
-        assert step["env"]["QUALITY_PREFLIGHT_RESULT"] == QUALITY_PREFLIGHT_RESULT
+    aggregate = gate_consumers["Aggregate required verdict"]
+    assert aggregate["env"]["QUALITY_RESULT"] == QUALITY_RESULT
+    assert aggregate["env"]["QUALITY_CALLER_CHECKS"] == QUALITY_CALLER_CHECKS
+    assert aggregate["env"]["QUALITY_PREFLIGHT_RESULT"] == QUALITY_PREFLIGHT_RESULT
+    assert aggregate["env"]["QUALITY_REUSABLE"] == "${{ needs.classify_pr_paths.outputs.quality_reusable || 'false' }}"
+    assert aggregate["env"]["REUSE_CALLER_CHECKS"] == "${{ needs.classify_pr_paths.outputs.reuse_caller_checks }}"
+    assert '--quality-reusable "$QUALITY_REUSABLE"' in aggregate["run"]
+    assert '--reuse-caller-checks "$REUSE_CALLER_CHECKS"' in aggregate["run"]
+    publish = gate_consumers["Publish gate status panel"]
+    assert publish["env"]["QUALITY_RESULT"] == QUALITY_RESULT
+    assert "--publish-only" in publish["run"]
+    assert "QUALITY_CALLER_CHECKS" not in publish["env"]
 
     ledger = next(step for step in jobs["ledger"]["steps"] if step.get("name") == "Resolve v2 ledger artifacts")
     assert ledger["env"]["QUALITY_RESULT"] == QUALITY_RESULT
-    assert ledger["env"]["QUALITY_CALLER_CHECKS"] == QUALITY_CALLER_CHECKS
+    assert "QUALITY_CALLER_CHECKS" not in ledger["env"]
     assert ledger["env"]["QUALITY_PREFLIGHT_RESULT"] == QUALITY_PREFLIGHT_RESULT
 
 

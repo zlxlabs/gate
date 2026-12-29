@@ -11,10 +11,10 @@ import gzip
 import json
 import os
 import re
-import shlex
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -412,15 +412,12 @@ def _fake_gate_hub(tmp_path: Path) -> tuple[Path, Path, Path]:
         f"pathlib.Path({str(calls)!r}).open('a').write('review-reply-author\\n')\n"
         f"pathlib.Path(argv[argv.index('--out') + 1]).write_text(json.dumps({BUILTIN_REPLIES!r}))\n",
         encoding="utf-8")
-    prior_path = tmp_path / "prior-rounds.txt"
     argv_path = tmp_path / "arbiter-argv.json"
     (review / "review-arbiter").write_text(
         "import json, pathlib, sys\n"
         "argv = sys.argv[1:]\n"
         f"pathlib.Path({str(calls)!r}).open('a').write('review-arbiter\\n')\n"
         f"pathlib.Path({str(argv_path)!r}).write_text(json.dumps(argv))\n"
-        f"pathlib.Path({str(prior_path)!r}).write_text("
-        "argv[argv.index('--prior-rounds') + 1])\n"
         "received_text = (pathlib.Path(argv[argv.index('--author-replies') + 1]).read_text()"
         " if '--author-replies' in argv else '')\n"
         f"pathlib.Path({str(received)!r}).write_text(received_text)\n"
@@ -448,7 +445,7 @@ def _comment(payload: dict | None, association: str = "OWNER") -> dict:
     return {"id": 1, "author_association": association, "body": body}
 
 
-def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0", fail_gh: bool = False
+def _run_legs(tmp_path: Path, comments: list[dict], fail_gh: bool = False
               ) -> tuple[dict, list[str], dict, Path]:
     """Run the real legs step block against stubbed gh + gate-hub entries."""
     _sparse_scripts(tmp_path)
@@ -470,7 +467,6 @@ def _run_legs(tmp_path: Path, comments: list[dict], prior_rounds: str = "0", fai
         "AGENT_REPLIES_STATUS": str(tmp_path / "agent-replies.env"),
         "GITHUB_OUTPUT": str(output),
         "PATH": _failing_gh(tmp_path) if fail_gh else _fake_gh(tmp_path, comments),
-        "PRIOR_ROUNDS": prior_rounds,
     }
     result = _bash(_step(_job(), LEGS)["run"], env, tmp_path)
     assert result.returncode == 0, result.stderr
@@ -538,86 +534,16 @@ def test_legs_step_fetch_failure_publishes_fetch_failed_but_still_runs_arbiter(t
     assert '"error"' in run
 
 
-def test_legs_step_forwards_the_resolved_prior_rounds_not_a_literal():
-    """--prior-rounds is this PR's resolved eligible-round count, never a hardcoded 0."""
-    legs = _step(_job(), LEGS)
-    invocations = [
-        line for line in _bash_lines(legs["run"])
-        if "review-arbiter" in line and "--primary-audit" in line
-    ]
-    # One invocation per branch (reply mode and independent-verify mode);
-    # both must forward the resolved count, never a literal.
-    assert len(invocations) == 2, invocations
-    for invocation in invocations:
-        argv = shlex.split(invocation)
-        assert argv[argv.index("--prior-rounds") + 1] == "$PRIOR_ROUNDS"
-    assert legs["env"]["PRIOR_ROUNDS"] == (
-        "${{ steps.enforce_prior_rounds.outputs.prior_rounds }}"
-    )
-    resolver = _step(_job(), "Resolve prior eligible primary rounds")
-    assert resolver["id"] == "enforce_prior_rounds"
-    assert resolver["if"] == "steps.enforce_preflight.outputs.status == 'ok'"
-    assert "_load_pr_convergence_history" in resolver["run"]
-    assert "_eligible_primary_round" in resolver["run"]
-    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" in resolver["run"]
-    # The aggregator the resolver imports is part of the job's sparse checkout.
-    checkout = _step(_job(), "Checkout gate tools for reply arbiter enforce")
-    assert ".github/actions/gate-aggregator" in checkout["env"]["GATE_CHECKOUT_SPARSE"]
-
-
-def _bash_lines(run: str) -> list[str]:
-    return re.sub(r"\\\n\s*", " ", run).splitlines()
-
-
-def test_prior_rounds_resolver_degrades_loudly_and_passes_a_real_count(tmp_path):
-    """The resolver step prints the history count, and a broken history is a logged 0."""
-    _sparse_scripts(tmp_path)
-    aggregator = tmp_path / "_gate-silo-src" / ".github" / "actions" / "gate-aggregator"
-    aggregator.mkdir(parents=True)
-    (aggregator / "aggregate.py").write_text(
-        "def _load_pr_convergence_history(**_kwargs):\n"
-        "    class History:\n"
-        "        rows = [\n"
-        "            {'_eligible_primary_round': True, 'run_id': 11},\n"
-        "            {'_eligible_primary_round': True, 'run_id': 22},\n"
-        "            {'_eligible_primary_round': False, 'run_id': 33},\n"
-        "            {'_eligible_primary_round': True, 'run_id': 99},\n"
-        "        ]\n"
-        "    return 'available', (), History()\n",
-        encoding="utf-8",
-    )
-    resolver = _step(_job(), "Resolve prior eligible primary rounds")
-    output = tmp_path / "github_output"
-    output.write_text("", encoding="utf-8")
-    env = {
-        "REPOSITORY": "zlxlabs/gate", "REPOSITORY_ID": "1", "PR_NUMBER": "7",
-        "RUN_ID": "99", "GITHUB_OUTPUT": str(output),
-    }
-    result = _bash(resolver["run"], env, tmp_path)
-    assert result.returncode == 0, result.stderr
-    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" not in result.stderr
-    assert "prior_rounds=2" in output.read_text(encoding="utf-8")
-
-    (aggregator / "aggregate.py").write_text(
-        "def _load_pr_convergence_history(**_kwargs):\n"
-        "    return 'history_unavailable', (), None\n",
-        encoding="utf-8",
-    )
-    output.write_text("", encoding="utf-8")
-    result = _bash(resolver["run"], env, tmp_path)
-    assert result.returncode == 0, result.stderr
-    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" in result.stderr
-    assert "prior_rounds=0" in output.read_text(encoding="utf-8")
-
-
-def test_legs_step_passes_the_nonzero_prior_rounds_to_the_arbiter(tmp_path):
-    """The value the legs step forwards is exactly what the arbiter receives."""
-    outputs, calls, _env, received = _run_legs(tmp_path, [_comment({
-        "schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)],
-    })], prior_rounds="3")
+@pytest.mark.parametrize("has_reply", [True, False])
+def test_both_arbiter_legs_receive_zero_prior_rounds(tmp_path, has_reply):
+    payload = {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]}
+    outputs, calls, _env, received = _run_legs(tmp_path, [_comment(payload)] if has_reply else [])
     assert calls == ["review-arbiter"]
-    assert received.parent.joinpath("prior-rounds.txt").read_text(encoding="utf-8") == "3"
+    argv = _arbiter_argv(received)
+    assert ("--author-replies" in argv) is has_reply
+    assert argv[argv.index("--prior-rounds") + 1] == "0"
     assert outputs["arbiter_exit"] == "0"
+    assert all(step.get("id") != "enforce_prior_rounds" for step in _job()["steps"])
 
 
 def test_legs_step_asks_for_agent_replies_before_the_arbiter_without_a_simulated_author():

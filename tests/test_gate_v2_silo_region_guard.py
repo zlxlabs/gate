@@ -246,9 +246,7 @@ def test_guard_counts_every_expected_touchpoint():
         "Archive raw primary review evidence permanently",
         "Upload gate terminal envelope",
         "Retry upload gate terminal envelope",
-        "Resolve v2 ledger artifacts",
         "Read canonical primary audit from primary job output for ledger",
-        "Download gate terminal envelope for ledger",
         "Upload v2 review effectiveness ledger",
         "Upload v2 review effectiveness ledger latest pointer",
         "Upload v2 raw review ledger to permanent archive",
@@ -267,13 +265,13 @@ def test_guard_rejects_bookkeeping_without_step_coe_even_when_job_coe_is_set():
     assert parsed["jobs"]["ledger"]["continue-on-error"] is True
     block = next(
         b for b in _split_step_blocks(text)
-        if "- name: Resolve v2 ledger artifacts" in b
+        if "- name: Archive gate terminal envelope permanently" in b
     )
     assert "        continue-on-error: true\n" in block
     mutated = text.replace(block, block.replace("        continue-on-error: true\n", "", 1), 1)
     violations = find_silo_region_violations(mutated)
     assert any(
-        "Resolve v2 ledger artifacts" in violation and "step-level continue-on-error: true" in violation
+        "Archive gate terminal envelope permanently" in violation and "step-level continue-on-error: true" in violation
         for violation in violations
     ), "job-level continue-on-error must not satisfy the bookkeeping step contract"
 
@@ -341,8 +339,8 @@ def test_ledger_build_if_requires_resolve_audit_and_terminal_outcomes():
     condition = str(build["if"])
     assert "steps.resolve-ledger-artifacts.outcome == 'success'" in condition
     assert "steps.read-primary-audit-for-ledger.outcome == 'success'" in condition
-    assert "steps.download-gate-terminal-for-ledger.outcome == 'success'" in condition
-    assert "steps.download-gate-terminal-for-ledger.outcome == 'skipped'" in condition
+    assert "steps.read-gate-terminal-for-ledger.outcome == 'success'" in condition
+    assert "steps.read-gate-terminal-for-ledger.outcome == 'skipped'" not in condition
     start = next(
         candidate for candidate in ledger_steps
         if candidate.get("name") == "Mark Build v2 review effectiveness ledger start"

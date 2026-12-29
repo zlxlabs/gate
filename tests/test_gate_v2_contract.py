@@ -15,14 +15,11 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
-import time
 from pathlib import Path
 
 import pytest
 import yaml
 
-from scripts import silo_store as silo_store
 from scripts import gate_bounded_retry as retry
 from _gha_lint import find_arithmetic_gha_expression_offenders
 from pr_size_preflight_compare_support import run_preflight_with_compare_stub
@@ -95,7 +92,6 @@ DIAGNOSTICS_NAME_EXPR = (
     "-${{ github.run_id }}-${{ github.run_attempt }}"
 )
 DIAGNOSTICS_PATH = "${{ runner.temp }}/primary-review-diagnostics/"
-GATE_AGGREGATOR_JOB_NAMES = ("gate", "gate / gate", "gate / gate (draft)")
 GATE_AGGREGATOR_NAME_EXPRESSION = "${{ format('gate{0}', github.event.pull_request.draft && ' (draft)' || '') }}"
 QUALITY_ENTRY_PATH = "scripts/gate-quality"
 QUALITY_ENTRY_MODE = "steps.quality-entry.outputs.mode"
@@ -975,166 +971,19 @@ def _assert_ledger_scheduling_contract(workflow: dict) -> None:
     assert "concurrency" not in ledger
 
 
-def _ledger_resolver_python() -> str:
+def _run_ledger_resolver(tmp_path, *, current, review_expected="false", extra_env=None):
     raw, _ = _load_workflow()
-    step = next(
-        s for s in raw["jobs"]["ledger"]["steps"]
-        if s.get("name") == "Resolve v2 ledger artifacts"
-    )
-    run = step["run"]
-    start = run.index("<<'PY'\n") + len("<<'PY'\n")
-    end = run.index("\nPY\n", start)
-    return run[start:end]
-
-
-def _silo_prefix(name: str) -> str:
-    if name.startswith("review-ledger-input-v2-"):
-        return f"d1/1/{name}"
-    if name.startswith("primary-audit-v2-"):
-        return f"d14/1/{name}"
-    if name.startswith("gate-terminal-v1-"):
-        return f"d30/1/{name}"
-    raise ValueError(name)
-
-
-def _resolve_env_from_artifacts(artifacts, current: int) -> dict[str, str]:
-    names = [
-        artifact["name"]
-        for artifact in artifacts
-        if isinstance(artifact, dict)
-        and isinstance(artifact.get("name"), str)
-        and artifact.get("expired") is not True
-    ]
-
-    def picked(prefix: str, tier: str) -> str:
-        selected = silo_store.select_attempt(names, prefix, current)
-        if selected is None:
-            return ""
-        name, attempt = selected
-        return f"{tier}/1/{name}\t{attempt}\t{name}"
-
-    return {
-        "INPUT_RESOLVE": picked("review-ledger-input-v2-", "d1"),
-        "AUDIT_RESOLVE": picked("primary-audit-v2-", "d14"),
-        "TERMINAL_RESOLVE": picked("gate-terminal-v1-", "d30"),
-    }
-
-
-def _run_ledger_resolver(
-    tmp_path, *, artifacts, current, review_expected="false",
-    jobs=None, jobs_path=None, attempt=None, attempt_path=None,
-    extra_env=None, process_timeout=None,
-):
+    step = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("id") == "resolve-ledger-artifacts")
     output = tmp_path / "github_output"
-    output.write_text("", encoding="utf-8")
-    argv = [
-        sys.executable, "-",
-        str(current),
-        review_expected,
-        str(output),
-    ]
-    extra = jobs is not None or jobs_path is not None or attempt is not None or attempt_path is not None
-    if extra:
-        if jobs_path is not None:
-            argv.append(str(jobs_path))
-        elif jobs is not None:
-            jobs_file = tmp_path / "jobs.json"
-            jobs_file.write_text(json.dumps(jobs), encoding="utf-8")
-            argv.append(str(jobs_file))
-        else:
-            argv.append("")
-        if attempt_path is not None:
-            argv.append(str(attempt_path))
-        elif attempt is not None:
-            attempt_file = tmp_path / "attempt.json"
-            attempt_file.write_text(json.dumps(attempt), encoding="utf-8")
-            argv.append(str(attempt_file))
-    env = os.environ.copy()
-    for key in (
-        "REPOSITORY", "RUN_ID", "GITHUB_REPOSITORY", "GITHUB_RUN_ID",
-        "QUALITY_LEDGER_INPUT_UPLOAD", "QUALITY_RESULT", "PRIMARY_RESULT",
-        "PRIMARY_RESULT_RAW", "INPUT_RESOLVE", "AUDIT_RESOLVE", "TERMINAL_RESOLVE",
-    ):
-        env.pop(key, None)
-    # The workflow always sets these via needs.*.result; default to the
-    # non-short-circuit happy path, overridable per test via extra_env.
-    env["QUALITY_RESULT"] = "success"
-    env["PRIMARY_RESULT"] = "success"
-    env["QUALITY_LEDGER_INPUT_UPLOAD"] = "success"
-    env["INPUT_PREFIX"] = "review-ledger-input-v2-"
-    env["REPO_ID"] = "1"
-    env.update(_resolve_env_from_artifacts(artifacts, current))
-    if extra_env:
-        env.update(extra_env)
-    try:
-        result = subprocess.run(
-            argv,
-            input=_ledger_resolver_python(),
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-            timeout=process_timeout,
-        )
-    except subprocess.TimeoutExpired:
-        result = subprocess.CompletedProcess(argv, 124, "", "resolver exceeded test harness timeout")
-    return result, output.read_text(encoding="utf-8")
-
-
-def _write_ledger_gh_stub(tmp_path, *, target, mode):
-    executable = tmp_path / "gh-bin" / "gh"
-    executable.parent.mkdir()
-    executable.write_text(
-        "#!/usr/bin/env python3\n"
-        "import sys, time\n"
-        f"target = {target!r}\n"
-        f"mode = {mode!r}\n"
-        "path = next(arg for arg in sys.argv if '/attempts/' in arg)\n"
-        "endpoint = 'jobs' if path.endswith('/jobs') else 'meta'\n"
-        "if endpoint == 'jobs' and target == 'meta':\n"
-        "    print('[{\\\"jobs\\\": []}]')\n"
-        "    raise SystemExit(0)\n"
-        "if endpoint == target and mode == 'hang':\n"
-        "    time.sleep(60)\n"
-        "if endpoint == target and mode == 'fail':\n"
-        "    raise SystemExit(23)\n",
-        encoding="utf-8",
-    )
-    executable.chmod(0o755)
-    return executable
-
-
-ISSUE_101_RUN_STARTED_AT = "2026-09-01T02:57:51Z"
-
-
-def _jobs(*names, started_at=None):
-    jobs = []
-    for index, name in enumerate(names, start=1):
-        job = {"name": name, "id": index}
-        if started_at is not None:
-            job["started_at"] = started_at
-        jobs.append(job)
-    return {"jobs": jobs}
-
-
-def _issue_101_attempt2_jobs():
-    return {
-        "jobs": [
-            {"name": "gate / gate", "id": 99721378127, "run_attempt": 2, "started_at": "2026-09-01T02:49:00Z", "conclusion": "success"},
-            {"name": "gate / quality", "id": 99721377855, "run_attempt": 2, "started_at": "2026-09-01T02:30:19Z", "conclusion": "success"},
-            {"name": "gate / primary", "id": 99721378200, "run_attempt": 2, "started_at": "2026-09-01T02:30:19Z", "conclusion": "success"},
-            {"name": "gate / ledger", "id": 99721378122, "run_attempt": 2, "started_at": "2026-09-01T02:57:57Z", "conclusion": "failure"},
-            {"name": "gate / ocr (ocr-minimax-m3)", "id": 99721377502, "run_attempt": 2, "started_at": "2026-09-01T02:57:57Z", "conclusion": "success"},
-            {"name": "gate / notify", "id": 99721378564, "run_attempt": 2, "started_at": "2026-09-01T02:57:54Z", "conclusion": "skipped"},
-        ]
+    env = {
+        "PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output),
+        "CURRENT_ATTEMPT": str(current), "REVIEW_EXPECTED": review_expected,
+        "QUALITY_RESULT": "success", "QUALITY_LEDGER_INPUT_UPLOAD": "success",
+        "INPUT_PREFIX": "review-ledger-input-v2-", "REPO_ID": "1",
+        **(extra_env or {}),
     }
-
-
-def _prior_terminal_artifacts():
-    return [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-    ]
+    result = subprocess.run(["bash", "-c", step["run"]], capture_output=True, text=True, env=env, timeout=10)
+    return result, output.read_text(encoding="utf-8") if output.exists() else ""
 
 
 # ── gate#105 A (PR #119 r1): short-circuited quality has no input BY DESIGN ──
@@ -1210,18 +1059,17 @@ def _quality_job_blob():
     return raw["jobs"]["quality"]
 
 
-def test_ledger_resolver_ignores_silo_listing_and_spoofed_prefix_for_input(tmp_path):
-    artifacts = [
-        {"name": "review-ledger-input-v2-oldhead", "expired": False, "id": 101},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-    ]
-    result, output = _run_ledger_resolver(tmp_path, artifacts=artifacts, current=1)
+def test_ledger_resolver_binds_quality_input_to_current_attempt(tmp_path):
+    result, output = _run_ledger_resolver(tmp_path, current=2, extra_env={
+        "TERMINAL_RESOLVE": "invalid stale terminal listing", "INPUT_RESOLVE": "review-ledger-input-v2-oldhead",
+    })
     assert result.returncode == 0, result.stderr + result.stdout
     assert "review-ledger-input-v2-oldhead" not in output
-    assert f"input_artifact_id={_silo_prefix('review-ledger-input-v2-1')}" in output
+    assert "input_artifact_id=d1/1/review-ledger-input-v2-2\n" in output
+    assert "input_source_attempt=2\n" in output
 
     missing = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=1,
+        tmp_path, current=1,
         extra_env={"INPUT_PREFIX": "", "REPO_ID": "1"},
     )[0]
     assert missing.returncode != 0
