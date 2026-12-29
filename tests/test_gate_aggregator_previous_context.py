@@ -268,6 +268,13 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
             new_lines = old_lines[:17] + ["inserted nearby"] + old_lines[17:]
         elif mode in {"shift-delete", "unavailable"}:
             new_lines = old_lines[:16] + ["inserted before quote"] + old_lines[16:]
+        elif mode in {"net-delete", "net-zero"}:
+            inserted = 1 if mode == "net-delete" else 3
+            new_lines = [
+                *old_lines[:2], *old_lines[5:8],
+                *(f"inserted line {i}" for i in range(inserted)),
+                *old_lines[8:11], "replacement before quote", *old_lines[12:],
+            ]
         else:
             new_lines = [*old_lines[:16], "replacement source bytes", *old_lines[17:]]
         path.write_text("\n".join(new_lines) + "\n")
@@ -275,8 +282,12 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
     git("commit", "-m", "next source")
     new_sha = git("rev-parse", "HEAD")
     third_sha = None
-    if mode == "shift-delete":
-        path.write_text("\n".join([*new_lines[:17], "replacement source bytes", *new_lines[18:]]) + "\n")
+    if mode in {"shift-delete", "net-delete"}:
+        if mode == "shift-delete":
+            new_lines[17] = "replacement source bytes"
+        else:
+            new_lines.remove("exact source bytes")
+        path.write_text("\n".join(new_lines) + "\n")
         git("add", "src/check.py")
         git("commit", "-m", "delete old anchor")
         third_sha = git("rev-parse", "HEAD")
@@ -386,6 +397,26 @@ def test_exact_anchor_shares_total_git_deadline(tmp_path, monkeypatch):
     assert all(later < earlier for earlier, later in zip(budgets, budgets[1:]))
 
 
+@pytest.mark.parametrize("mode,expected_line", [("net-delete", 15), ("net-zero", 17)])
+def test_exact_anchor_accumulates_hunks_before_quote(tmp_path, monkeypatch, mode, expected_line):
+    remote, old, new, _ = _anchor_git_heads(tmp_path, mode)
+    monkeypatch.delenv("GATE_HUB_GIT_MIRROR_DIR", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/zlxlabs/repo.git")
+    diff = subprocess.check_output(
+        ["git", "-C", str(remote), "diff", "--unified=0", old, new, "--", "src/check.py"], text=True,
+    )
+    assert [line.split()[1] for line in diff.splitlines() if line.startswith("@@ ")] == ["-3,3", "-8,0", "-12"]
+    assert AGG._PREVIOUS_CONTEXT.collect_anchor_updates(
+        findings=[
+            {"id": "between-hunks", "file": "src/check.py", "line": 7, "quote": "source line 7"},
+            {"id": "after-hunks", "file": "src/check.py", "line": 17, "quote": "exact source bytes"},
+        ],
+        repository="zlxlabs/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
+    ) == {"between-hunks": 4, "after-hunks": expected_line}
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -402,6 +433,7 @@ def test_exact_anchor_shares_total_git_deadline(tmp_path, monkeypatch):
         ("primary_review_v2_with_tier.json", "none", "silent", [], "pass", "file-deleted"),
         ("primary_review_v2_with_tier.json", "none", "silent", ["open-with-evidence"], "pass", "adjacent"),
         ("primary_review_v2_with_tier.json", "none", "new", ["open-with-evidence", "new-current"], "fail", "shift-delete"),
+        ("primary_review_v2_with_tier.json", "none", "silent", ["open-with-evidence"], "pass", "net-delete"),
         ("primary_review_v2_with_tier.json", "none", "same", ["open-with-evidence"], "fail", "changed"),
         ("primary_review_v2_with_tier.json", "none", "mapped", ["open-with-evidence", "mapped-current"], "fail", "changed"),
         ("primary_review_v2_with_tier.json", "none", "silent", ["open-with-evidence"], "pass", "unavailable"),
@@ -413,7 +445,7 @@ def test_exact_anchor_shares_total_git_deadline(tmp_path, monkeypatch):
     ids=["old-plus-new", "old-plus-empty", "withdrawal-closes", "same-id-wins", "stable-key-wins",
          "blank-reason-preserves", "unknown-id-preserves", "missing-withdrawal-preserves", "empty-withdrawals-preserves",
          "anchor-deleted", "file-deleted", "adjacent-insertion-preserves", "shift-before-delete-three-rounds",
-         "re-report-preserves", "mapped-report-preserves",
+         "net-deletion-shifts-and-then-closes", "re-report-preserves", "mapped-report-preserves",
          "fetch-unavailable-preserves", "missing-quote-preserves", "wrong-quote-preserves",
          "line-null-preserves", "unavailable-review-preserves"],
 )
@@ -437,7 +469,8 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     previous_head, current_head = "a" * 40, "b" * 40
     third_head = None
     if anchor_case in {
-        "changed", "file-deleted", "adjacent", "shift-delete", "same", "mapped", "unavailable", "missing-quote", "wrong-quote",
+        "changed", "file-deleted", "adjacent", "shift-delete", "net-delete", "same", "mapped",
+        "unavailable", "missing-quote", "wrong-quote",
     }:
         remote, previous_head, current_head, third_head = _anchor_git_heads(tmp_path, anchor_case)
     if anchor_case == "line-null":
@@ -537,7 +570,8 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     audit_bytes = audit_path.read_bytes()
     annotated_audit = json.loads(audit_bytes)
     assert annotated_audit["finding_relation"]["history_status"] == "available"
-    expected_carry = {**finding, "line": 18} if anchor_case == "shift-delete" else finding
+    expected_line = {"shift-delete": 18, "net-delete": 15}.get(anchor_case, finding["line"])
+    expected_carry = {**finding, "line": expected_line}
     expected_open_findings = [expected_carry, *current_findings]
     if report_case == "same":
         expected_open_findings = [{**finding, **current_findings[0]}]
@@ -656,7 +690,7 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     else:
         assert json.loads(previous_bytes)["findings"] == expected_open_findings
         assert [item["id"] for item in json.loads(previous_bytes)["findings"]] == expected_ids
-    if anchor_case == "shift-delete":
+    if third_head is not None:
         third_audit = json.loads(audit_path.read_bytes())
         third_audit.pop("finding_relation")
         third_audit.update(run_id=1001, head_sha=third_head, verdict="pass")
@@ -671,7 +705,7 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
         assert third_annotation.returncode == 0, third_annotation.stderr
         closed_audit = json.loads(third_path.read_bytes())
         assert closed_audit["result"]["findings"] == []
-        assert closed_audit["finding_relation"]["open_findings"] == [current_findings[0]]
+        assert closed_audit["finding_relation"]["open_findings"] == current_findings
         assert closed_audit["finding_relation"]["items"] == []
     if (withdrawal_case == "actual" and report_case == "silent") or (anchor_case == "changed" and report_case == "new"):
         reopened = json.loads(audit_path.read_bytes())
