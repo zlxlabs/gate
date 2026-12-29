@@ -13,12 +13,8 @@ line into ``$GATE_HUB_GIT_MIRROR_DIR/SOURCE-MODE``:
   a shared consume lock.  Any service failure is fatal — the service path never
   falls back to ``origin`` and never retries.
 
-The declaration file is read exactly once per process and every caller shares
-this module: the ``gate_bounded_retry.py`` tool bootstrap (workflow_sha sparse
-directories) and the PR-size preflight / diff-coverage advisory actions
-(base/head 补拉).  Caller checkout itself is deliberately NOT handled here —
-it keeps ``actions/checkout`` on every host; see
-``docs/design/host-source-service.md``.
+The caller checkout is deliberately NOT handled here — it keeps
+``actions/checkout`` on every host; see ``docs/design/host-source-service.md``.
 """
 
 from __future__ import annotations
@@ -159,11 +155,15 @@ def check_commit(commit: str) -> str:
     return commit
 
 
-def _git(args: Sequence[str], *, cwd: Path | None = None, code: str, timeout: int) -> str:
+def _git(
+    args: Sequence[str], *, cwd: Path | None = None, code: str, timeout: int,
+    env: dict[str, str] | None = None,
+) -> str:
     try:
         completed = subprocess.run(
             ["git", *args],
             cwd=cwd,
+            env=env,
             check=True,
             text=True,
             stdout=subprocess.PIPE,
@@ -284,6 +284,58 @@ def prepare(repository: str, commit: str, deadline_epoch: int) -> tuple[Path, di
     return mirror_repo, payload
 
 
+def mirror_git_env(mirror_repo: Path) -> dict[str, str]:
+    """Trust only this bare repo; do not replace objects or permit transports."""
+    env = os.environ.copy()
+    for key in (
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_SHALLOW_FILE",
+        "GIT_CONFIG_PARAMETERS",
+    ):
+        env.pop(key, None)
+    return dict(
+        env, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
+        GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory",
+        GIT_CONFIG_VALUE_0=str(mirror_repo), GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
+    )
+
+
+@contextlib.contextmanager
+def consume_mirror(
+    repository: str, commits: Sequence[str], *, deadline_epoch: int,
+    prepared: set[str] | None = None,
+) -> Iterator[Path]:
+    """Prepare outside the lock, then lend the bare repo for local Git only.
+
+    A per-collection cache can skip client calls, but every pin is checked
+    again under the same lock that protects the reads.
+    """
+    mirror_repo = (mirror_root() / f"{check_repository(repository)}.git").resolve()
+    shas = dict.fromkeys(check_commit(sha) for sha in commits)
+    for sha in shas:
+        if prepared is None or sha not in prepared:
+            prepare(repository, sha, deadline_epoch)
+            if prepared is not None:
+                prepared.add(sha)
+    env = mirror_git_env(mirror_repo)
+    with shared_consume_lock(mirror_repo, deadline_epoch):
+        for sha in shas:
+            demand_ref = DEMAND_REF.format(sha=sha)
+            git = ["--git-dir", str(mirror_repo)]
+            resolved = _git(
+                [*git, "rev-parse", "--verify", "--quiet", f"{demand_ref}^{{object}}"],
+                code=DEMAND_REF_MISSING, timeout=remaining(deadline_epoch), env=env,
+            )
+            if resolved != sha:
+                fail(PIN_MISMATCH, f"{mirror_repo}:{demand_ref} resolves to {resolved}, expected {sha}")
+            kind = _git([*git, "cat-file", "-t", sha],
+                        code=DEMAND_REF_MISSING, timeout=remaining(deadline_epoch), env=env)
+            if kind != "commit":
+                fail(PIN_MISMATCH, f"{mirror_repo}:{demand_ref} is a {kind}, expected commit")
+        yield mirror_repo
+
+
 def fetch_demand_ref(repo: Path, mirror_repo: Path, commit: str, *, deadline_epoch: int) -> None:
     """Copy the prepared closure into the job repository as its own objects.
 
@@ -387,7 +439,7 @@ def has_commit(repo: Path, sha: str) -> bool:
     ).returncode == 0
 
 
-def _borrow_mirror_objects(repo: Path, mirror_repo: Path) -> None:
+def borrow_mirror_objects(repo: Path, mirror_repo: Path) -> None:
     """Point the job repository's object database at the mirror's objects.
 
     A local fetch's cost is upload-pack re-deltaing the whole reachable closure
@@ -476,7 +528,7 @@ def ensure_commits(
                 )
                 if resolved != sha:
                     fail(PIN_MISMATCH, f"{mirror_repo}:{demand_ref} resolves to {resolved}, expected {sha}")
-            _borrow_mirror_objects(repo, prepared_repos[0])
+            borrow_mirror_objects(repo, prepared_repos[0])
             for sha in missing:
                 if not has_commit(repo, sha):
                     fail(FETCH_FAILED, f"{sha} unresolvable after borrowing {prepared_repos[0]} objects")

@@ -19,6 +19,8 @@ consumer on its existing fail-closed reason codes.
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -207,7 +209,7 @@ class _Spies:
         monkeypatch.setattr(NEI, "_silo_audit_get", self._fake_silo_audit_get)
         monkeypatch.setattr(NEI, "_gh_run_download", self._fake_gh_run_download)
 
-    def _spy_run_git(self, argv, *, cwd=None, timeout_s):
+    def _spy_run_git(self, argv, *, cwd=None, timeout_s, env=None):
         self.git_argvs.append(list(argv))
         if "fetch" in argv:
             self.fetch_timeouts.append(timeout_s)
@@ -219,7 +221,7 @@ class _Spies:
             raise subprocess.TimeoutExpired(argv, timeout_s)
         if self.git_fail_mode == "init_fail" and "init" in argv:
             return subprocess.CompletedProcess(argv, returncode=1)
-        return self._real_run_git(argv, cwd=cwd, timeout_s=timeout_s)
+        return self._real_run_git(argv, cwd=cwd, timeout_s=timeout_s, env=env)
 
     def _fake_silo_audit_get(self, key, timeout_s):
         self.silo_keys.append(key)
@@ -351,6 +353,135 @@ def test_anchor_projection_shares_total_git_deadline(caller_repo, monkeypatch):
 
 
 # ── end-to-end: collector + evaluate (production record_dispositions entry) ──
+
+
+def test_missing_service_module_is_reported_without_fetch(caller_repo, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(NEI, "GATE_ROOT", tmp_path)
+    (tmp_path / "SOURCE-MODE").write_text("service\n")
+    monkeypatch.setenv("GATE_HUB_GIT_MIRROR_DIR", str(tmp_path))
+
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("the configured service must not fall back to origin")
+
+    monkeypatch.setattr(NEI, "_run_git", unexpected_git)
+    assert NEI.collect_anchor_updates(
+        findings=[{"id": "anchor-id", "file": ANCHOR_FILE, "line": 187,
+                   "quote": f"ANCHOR_187 = '{LITERAL}'"}],
+        repository=REPOSITORY, previous_head_sha=caller_repo["sha_a"],
+        current_head_sha=caller_repo["sha_b"], token="test-token",
+    ) is None
+    assert (
+        f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=source_module_unavailable: {tmp_path}/scripts/gate_source.py"
+        in capsys.readouterr().out
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["anchor", "neighbor"])
+@pytest.mark.parametrize("fault", [None, "missing", "mismatch", "prepare", "blob"])
+def test_service_cross_round_reads_only_the_locked_mirror(caller_repo, monkeypatch, tmp_path, capsys, entrypoint, fault):
+    sha_a, sha_b = caller_repo["sha_a"], caller_repo["sha_b"]
+    source = caller_repo["repo"]
+    if fault == "blob":
+        # An unchanged tree makes diff succeed even though show and grep need the blob.
+        _git(source, "checkout", "--quiet", "--detach", sha_a)
+        _git(source, "commit", "--allow-empty", "-m", "same tree")
+        sha_b = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+    root = tmp_path / "service"
+    mirror = root / f"{REPOSITORY}.git"
+    mirror.parent.mkdir(parents=True)
+    _git(tmp_path, "clone", "--quiet", "--bare", str(source), str(mirror))
+    if fault == "blob":
+        blob = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", f"{sha_a}:{ANCHOR_FILE}"], text=True,
+        ).strip()
+        (mirror / "objects" / blob[:2] / blob[2:]).unlink()
+    _git(mirror, "remote", "set-url", "origin", "https://127.0.0.1:1/unreachable")
+    _git(mirror, "update-ref", f"refs/demand/{sha_a}", sha_a)
+    if fault != "missing":
+        _git(mirror, "update-ref", f"refs/demand/{sha_b}", sha_a if fault == "mismatch" else sha_b)
+    (mirror / "consume.lock").touch()
+    (root / "SOURCE-MODE").write_text("service\n")
+    # An active replace ref would erase the drift if the reader allowed it.
+    _git(mirror, "replace", sha_b, sha_a)
+    (Path(os.environ["HOME"]) / ".gitconfig").write_text(
+        '[url "https://127.0.0.1:1/"]\n\tinsteadOf = https://github.com/\n',
+    )
+    prepare_log = tmp_path / "prepare.jsonl"
+    prepare = root / "git-source-prepare"
+    prepare.write_text(
+        f"#!{sys.executable}\nimport fcntl, json, sys\n"
+        f"with open({str(prepare_log)!r}, 'a') as log: print(json.dumps(sys.argv[1:]), file=log)\n"
+        f"with open({str(mirror / 'consume.lock')!r}) as lock:\n"
+        "    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        f"    if {fault == 'prepare'!r}: sys.exit(23)\n"
+        "    print('GIT-SOURCE-PREPARE-V1 {\"source\":\"hit\"}', file=sys.stderr)\n"
+    )
+    prepare.chmod(0o755)
+    git_log = tmp_path / "git.jsonl"
+    git = tmp_path / "git"
+    git.write_text(
+        f"#!{sys.executable}\nimport fcntl, json, os, sys\n"
+        f"with open({str(mirror / 'consume.lock')!r}) as lock:\n"
+        "    try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "    except BlockingIOError: locked = True\n"
+        "    else: locked = False\n"
+        "env = [os.getenv(k) for k in ('GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_NO_REPLACE_OBJECTS')]\n"
+        f"with open({str(git_log)!r}, 'a') as log:\n"
+        "    print(json.dumps([sys.argv[1:], os.getcwd(), locked, env]), file=log)\n"
+        f"os.execv({shutil.which('git')!r}, ['git', *sys.argv[1:]])\n"
+    )
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "")
+    monkeypatch.setenv("GATE_HUB_GIT_MIRROR_DIR", str(root))
+
+    if entrypoint == "anchor":
+        result = NEI.collect_anchor_updates(
+            findings=[{"id": "anchor-id", "file": ANCHOR_FILE, "line": 187,
+                       "quote": f"ANCHOR_187 = '{LITERAL}'"}],
+            repository=REPOSITORY, previous_head_sha=sha_a, current_head_sha=sha_b, token="test-token",
+        )
+        assert result == (None if fault else {"anchor-id": 190})
+        marker = "GATE-ANCHOR-CLOSURE-UNAVAILABLE"
+    else:
+        audit = _audit(sha_a, [_finding_def("t-id", 187)])
+        spy = _Spies(monkeypatch, issued_audit=audit)
+        receipt = _receipt(sha_a, CONV.canonical_audit_digest(audit))
+        receipts = (receipt,) if fault else (receipt, receipt)
+        result, _ = _collect(spy, receipts=receipts, sha_a=sha_a, sha_b=sha_b)
+        if fault:
+            assert result == {}
+        else:
+            evidence = result[receipt.finding_key]
+            assert (evidence.anchor_line_current, evidence.rerun_exit_code, evidence.rerun_match_count) == (190, 0, 1)
+        marker = "GATE-NEIGHBOR-EVIDENCE-UNAVAILABLE"
+
+    if fault:
+        reason = {
+            "missing": "SOURCE-DEMAND-REF-MISSING", "mismatch": "SOURCE-PIN-MISMATCH",
+            "prepare": "SOURCE-CLIENT-FAILED",
+            "blob": "git_show_failed" if entrypoint == "anchor" else "counterevidence_rerun_failed",
+        }[fault]
+        assert any(marker in line and f"reason={reason}" in line for line in capsys.readouterr().out.splitlines())
+    calls = [json.loads(line) for line in prepare_log.read_text().splitlines()]
+    assert [argv[:5] for argv in calls] == [
+        ["--repository", REPOSITORY, "--commit", sha, "--deadline-epoch"]
+        for sha in ((sha_a,) if fault == "prepare" else (sha_a, sha_b))
+    ]
+    assert all(len(argv) == 6 and int(argv[5]) > 0 for argv in calls)
+    events = [json.loads(line) for line in git_log.read_text().splitlines()] if git_log.exists() else []
+    assert all(locked and env == ["safe.directory", str(mirror), "1"] for _, _, locked, env in events)
+    assert not any({"fetch", "remote", "init"}.intersection(argv) for argv, *_ in events)
+    if not fault:
+        reads = [argv for argv, cwd, *_ in events if cwd == str(mirror)]
+        assert reads
+        if entrypoint == "neighbor":
+            assert [argv for argv in reads if argv[0] == "grep"] == [
+                ["grep", "-n", "-F", "-e", LITERAL, sha_b, "--", ANCHOR_FILE],
+            ] * 2
+        else:
+            assert {"ls-tree", "diff", "show"} <= {arg for argv in reads for arg in argv}
+    assert (mirror / "objects").is_dir() and (mirror / "consume.lock").is_file()
 
 
 def test_end_to_end_drifted_receipt_is_consumed_as_neighbor(caller_repo, monkeypatch, capsys):

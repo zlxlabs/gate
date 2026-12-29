@@ -23,14 +23,14 @@ Subcommands:
 - `verify --repo-dir <git_dir> --base-sha <40hex> --head-sha <40hex> [--github-output <path>]`
   (also the default when no subcommand is given)
 - `fetch-and-verify --remote-url <url> --base-sha <40hex> --head-sha <40hex> ...`
-  Shallow-fetches only base/head/culprit into a temporary repo, then runs the
-  exact same local verification.
+  Prepares a temporary repository for the same local verification.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import importlib.util
 import os
 import re
 import shutil
@@ -42,6 +42,11 @@ import time
 from pathlib import Path
 from typing import Mapping, Sequence
 from urllib.parse import urlparse
+
+_SOURCE_SPEC = importlib.util.spec_from_file_location("gate_source", Path(__file__).with_name("gate_source.py"))
+assert _SOURCE_SPEC and _SOURCE_SPEC.loader
+gate_source = importlib.util.module_from_spec(_SOURCE_SPEC)
+_SOURCE_SPEC.loader.exec_module(gate_source)
 
 
 FAILURE_MARKER = "PURE-REVERT-VERIFY-FAILED"
@@ -204,9 +209,13 @@ def _verify_pure_revert_inner(
     *,
     git_timeout: float,
     env: Mapping[str, str] | None,
+    deadline: float | None = None,
 ) -> tuple[bool, str]:
+    def timeout() -> float:
+        return git_timeout if deadline is None else _budget_timeout(git_timeout, deadline)
+
     head_proc = _run_git(
-        repo_dir, ["cat-file", "commit", head_sha], timeout=git_timeout, env=env
+        repo_dir, ["cat-file", "commit", head_sha], timeout=timeout(), env=env
     )
     if head_proc.returncode != 0:
         return False, f"head commit {head_sha} unreadable: {_one_line(head_proc.stderr, 200)}"
@@ -220,7 +229,7 @@ def _verify_pure_revert_inner(
         return False, culprit_err
 
     base_chain = _first_parent_chain(
-        repo_dir, base_sha, git_timeout=git_timeout, env=env
+        repo_dir, base_sha, git_timeout=timeout(), env=env
     )
     if base_chain is None:
         return False, f"rev-list --first-parent failed for base {base_sha}"
@@ -231,7 +240,7 @@ def _verify_pure_revert_inner(
         )
 
     culprit_proc = _run_git(
-        repo_dir, ["cat-file", "commit", culprit_sha], timeout=git_timeout, env=env
+        repo_dir, ["cat-file", "commit", culprit_sha], timeout=timeout(), env=env
     )
     if culprit_proc.returncode != 0:
         return False, f"culprit commit {culprit_sha} missing/unreadable"
@@ -245,7 +254,7 @@ def _verify_pure_revert_inner(
     parent_exists = _run_git(
         repo_dir,
         ["cat-file", "-e", f"{culprit_first_parent}^{{commit}}"],
-        timeout=git_timeout,
+        timeout=timeout(),
         env=env,
     )
     if parent_exists.returncode != 0:
@@ -266,7 +275,7 @@ def _verify_pure_revert_inner(
                 diff_from,
                 diff_to,
             ],
-            timeout=git_timeout,
+            timeout=timeout(),
             env=env,
         )
         if diff.returncode != 0:
@@ -284,7 +293,7 @@ def _verify_pure_revert_inner(
             parent_sha,
             culprit_first_parent,
         ],
-        timeout=git_timeout,
+        timeout=timeout(),
         env=env,
     )
     if merged.returncode != 0:
@@ -355,6 +364,30 @@ def _build_fetch_env(work_dir: Path, remote_url: str) -> dict[str, str]:
     return env
 
 
+def _verify_from_mirror(
+    remote_url: str, base_sha: str, head_sha: str, *, git_timeout: float, deadline: float,
+) -> tuple[bool, str]:
+    repository = urlparse(remote_url).path.strip("/").removesuffix(".git")
+    deadline_epoch = int(time.time() + _budget_timeout(float("inf"), deadline))
+    with gate_source.consume_mirror(repository, (base_sha, head_sha), deadline_epoch=deadline_epoch) as mirror:
+        with tempfile.TemporaryDirectory(prefix="verify-pure-revert-") as tmp:
+            work_dir = Path(tmp)
+            _ACTIVE_TEMP_DIRS.add(work_dir)
+            try:
+                env = gate_source.mirror_git_env(mirror)
+                init = _run_git(
+                    work_dir, ["init", "--quiet"], timeout=_budget_timeout(git_timeout, deadline), env=env,
+                )
+                if init.returncode != 0:
+                    return False, f"git init failed rc={init.returncode}"
+                gate_source.borrow_mirror_objects(work_dir, mirror)
+                return _verify_pure_revert_inner(
+                    work_dir, base_sha, head_sha, git_timeout=git_timeout, env=env, deadline=deadline,
+                )
+            finally:
+                _ACTIVE_TEMP_DIRS.discard(work_dir)
+
+
 def fetch_and_verify(
     remote_url: str,
     base_sha: str,
@@ -366,7 +399,7 @@ def fetch_and_verify(
     git_timeout: float = 8.0,
     total_budget: float = FETCH_TOTAL_BUDGET_SECONDS,
 ) -> tuple[bool, str]:
-    """Fetch minimal shallow closure into a temp repo, then verify purely."""
+    """Set up local objects for pure-revert verification in a private repository."""
     if not _is_hex_sha(base_sha) or not _is_hex_sha(head_sha):
         return False, "invalid base_sha/head_sha format (expected 40 hex)"
     if depth < 2 or depth > MAX_FETCH_DEPTH:
@@ -379,6 +412,8 @@ def fetch_and_verify(
     head_sha = head_sha.lower()
     deadline = time.monotonic() + total_budget
     try:
+        if gate_source.declared_mode() == gate_source.MODE_SERVICE:
+            return _verify_from_mirror(remote_url, base_sha, head_sha, git_timeout=git_timeout, deadline=deadline)
         with tempfile.TemporaryDirectory(prefix="verify-pure-revert-") as tmp:
             work_dir = Path(tmp)
             _ACTIVE_TEMP_DIRS.add(work_dir)
@@ -550,7 +585,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     verify_p.add_argument("--git-timeout", type=float, default=DEFAULT_GIT_TIMEOUT)
 
     fetch_p = sub.add_parser(
-        "fetch-and-verify", help="Shallow-fetch base/head/culprit into a temp repo, then verify."
+        "fetch-and-verify", help="Prepare base/head from the declared Git source, then verify."
     )
     fetch_p.add_argument("--remote-url", required=True)
     fetch_p.add_argument("--base-sha", required=True)
