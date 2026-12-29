@@ -23,7 +23,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -54,16 +54,23 @@ def _load_convergence():
 
 
 _CONVERGENCE = _load_convergence()
-_SOURCE_SPEC = importlib.util.spec_from_file_location(
-    "gate_source", GATE_ROOT / "scripts" / "gate_source.py",
-)
-assert _SOURCE_SPEC and _SOURCE_SPEC.loader
-gate_source = importlib.util.module_from_spec(_SOURCE_SPEC)
-_SOURCE_SPEC.loader.exec_module(gate_source)
 
 
 class _CallerGitUnavailable(RuntimeError):
     """Caller Git evidence could not be read."""
+
+
+@cache
+def _load_gate_source(path: Path):
+    spec = importlib.util.spec_from_file_location("gate_source", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except FileNotFoundError as error:
+        raise _CallerGitUnavailable(f"source_module_unavailable: {error.filename}") from error
+    return module
+
 
 # Same canonical-or-legacy-raw digest equality rule the consumer applies.
 _receipt_audit_digest_matches = _CONVERGENCE._receipt_audit_digest_matches
@@ -212,7 +219,7 @@ def collect_anchor_updates(
             return _project_anchor_updates(
                 run_git, candidates, previous_head_sha, current_head_sha, deadline, from_mirror,
             )
-    except (gate_source.SourceError, _CallerGitUnavailable) as error:
+    except _CallerGitUnavailable as error:
         print(f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={error}")
         return None
     except subprocess.TimeoutExpired:
@@ -508,7 +515,7 @@ class _Collector:
                 return self._read_neighbor(
                     run_git, receipt_scope, receipt_argv, anchor_file, anchor_line, key_sha, tolerance, from_mirror,
                 )
-        except (gate_source.SourceError, _CallerGitUnavailable, OSError) as error:
+        except (_CallerGitUnavailable, OSError) as error:
             self._fail(key_sha, str(error))
             return None
 
@@ -582,16 +589,22 @@ class _Collector:
 
     @contextmanager
     def _caller_git(self, *shas: str, deadline: Optional[float] = None):
-        if gate_source.declared_mode() == gate_source.MODE_SERVICE:
-            budget = (gate_source.budget_secs() if deadline is None else
-                      _bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline))
-            with gate_source.consume_mirror(
-                self._repository, shas, deadline_epoch=int(time.time() + budget),
-                prepared=self._prepared_heads,
-            ) as mirror:
-                env = dict(gate_source.mirror_git_env(mirror), GIT_DIR=str(mirror))
-                yield partial(_run_git, cwd=mirror, env=env), True
-            return
+        # Standalone aggregator checkouts need no source module on undeclared hosts.
+        if os.environ.get("GATE_HUB_GIT_MIRROR_DIR", "").strip():
+            gate_source = _load_gate_source(GATE_ROOT / "scripts" / "gate_source.py")
+            try:
+                if gate_source.declared_mode() == gate_source.MODE_SERVICE:
+                    budget = (gate_source.budget_secs() if deadline is None else
+                              _bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline))
+                    with gate_source.consume_mirror(
+                        self._repository, shas, deadline_epoch=int(time.time() + budget),
+                        prepared=self._prepared_heads,
+                    ) as mirror:
+                        env = dict(gate_source.mirror_git_env(mirror), GIT_DIR=str(mirror))
+                        yield partial(_run_git, cwd=mirror, env=env), True
+                    return
+            except gate_source.SourceError as error:
+                raise _CallerGitUnavailable(str(error)) from error
 
         if self._caller_dir is None and (reason := self._init_caller_repo(deadline=deadline)):
             raise _CallerGitUnavailable(reason)

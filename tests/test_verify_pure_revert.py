@@ -7,6 +7,7 @@ written to a temporary `GITHUB_OUTPUT` file.
 """
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
 import shutil
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -681,14 +683,14 @@ def _write_git_wrapper(bin_dir: Path, body: str) -> None:
     script.chmod(0o755)
 
 
-@pytest.mark.parametrize("fault", [None, "pin", "history"])
-def test_fetch_and_verify_uses_locked_mirror_alternates(tmp_path, fault):
+@pytest.mark.parametrize("fault", [None, "pin", "history", "budget"])
+def test_fetch_and_verify_uses_locked_mirror_alternates(tmp_path, fault, monkeypatch):
     repo = _init_repo(tmp_path)
     culprit_parent = _head(repo)
     culprit = _write_commit(repo, {"app.py": "bad\n"}, "culprit")
     base = _write_commit(repo, {"side.txt": "keep\n"}, "unrelated change")
     head = _make_revert_branch(repo, culprit)
-    root = tmp_path / "mirror"
+    root = tmp_path / "mirror:cache"
     mirror = root / "zlxlabs/caller.git"
     mirror.parent.mkdir(parents=True)
     _git(repo, "clone", "--quiet", "--bare", str(repo), str(mirror))
@@ -713,6 +715,7 @@ def test_fetch_and_verify_uses_locked_mirror_alternates(tmp_path, fault):
     bin_dir = tmp_path / "bin"
     commands = tmp_path / "git-argv"
     merge_env = tmp_path / "merge-env"
+    merge_alternates = tmp_path / "merge-alternates"
     _write_git_wrapper(bin_dir, f"""
 set -eu
 printf '%s\\n' "$@" >> {str(commands)!r}
@@ -723,6 +726,7 @@ for arg in "$@"; do
     merge-tree)
       printf '%s\\n' "$PWD" "${{GIT_ALTERNATE_OBJECT_DIRECTORIES:-}}" "$GIT_CONFIG_SYSTEM" \\
         > {str(merge_env)!r}
+      cp .git/objects/info/alternates {str(merge_alternates)!r}
       ;;
   esac
 done
@@ -730,21 +734,46 @@ exec "$REAL_GIT" "$@"
 """)
     tmp_repos = tmp_path / "work"
     tmp_repos.mkdir()
-    proc, outputs = _run_script(
-        tmp_path, None, base, head, subcommand="fetch-and-verify",
-        extra_args=["--remote-url", unreachable],
-        env_extra={"GATE_HUB_GIT_MIRROR_DIR": str(root), "GIT_ALLOW_PROTOCOL": "",
-                   "TMPDIR": str(tmp_repos), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert outputs == {"pure_revert": "false" if fault else "true"}, proc.stderr
-    if fault:
-        reason = "SOURCE-PIN-MISMATCH" if fault == "pin" else "rev-list --first-parent failed"
-        assert "PURE-REVERT-VERIFY-FAILED" in proc.stderr and reason in proc.stderr
+    env_extra = {"GATE_HUB_GIT_MIRROR_DIR": str(root), "GIT_ALLOW_PROTOCOL": "",
+                 "TMPDIR": str(tmp_repos), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    if fault == "budget":
+        spec = importlib.util.spec_from_file_location("budget_revert_verifier", SCRIPT)
+        assert spec and spec.loader
+        verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(verifier)
+        for name, value in env_extra.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(verifier.tempfile, "tempdir", str(tmp_repos))
+        elapsed = 0.0
+        monkeypatch.setattr(verifier, "time", SimpleNamespace(time=time.time, monotonic=lambda: elapsed))
+        run_git = verifier._run_git
+
+        def spend_budget_on_head(cwd, args, **kwargs):
+            nonlocal elapsed
+            result = run_git(cwd, args, **kwargs)
+            if args == ["cat-file", "commit", head]:
+                elapsed = 11.0
+            return result
+
+        monkeypatch.setattr(verifier, "_run_git", spend_budget_on_head)
+        pure, reason = verifier.fetch_and_verify(unreachable, base, head, total_budget=10.0)
+        assert not pure and "total budget exhausted" in reason
+        assert "rev-list" not in commands.read_text().splitlines()
     else:
-        cwd, alternate, config_system = merge_env.read_text().splitlines()
-        assert Path(cwd).parent == tmp_repos
-        assert alternate == str(mirror / "objects") and config_system == os.devnull
+        proc, outputs = _run_script(
+            tmp_path, None, base, head, subcommand="fetch-and-verify",
+            extra_args=["--remote-url", unreachable], env_extra=env_extra,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert outputs == {"pure_revert": "false" if fault else "true"}, proc.stderr
+        if fault:
+            reason = "SOURCE-PIN-MISMATCH" if fault == "pin" else "rev-list --first-parent failed"
+            assert "PURE-REVERT-VERIFY-FAILED" in proc.stderr and reason in proc.stderr
+        else:
+            cwd, alternate_env, config_system = merge_env.read_text().splitlines()
+            assert Path(cwd).parent == tmp_repos
+            assert alternate_env == "" and config_system == os.devnull
+            assert merge_alternates.read_bytes() == f"{mirror / 'objects'}\n".encode()
     argv = prepare_log.read_text().splitlines()
     assert len(argv) == 12
     assert argv[:5] == ["--repository", "zlxlabs/caller", "--commit", base, "--deadline-epoch"]

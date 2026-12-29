@@ -439,7 +439,7 @@ def has_commit(repo: Path, sha: str) -> bool:
     ).returncode == 0
 
 
-def _borrow_mirror_objects(repo: Path, mirror_repo: Path) -> None:
+def borrow_mirror_objects(repo: Path, mirror_repo: Path) -> None:
     """Point the job repository's object database at the mirror's objects.
 
     A local fetch's cost is upload-pack re-deltaing the whole reachable closure
@@ -528,7 +528,7 @@ def ensure_commits(
                 )
                 if resolved != sha:
                     fail(PIN_MISMATCH, f"{mirror_repo}:{demand_ref} resolves to {resolved}, expected {sha}")
-            _borrow_mirror_objects(repo, prepared_repos[0])
+            borrow_mirror_objects(repo, prepared_repos[0])
             for sha in missing:
                 if not has_commit(repo, sha):
                     fail(FETCH_FAILED, f"{sha} unresolvable after borrowing {prepared_repos[0]} objects")

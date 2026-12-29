@@ -355,6 +355,27 @@ def test_anchor_projection_shares_total_git_deadline(caller_repo, monkeypatch):
 # ── end-to-end: collector + evaluate (production record_dispositions entry) ──
 
 
+def test_missing_service_module_is_reported_without_fetch(caller_repo, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(NEI, "GATE_ROOT", tmp_path)
+    (tmp_path / "SOURCE-MODE").write_text("service\n")
+    monkeypatch.setenv("GATE_HUB_GIT_MIRROR_DIR", str(tmp_path))
+
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("the configured service must not fall back to origin")
+
+    monkeypatch.setattr(NEI, "_run_git", unexpected_git)
+    assert NEI.collect_anchor_updates(
+        findings=[{"id": "anchor-id", "file": ANCHOR_FILE, "line": 187,
+                   "quote": f"ANCHOR_187 = '{LITERAL}'"}],
+        repository=REPOSITORY, previous_head_sha=caller_repo["sha_a"],
+        current_head_sha=caller_repo["sha_b"], token="test-token",
+    ) is None
+    assert (
+        f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=source_module_unavailable: {tmp_path}/scripts/gate_source.py"
+        in capsys.readouterr().out
+    )
+
+
 @pytest.mark.parametrize("entrypoint", ["anchor", "neighbor"])
 @pytest.mark.parametrize("fault", [None, "missing", "mismatch", "prepare", "blob"])
 def test_service_cross_round_reads_only_the_locked_mirror(caller_repo, monkeypatch, tmp_path, capsys, entrypoint, fault):
