@@ -355,9 +355,7 @@ def test_main_terminal_convergence_reads_target_run_gap_and_quality_fail_primary
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [700, IDENTITY.run_id])
     monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
-    monkeypatch.setattr(AGG, "_fetch_github_terminal_history", lambda **kwargs: AGG.HistoryLoad(
-        incomplete_reasons=[f"no terminal artifact matched run {run_id}" for run_id in (700, IDENTITY.run_id)],
-    ))
+    monkeypatch.setattr(AGG, "_github_json", lambda **kwargs: {"id": 700, "status": "in_progress"})
     observed = []
     load_history = AGG._load_pr_convergence_history
     def record_loaded_history(**kwargs):

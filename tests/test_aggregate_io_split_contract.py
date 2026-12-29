@@ -164,9 +164,7 @@ def test_card3_modules_form_downward_acyclic_dag_and_pure_modules_do_not_import_
     names = PURE | CARD3
     all_dependencies = {name: _all_module_dependencies(name) for name in names}
     assert all_dependencies["gate_io.py"] == {"aggregate_models.py", "convergence.py"}
-    assert all_dependencies["terminal_history.py"] == {
-        "aggregate_models.py", "decision.py", "convergence.py", "gate_action.py", "gate_io.py",
-    }
+    assert all_dependencies["terminal_history.py"] == {"aggregate_models.py"}
     assert all_dependencies["previous_context.py"] == {
         "aggregate_models.py", "finding_relations.py", "convergence.py", "gate_io.py",
         "terminal_history.py", "carry_findings.py", "neighbor_evidence.py", "decision.py",
@@ -177,9 +175,7 @@ def test_card3_modules_form_downward_acyclic_dag_and_pure_modules_do_not_import_
     assert edges["finding_relations.py"] == {"aggregate_models.py"}
     assert edges["decision.py"] == {"aggregate_models.py", "disposition_projection.py"}
     assert edges["gate_io.py"] == {"aggregate_models.py"}
-    assert edges["terminal_history.py"] == {
-        "aggregate_models.py", "decision.py", "gate_io.py",
-    }
+    assert edges["terminal_history.py"] == {"aggregate_models.py"}
     assert edges["previous_context.py"] == {
         "aggregate_models.py", "finding_relations.py", "gate_io.py", "terminal_history.py", "decision.py",
     }

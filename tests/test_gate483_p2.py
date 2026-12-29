@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 import sys
 import urllib.request
-import zipfile
 
 import pytest
 
@@ -130,7 +129,7 @@ def test_publish_only_rejects_terminal_for_another_round(monkeypatch, tmp_path, 
     assert receipt["exception_type"] == "ValueError"
 
 
-@pytest.mark.parametrize("archive", ["complete", "missing", "github-only"])
+@pytest.mark.parametrize("archive", ["complete", "missing"])
 def test_gate_workflow_history_controls_terminal_and_followup(monkeypatch, tmp_path, capsys, archive):
     carry_head = json.loads(PRODUCER_FIXTURE.read_bytes())["head_sha"]
     prior_scope = replace(SCOPE, head_sha=carry_head)
@@ -161,11 +160,7 @@ else:
     monkeypatch.setenv("SILO_STORE", str(store))
     monkeypatch.setenv("SILO_ENDPOINT", "fixture")
     monkeypatch.setenv("GITHUB_TOKEN", "fixture")
-    bundle = io.BytesIO()
-    with zipfile.ZipFile(bundle, "w") as zipped:
-        zipped.writestr("gate-terminal.json", prior[101].read_bytes())
     metadata_calls, queried = [], []
-    download = "https://api.github.com/artifacts/101/zip"
 
     def transport(request, timeout):
         path = request.full_url.removeprefix(API)
@@ -181,21 +176,11 @@ else:
                 *({"id": run, "workflow_id": 310062982, "path": ".github/workflows/gate.yml"}
                   for run in (103, 102, 101, 100)),
             ]})
-        if path.startswith("/actions/artifacts?"):
-            return _response({"artifacts": []})  # No dispositions.
         queried.append(path)
-        if path == download:
-            return io.BytesIO(bundle.getvalue())
-        if path == "/actions/runs/101/artifacts" and archive == "github-only":
-            return _response({"artifacts": [{
-                "name": f"{artifact}-101-1", "expired": False, "archive_download_url": download,
-            }]})
-        if path == "/actions/runs/101" and archive == "missing":
-            # A failed run is not a proven draft skip, so the history gap remains.
-            return _response({"id": 101, "event": "pull_request", "status": "completed",
-                              "conclusion": "failure", "run_attempt": 1})
-        assert path in tuple(f"/actions/runs/{run}/artifacts" for run in (101, 103, 104))
-        return _response({"artifacts": []})
+        assert path == "/actions/runs/101" and archive == "missing"
+        # A failed run is not a proven draft skip, so the history gap remains.
+        return _response({"id": 101, "event": "pull_request", "status": "completed",
+                          "conclusion": "failure", "run_attempt": 1})
 
     def put(run, source):
         key = tmp_path / "objects" / "d30" / "123" / f"{artifact}-{run}-1" / "gate-terminal.json"
@@ -203,18 +188,11 @@ else:
         key.write_bytes(source.read_bytes())
 
     monkeypatch.setattr(urllib.request, "urlopen", transport)
-    # Artifact downloads use a separate opener to keep auth off redirects.
     monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, request, timeout: transport(request, timeout))
     for run, source in prior.items():
         if run != 101 or archive == "complete":
             put(run, source)
-    expected_queries = ["/actions/runs/103/artifacts"]
-    if archive != "complete":
-        expected_queries.append("/actions/runs/101/artifacts")
-    if archive == "missing":
-        expected_queries.append("/actions/runs/101")
-    elif archive == "github-only":
-        expected_queries.append(download)
+    expected_queries = ["/actions/runs/101"] if archive == "missing" else []
 
     assert AGG.main(argv) == 0
     shadow = json.loads(terminal.read_bytes())["convergence_shadow"]

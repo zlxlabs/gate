@@ -42,8 +42,6 @@ def _routes(*runs):
     return {
         f"{API}/pulls/{PR}": {"head": {"ref": "topic"}, "base": {"repo": REPOSITORY}},
         LIST: {"total_count": len(runs), "workflow_runs": list(runs)},
-        f"{API}/actions/artifacts?per_page=100&page=1": {"artifacts": []},
-        **{f"{RUNS}/{run['id']}/artifacts": {"artifacts": []} for run in runs},
     }
 
 
@@ -166,7 +164,7 @@ def test_inconsistent_draft_jobs_keep_history_unavailable(
 
     result, ids, history = load_history(routes)
     assert (result, ids, history.target_run_ids) == ("history_unavailable", (), (CURRENT, 501))
-    assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=github_history_incomplete" in capsys.readouterr().out
+    assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal" in capsys.readouterr().out
 
 
 def test_gate_job_skip_condition_is_only_converted_to_draft():
@@ -307,14 +305,12 @@ else:
 
     baseline = _routes(*prior_runs, _run(CURRENT))
     mixed = _routes(*prior_runs, _run(CURRENT), _run(951, _association(PR + 1)), _run(952, _association(PR)))
-    del mixed[f"{RUNS}/951/artifacts"]  # the other PR must not reach the artifact transport
     mixed[f"{RUNS}/952"] = {"id": 952, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1}
     mixed[f"{RUNS}/952/attempts/1/jobs?per_page=100"] = {"total_count": 3, "jobs": [
         *_jobs(952)["jobs"], *_jobs(952, name="gate / primary")["jobs"],
         *_jobs(952, name="gate / quality")["jobs"],
     ]}
     gap = {**mixed, LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953))[LIST],
-           f"{RUNS}/953/artifacts": {"artifacts": []},
            f"{RUNS}/953": {"id": 953, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1},
            f"{RUNS}/953/attempts/1/jobs?per_page=100": _jobs(953, conclusion="success")}
     for routes, rounds, action in (

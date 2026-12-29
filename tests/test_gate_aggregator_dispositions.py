@@ -725,12 +725,6 @@ def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_does_not_reload(
         AGG, "load_previous_round_findings",
         lambda **kwargs: {"available": False, "detail": "fixture", "findings": []},
     )
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(
-            incomplete_reasons=["no terminal artifact matched gate-terminal-v1-123-"],
-        ),
-    )
     terminal_prefix_calls = []
 
     def fake_silo_cli(argv, timeout_s):

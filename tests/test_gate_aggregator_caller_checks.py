@@ -156,21 +156,14 @@ def test_primary_verdict_is_transported_from_validated_audit_to_terminal_history
     assert row["primary_verdict"] == verdict
 
 @pytest.mark.parametrize("verdict", ["not-a-primary-verdict", "not_expected", "waived"])
-def test_invalid_primary_verdict_marks_terminal_history_incomplete(monkeypatch, verdict):
+def test_invalid_primary_verdict_marks_terminal_history_incomplete(verdict):
     record = json.loads(_canary_terminal_bytes())
     record["primary_verdict"] = verdict
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("gate-terminal.json", json.dumps(record))
-    monkeypatch.setattr(AGG, "_download_terminal_zip", lambda **kwargs: archive.getvalue())
     history = AGG.HistoryLoad()
 
-    AGG._consume_terminal_artifact(
-        history,
-        artifact={"name": "gate-terminal-v1-1327629472-test", "expired": False,
-                  "archive_download_url": "https://api.github.com/artifacts/1/zip"},
-        token="test-token", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID,
-        pr_number=42,
+    AGG._consume_silo_terminal_json(
+        history, name="gate-terminal-v1-1327629472-test", raw=json.dumps(record).encode(),
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
     )
 
     assert history.rows == []
@@ -344,12 +337,6 @@ def _canary_terminal_bytes(gate_result="pass", *, run_id=_CANARY_RUN_ID, run_att
         "reason_code": "primary_pass" if gate_result == "pass" else "primary_findings",
     }
     return json.dumps(record).encode()
-
-def _canary_terminal_zip(gate_result="pass", **kwargs):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as bundle:
-        bundle.writestr("gate-terminal.json", _canary_terminal_bytes(gate_result, **kwargs))
-    return buf.getvalue()
 
 def _primary_convergence_row(
     run_id, attempt, verdict, *, primary_result=None, skip_reason=None, audit_available=None,
