@@ -2,8 +2,10 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -282,6 +284,105 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
     if mode != "unavailable":
         git("push", "origin", "HEAD:main")
     return remote, old_sha, new_sha, third_sha
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "mismatch", "prepare", "blob", "source-module"])
+def test_exact_anchor_reads_only_the_locked_service_mirror(tmp_path, monkeypatch, capsys, fault):
+    pc = AGG._PREVIOUS_CONTEXT
+    remote, old, new, _ = _anchor_git_heads(tmp_path, "shift-delete")
+    root = tmp_path / "service"
+    mirror = root / "owner/repo.git"
+    mirror.parent.mkdir(parents=True)
+    remote.rename(mirror)
+
+    def git(*argv, **kwargs):
+        return subprocess.check_output(["git", "-C", str(mirror), *argv], text=True, **kwargs).strip()
+
+    if fault == "blob":
+        tree = git("rev-parse", f"{old}^{{tree}}")
+        new = git("-c", "user.name=Gate", "-c", "user.email=gate@example.invalid",
+                  "commit-tree", tree, "-p", old, input="same tree\n")
+        blob = git("rev-parse", f"{old}:src/check.py")
+        (mirror / "objects" / blob[:2] / blob[2:]).unlink()
+    git("update-ref", f"refs/demand/{old}", old)
+    if fault != "missing":
+        git("update-ref", f"refs/demand/{new}", old if fault == "mismatch" else new)
+    git("replace", new, old)
+    (root / "SOURCE-MODE").write_text("service\n")
+    lock = mirror / "consume.lock"
+    lock.touch()
+    prepare_log = tmp_path / "prepare.jsonl"
+    prepare = root / "git-source-prepare"
+    prepare.write_text(
+        f"#!{sys.executable}\nimport fcntl, json, sys\n"
+        f"with open({str(prepare_log)!r}, 'a') as log: print(json.dumps(sys.argv[1:]), file=log)\n"
+        f"with open({str(lock)!r}) as lock: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        f"if {fault == 'prepare'!r}: sys.exit(23)\n"
+        "print('GIT-SOURCE-PREPARE-V1 {\"source\":\"hit\"}', file=sys.stderr)\n"
+    )
+    prepare.chmod(0o755)
+    monkeypatch.setenv("GATE_HUB_GIT_MIRROR_DIR", str(root))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "")
+    if fault == "source-module":
+        monkeypatch.setattr(pc, "GATE_ROOT", tmp_path)
+    real_git, calls = pc._run_git, []
+
+    def read_locked(argv, *, cwd, env, timeout_s):
+        import fcntl
+        assert cwd == mirror
+        assert [env[k] for k in ("GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_NO_REPLACE_OBJECTS")] == [
+            "safe.directory", str(mirror), "1",
+        ]
+        with lock.open() as handle, pytest.raises(BlockingIOError):
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        calls.append(argv)
+        return real_git(argv, cwd=cwd, env=env, timeout_s=timeout_s)
+
+    monkeypatch.setattr(pc, "_run_git", read_locked)
+    result = pc.collect_anchor_updates(
+        findings=[{"id": "p1", "file": "src/check.py", "line": 17, "quote": "exact source bytes"}],
+        repository="owner/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
+    )
+    assert result == (None if fault else {"p1": 18})
+    if fault:
+        reason = {"missing": "SOURCE-DEMAND-REF-MISSING", "mismatch": "SOURCE-PIN-MISMATCH",
+                  "prepare": "SOURCE-CLIENT-FAILED", "blob": "git_show_failed",
+                  "source-module": f"source_module_unavailable: {tmp_path}/scripts/gate_source.py"}[fault]
+        assert f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={reason}" in capsys.readouterr().out
+    prepared = [json.loads(line) for line in prepare_log.read_text().splitlines()] if prepare_log.exists() else []
+    heads = () if fault == "source-module" else (old,) if fault == "prepare" else (old, new)
+    assert [args[:5] for args in prepared] == [
+        ["--repository", "owner/repo", "--commit", sha, "--deadline-epoch"] for sha in heads
+    ]
+    assert all(len(args) == 6 and int(args[5]) > 0 for args in prepared)
+    assert not any({"fetch", "remote", "init"}.intersection(argv) for argv in calls)
+    if not fault:
+        assert {"ls-tree", "diff", "show"} <= {arg for argv in calls for arg in argv}
+    assert (mirror / "objects").is_dir() and lock.is_file()
+
+
+def test_exact_anchor_shares_total_git_deadline(tmp_path, monkeypatch):
+    pc = AGG._PREVIOUS_CONTEXT
+    remote, old, new, _ = _anchor_git_heads(tmp_path, "shift-delete")
+    monkeypatch.delenv("GATE_HUB_GIT_MIRROR_DIR", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/owner/repo.git")
+    real_git, timeouts = pc._run_git, []
+
+    def record_timeout(argv, *, cwd, timeout_s):
+        timeouts.append(timeout_s)
+        time.sleep(0.01)
+        return real_git(argv, cwd=cwd, timeout_s=timeout_s)
+
+    monkeypatch.setattr(pc, "_run_git", record_timeout)
+    assert pc.collect_anchor_updates(
+        findings=[{"id": "p1", "file": "src/check.py", "line": 17, "quote": "exact source bytes"}],
+        repository="owner/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
+    ) == {"p1": 18}
+    assert len(timeouts) >= 8
+    assert all(0 < budget <= pc._GIT_SETUP_TIMEOUT_S for budget in timeouts)
+    assert all(later < earlier for earlier, later in zip(timeouts, timeouts[1:]))
 
 @pytest.mark.parametrize(
     "case",

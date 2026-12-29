@@ -283,7 +283,6 @@ def evaluate(
     repository: str | None = None,
     prior_eligible_run_ids: Sequence[int] = (),
     convergence_history_status: str = "history_unavailable",
-    neighbor_evidence: Optional[dict[str, Any]] = None,
     arbiter_release: Any = None,
     arbiter_enforce_result: str = "",
     quality_reusable: bool = False,
@@ -499,7 +498,6 @@ def evaluate(
             audit_digest=audit_digest,
             legacy_raw_audit_digest=legacy_raw_audit_digest,
             repository=repository,
-            neighbor_evidence=neighbor_evidence,
             gate_actions=gate_actions,
         )
         # A qualified release changes only the remaining findings, not the

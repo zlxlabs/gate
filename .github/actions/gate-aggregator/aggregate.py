@@ -141,16 +141,6 @@ if _GATE_ACTION is None:
     sys.modules[_GATE_ACTION_NAME] = _GATE_ACTION
     _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
 
-# gate#297: collector for NeighborEvidence (subprocess/git/silo I/O lives
-# there; this module and convergence.py stay out of that business).
-_NEIGHBOR_EVIDENCE_SPEC = importlib.util.spec_from_file_location(
-    "gate_neighbor_evidence_from_aggregate",
-    Path(__file__).with_name("neighbor_evidence.py"),
-)
-assert _NEIGHBOR_EVIDENCE_SPEC and _NEIGHBOR_EVIDENCE_SPEC.loader
-_NEIGHBOR_EVIDENCE = importlib.util.module_from_spec(_NEIGHBOR_EVIDENCE_SPEC)
-sys.modules[_NEIGHBOR_EVIDENCE_SPEC.name] = _NEIGHBOR_EVIDENCE
-_NEIGHBOR_EVIDENCE_SPEC.loader.exec_module(_NEIGHBOR_EVIDENCE)
 _CARRY_SPEC = importlib.util.spec_from_file_location(
     "gate_carry_findings_from_aggregate", Path(__file__).with_name("carry_findings.py"))
 _CARRY = importlib.util.module_from_spec(_CARRY_SPEC)
@@ -289,7 +279,6 @@ from types import SimpleNamespace
 
 def _gate_io_ports() -> SimpleNamespace:
     return SimpleNamespace(
-        _download_terminal_zip=_download_terminal_zip,
         _github_json=_github_json,
         _github_identity=_github_identity,
         _fetch_panel_comments=_fetch_panel_comments,
@@ -297,13 +286,8 @@ def _gate_io_ports() -> SimpleNamespace:
         _patch_issue_comment=_patch_issue_comment,
         _delete_issue_comment=_delete_issue_comment,
         _read_audit_file=_read_audit_file,
-        _read_disposition_zip=_read_disposition_zip,
-        _fetch_github_disposition_receipts=_fetch_github_disposition_receipts,
-        _silo_configured=_silo_configured,
         _silo_cli=_silo_cli,
         _silo_objects_under=_silo_objects_under,
-        _fetch_silo_disposition_receipts=_fetch_silo_disposition_receipts,
-        _NoRedirectHandler=_NoRedirectHandler,
         _github_request=_github_request,
     )
 
@@ -332,7 +316,6 @@ def _previous_context_ports() -> SimpleNamespace:
         _fetch_silo_disposition_receipts=_fetch_silo_disposition_receipts,
         _GATE_ACTION=_GATE_ACTION,
         _CARRY=_CARRY,
-        _NEIGHBOR_EVIDENCE=_NEIGHBOR_EVIDENCE,
         _FINDING_RELATIONS=_FINDING_RELATIONS,
         validate_audit_identity=validate_audit_identity,
     )
@@ -396,11 +379,6 @@ def _read_audit_file(audit_dir: Optional[Path]) -> tuple[Any, Optional[str], Opt
     return _GATE_IO._read_audit_file(audit_dir=audit_dir, _ports=_gate_io_ports())
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, fp, code, msg, headers, newurl):
-        return None
-
-
 def _github_request(*, token: str, url: str, method: str = "GET", payload: Optional[dict[str, Any]] = None) -> bytes:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     request = urllib.request.Request(
@@ -430,10 +408,6 @@ def _github_request(*, token: str, url: str, method: str = "GET", payload: Optio
     if budget is not None:
         budget.timeout()
     return raw
-
-
-def _download_terminal_zip(*, token: str, url: str) -> bytes:
-    return _GATE_IO._download_terminal_zip(token=token, url=url, _ports=_gate_io_ports())
 
 
 def _github_json(*, token: str, url: str) -> Any:
@@ -468,16 +442,6 @@ def _compute_pr_primary_convergence(
     history: HistoryLoad, *, identity: Identity, primary_result: str, outcome: Outcome,
 ) -> tuple[Optional[int], Optional[bool]]:
     return _TERMINAL_HISTORY._compute_pr_primary_convergence(history=history, identity=identity, primary_result=primary_result, outcome=outcome, _ports=_terminal_history_ports())
-
-
-def _read_disposition_zip(raw: bytes) -> dict[str, Any]:
-    return _GATE_IO._read_disposition_zip(raw=raw, _ports=_gate_io_ports())
-
-
-def _fetch_github_disposition_receipts(
-    *, token: str, repository: str, repository_id: int, pr_number: int, candidate_names: tuple[str, ...] = (),
-) -> DispositionScan:
-    return _GATE_IO._fetch_github_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, candidate_names=candidate_names, _ports=_gate_io_ports())
 
 
 def _silo_configured() -> bool:
@@ -541,10 +505,9 @@ def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int) -> D
     return _GATE_IO._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
 
 
-def _fetch_disposition_receipts(
-    *, token: str, repository: str, repository_id: int, pr_number: int,
-) -> DispositionScan:
-    return _GATE_IO._fetch_disposition_receipts(token=token, repository=repository, repository_id=repository_id, pr_number=pr_number, _ports=_gate_io_ports())
+def _fetch_disposition_receipts(*, repository_id: int, pr_number: int) -> DispositionScan:
+    return (_fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
+            if _silo_configured() else DispositionScan())
 
 
 
@@ -831,34 +794,11 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
             current_run_id=identity.run_id,
             current_run_attempt=args.run_attempt,
         )
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token and scope is not None and not (is_draft and args.primary_result == "skipped"):
+    if scope is not None and not (is_draft and args.primary_result == "skipped"):
         disposition_scan = _fetch_disposition_receipts(
-            token=token, repository=args.repository, repository_id=identity.repository_id,
-            pr_number=identity.pr,
+            repository_id=identity.repository_id, pr_number=identity.pr,
         )
     waiver_receipts = disposition_scan.receipts
-
-    # gate#297 wiring: collect NeighborEvidence for drifted candidate receipts
-    # BEFORE record_dispositions runs inside evaluate().  The collector itself
-    # returns {} (with zero network/git/silo calls) when no receipt is a
-    # neighbor candidate; any per-receipt failure prints one greppable
-    # GATE-NEIGHBOR-EVIDENCE-UNAVAILABLE line and stays fail-closed.
-    neighbor_evidence: Optional[dict[str, Any]] = {}
-    if token and scope is not None and waiver_receipts:
-        neighbor_evidence = _NEIGHBOR_EVIDENCE.collect_neighbor_evidence(
-            receipts=waiver_receipts,
-            repository=args.repository,
-            repository_id=identity.repository_id,
-            pr_number=identity.pr,
-            current_head_sha=identity.head_sha,
-            audit_digest=audit_digest if audit_digest is not None else "",
-            legacy_raw_audit_digest=legacy_raw_audit_digest,
-            terminal_history_rows=(
-                silo_terminal_history.rows if silo_terminal_history is not None else ()
-            ),
-            token=token,
-        )
 
     findings: list[Any] = []
     if isinstance(audit, dict):
@@ -922,7 +862,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         repository=args.repository,
         prior_eligible_run_ids=prior_eligible_run_ids,
         convergence_history_status=convergence_history_status,
-        neighbor_evidence=neighbor_evidence,
         arbiter_release=arbiter_release,
         arbiter_enforce_result=args.arbiter_enforce_result,
     )

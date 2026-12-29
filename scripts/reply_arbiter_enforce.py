@@ -5,22 +5,9 @@ Observation record for the ``reply_arbiter_enforce`` job. Routing (``preflight``
 and recording (``record``) match the shadow channel's contract — missing or
 unreadable audits, head mismatch, and audits without ``must_respond`` end with
 zero model calls — but the schema is ``reply-arbiter-enforce/v1`` and the Silo
-prefix is ``reply-arbiter-enforce-v1-``. The job publishes the arbiter artifact
-itself (gzip+base64 job output) only when both legs exit 0; this script does
-not decide the gate. A non-zero entry is recorded and the process still exits 0
-so the job stays green and the gate sees an empty release output.
-
-``extract-agent-replies`` is the downstream-agent channel: the PR author (an agent) can
-answer ``must_respond`` findings with a fenced ``gate-author-replies-v1`` block in a PR
-comment. Only comments whose ``author_association`` is trusted (OWNER / MEMBER /
-COLLABORATOR) count, the payload must name the current head and carry
-``schema=author-replies/v1`` with a non-empty ``replies`` list, and the newest matching
-comment wins. A hit skips the simulated author leg entirely; a miss is fail-open
-(status=miss, exit 0) so the job runs the arbiter in independent-verify mode
-(no author replies; ``author_source=independent_verify``, gate-hub#3110), while
-a fetch failure is status=error, which still runs the arbiter for the audit
-trail but publishes ``author_source=fetch_failed`` — not a legal release mode,
-so the aggregator releases nothing.
+prefix is ``reply-arbiter-enforce-v1-``. The job publishes the independent
+arbiter artifact (gzip+base64 job output) only when the entry exits 0. A
+non-zero exit is recorded; this script does not decide the gate.
 """
 
 from __future__ import annotations
@@ -29,8 +16,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
-import subprocess
 import sys
 from pathlib import Path
 
@@ -39,24 +24,7 @@ from scrub_outbound import runtime_values_from_environment, scrub_outbound_text 
 
 SCHEMA_NAME = "reply-arbiter-enforce/v1"
 PREFLIGHT_MARKER = "REPLY-ARBITER-ENFORCE-PREFLIGHT"
-AGENT_REPLIES_MARKER = "REPLY-ARBITER-ENFORCE-AGENT-REPLIES"
-
-# Downstream-agent author replies channel (gate-hub#3034).
-AGENT_REPLIES_SCHEMA = "author-replies/v1"
-AGENT_REPLIES_FENCE = re.compile(
-    r"^```gate-author-replies-v1[ \t]*\r?\n(.*?)^```[ \t]*\r?$", re.MULTILINE | re.DOTALL)
-AGENT_REPLIES_STATUS_HIT = "hit"
-AGENT_REPLIES_STATUS_MISS = "miss"
-AGENT_REPLIES_STATUS_ERROR = "error"
-AGENT_REPLIES_OK = "ok"
-AGENT_REPLIES_NO_MATCHING_COMMENT = "no_matching_comment"
-AGENT_REPLIES_FETCH_FAILED = "fetch_failed"
-TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
-COMMENTS_FETCH_TIMEOUT_S = 120
-AUTHOR_SOURCE_AGENT = "agent_comment"
-AUTHOR_SOURCE_BUILTIN = "builtin_reply_author"
 AUTHOR_SOURCE_INDEPENDENT = "independent_verify"
-AUTHOR_SOURCE_FETCH_FAILED = "fetch_failed"
 
 STATUS_OK = "ok"
 STATUS_MISSING_AUDIT = "missing_audit"
@@ -147,115 +115,6 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     return 0
 
 
-def _is_agent_replies(candidate: object, head: str) -> bool:
-    """Schema, head, and a non-empty reply list: the three fields the arbiter leg needs."""
-    if not isinstance(candidate, dict):
-        return False
-    if candidate.get("schema") != AGENT_REPLIES_SCHEMA or candidate.get("head") != head:
-        return False
-    replies = candidate.get("replies")
-    return isinstance(replies, list) and len(replies) > 0
-
-
-def _agent_replies_payload(body: str, head: str) -> dict | None:
-    """Newest valid ``gate-author-replies-v1`` payload inside one comment body, else None."""
-    payload = None
-    for match in AGENT_REPLIES_FENCE.finditer(body):
-        try:
-            candidate = json.loads(match.group(1))
-        except ValueError:
-            continue
-        if _is_agent_replies(candidate, head):
-            payload = candidate
-    return payload
-
-
-def _parse_comments(text: str) -> list[dict] | None:
-    """Comment list from gh output; ``--paginate`` emits one JSON array per page."""
-    decoder = json.JSONDecoder()
-    comments: list[dict] = []
-    index = 0
-    while index < len(text):
-        while index < len(text) and text[index] in " \t\r\n":
-            index += 1
-        if index >= len(text):
-            break
-        try:
-            document, index = decoder.raw_decode(text, index)
-        except ValueError:
-            return None
-        for comment in document if isinstance(document, list) else [document]:
-            if not isinstance(comment, dict):
-                return None
-            comments.append(comment)
-    return comments
-
-
-def _fetch_comments(repository: str, pr: int) -> list[dict] | None:
-    """PR issue comments through gh; None on any failure so the caller stays fail-open."""
-    try:
-        completed = subprocess.run(
-            ["gh", "api", "--paginate", f"repos/{repository}/issues/{pr}/comments"],
-            capture_output=True, text=True, timeout=COMMENTS_FETCH_TIMEOUT_S, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    return _parse_comments(completed.stdout)
-
-
-def _comment_source(args: argparse.Namespace) -> list[dict] | None:
-    if not args.comments_file:
-        return _fetch_comments(args.repo, args.pr)
-    try:
-        text = Path(args.comments_file).read_text(encoding="utf-8")
-    except OSError:
-        return None
-    return _parse_comments(text)
-
-
-def cmd_extract_agent_replies(args: argparse.Namespace) -> int:
-    """Fail-closed extraction: trusted authors only, newest match wins, a miss still exits 0."""
-    out = Path(args.out)
-    comments = _comment_source(args)
-    # Fetch failure is error, not miss: a miss proves there was no reply,
-    # an error proves nothing, so the job must not release on it.
-    status = AGENT_REPLIES_STATUS_MISS if comments is not None else AGENT_REPLIES_STATUS_ERROR
-    reason = AGENT_REPLIES_FETCH_FAILED
-    payload = None
-    untrusted = 0
-    if comments is not None:
-        reason = AGENT_REPLIES_NO_MATCHING_COMMENT
-        for comment in comments:
-            user = comment.get("user")
-            if (comment.get("author_association") not in TRUSTED_AUTHOR_ASSOCIATIONS
-                    and not (args.pr_author and isinstance(user, dict)
-                             and user.get("login") == args.pr_author)):
-                untrusted += 1
-                continue
-            body = comment.get("body")
-            if not isinstance(body, str):
-                continue
-            candidate = _agent_replies_payload(body, args.head)
-            if candidate is not None:
-                payload = candidate
-    if payload is None:
-        # Nothing trustworthy to publish: leftover bytes must never reach the arbiter leg.
-        out.unlink(missing_ok=True)
-    else:
-        status = AGENT_REPLIES_STATUS_HIT
-        reason = AGENT_REPLIES_OK
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(out.name + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, out)
-    _emit_kv(
-        AGENT_REPLIES_MARKER, Path(args.status_out) if args.status_out else None,
-        {"status": status, "reason": reason, "comments": len(comments) if comments is not None else 0,
-         "untrusted": untrusted})
-    return 0
-
-
 def _scrubbed_stderr_tail(path: str | None) -> str | None:
     """Last STDERR_TAIL_BYTES bytes of an entry's stderr, scrubbed for outbound publication
     (static patterns plus the runner-local runtime values, e.g. RUNNER_TEMP paths)."""
@@ -340,12 +199,6 @@ def _entry_failures(args: argparse.Namespace, replies: dict | None, arbiter: dic
         if author_exit != 0:
             failures["author"] = _entry_failure(
                 "author_entry_failed", author_exit, _scrubbed_stderr_tail(args.author_stderr))
-        elif replies is None and args.author_source not in (
-                AUTHOR_SOURCE_INDEPENDENT, AUTHOR_SOURCE_FETCH_FAILED):
-            # Independent-verify (and fetch-failed, which also ran the arbiter
-            # without an author leg) has no author artifact to be missing.
-            failures["author"] = _entry_failure(
-                "author_artifact_missing", author_exit, _scrubbed_stderr_tail(args.author_stderr))
     if arbiter_exit is not None:
         if arbiter_exit != 0:
             failures["arbiter"] = _entry_failure(
@@ -473,23 +326,8 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--arbiter-stderr", default="")
     record.add_argument("--summary-path", default="")
     record.add_argument("--author-source", default=AUTHOR_SOURCE_INDEPENDENT,
-                        choices=[AUTHOR_SOURCE_AGENT, AUTHOR_SOURCE_BUILTIN,
-                                 AUTHOR_SOURCE_INDEPENDENT, AUTHOR_SOURCE_FETCH_FAILED])
+                        choices=[AUTHOR_SOURCE_INDEPENDENT])
     record.set_defaults(func=cmd_record)
-
-    extract = sub.add_parser(
-        "extract-agent-replies",
-        help="extract a trusted downstream-agent author-replies/v1 comment (miss is exit 0)")
-    extract.add_argument("--repo", required=True)
-    extract.add_argument("--pr", type=int, required=True)
-    extract.add_argument("--pr-author", default="", help="only pass for same-repository PRs (head.repo.full_name == repository); never pass for fork PRs")
-    extract.add_argument("--head", required=True, help="current PR head the payload must name")
-    extract.add_argument("--out", required=True,
-                         help="author-replies/v1 file, written only on a hit")
-    extract.add_argument("--status-out", default="", help="key=value file for GITHUB_OUTPUT")
-    extract.add_argument("--comments-file", default="",
-                         help="offline comment JSON instead of gh api (tests)")
-    extract.set_defaults(func=cmd_extract_agent_replies)
 
     args = parser.parse_args(argv)
     return args.func(args)

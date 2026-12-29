@@ -2,17 +2,11 @@
 from __future__ import annotations
 
 import importlib.util
-import io
 import json
 import os
-import socket
 import subprocess
 import sys
-import tempfile
 import urllib.error
-import urllib.parse
-import urllib.request
-import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
@@ -20,9 +14,7 @@ GATE_ROOT = Path(__file__).resolve().parents[3]
 
 from gate_aggregate_models import (
     ACTIONS_BOT_ID, ACTIONS_BOT_LOGIN, DISPOSITION_ARTIFACT_PREFIX, DispositionScan,
-    GITHUB_API_TIMEOUT_SECONDS, MAX_REPO_WIDE_HISTORY_PAGES,
-    SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_DISPOSITION_TIER,
-    _ACTIVE_PUBLISH_BUDGET, _PublishBudgetExhausted, _is_strict_int,
+    SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_DISPOSITION_TIER, _is_strict_int,
 )
 
 _MODELS_NAME = "gate_aggregate_models"
@@ -47,52 +39,6 @@ if _CONVERGENCE is None:
     sys.modules[_CONVERGENCE_NAME] = _CONVERGENCE
     _CONVERGENCE_SPEC.loader.exec_module(_CONVERGENCE)
 
-
-def _download_terminal_zip(*, token: str, url: str, _ports: Any = None) -> bytes:
-    """Download one terminal zip while keeping GitHub auth off signed blobs."""
-    opener = urllib.request.build_opener(_ports._NoRedirectHandler())
-    budget = _ACTIVE_PUBLISH_BUDGET.get()
-    api_headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "gate-aggregator",
-    }
-
-    def open_once(request: urllib.request.Request) -> bytes:
-        timeout = budget.timeout() if budget is not None else GITHUB_API_TIMEOUT_SECONDS
-        try:
-            with opener.open(request, timeout=timeout) as response:
-                raw = response.read()
-        except (socket.timeout, TimeoutError) as exc:
-            if budget is not None:
-                try:
-                    budget.timeout()
-                except _PublishBudgetExhausted as budget_exc:
-                    raise budget_exc from exc
-            raise
-        if budget is not None:
-            budget.timeout()
-        return raw
-
-    request = urllib.request.Request(url, headers=api_headers, method="GET")
-    try:
-        return open_once(request)
-    except urllib.error.HTTPError as exc:
-        if exc.code != 302:
-            raise
-        location = exc.headers.get("Location") if exc.headers is not None else None
-        if not isinstance(location, str) or not location:
-            raise ValueError("artifact zip redirect did not include a Location header")
-        if urllib.parse.urlsplit(location).hostname is None:
-            raise ValueError("artifact zip redirect Location is not an absolute URL")
-        redirect_headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "gate-aggregator",
-        }
-        if urllib.parse.urlsplit(location).hostname.lower() == "api.github.com":
-            redirect_headers.update(api_headers)
-        return open_once(urllib.request.Request(location, headers=redirect_headers, method="GET"))
 
 def _github_json(*, token: str, url: str, _ports: Any = None) -> Any:
     raw = _ports._github_request(token=token, url=url)
@@ -163,92 +109,6 @@ def _read_audit_file(audit_dir: Optional[Path], _ports: Any = None) -> tuple[Any
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"could not parse {candidates[0].name}: {exc}", None
 
-def _read_disposition_zip(raw: bytes, _ports: Any = None) -> dict[str, Any]:
-    with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
-        names = [name for name in bundle.namelist() if not name.endswith("/")]
-        if len(names) != 1:
-            raise ValueError(
-                f"disposition artifact must contain exactly one file, found {len(names)}"
-            )
-        payload = json.loads(bundle.read(names[0]))
-    if not isinstance(payload, dict):
-        raise ValueError("disposition receipt payload must be a JSON object")
-    return payload
-
-def _disposition_scan_issue(source: str, reason: str, error: Exception | None = None) -> str:
-    issue = f"{source}:{reason}"
-    category = type(error).__name__ if error is not None else "none"
-    print(f"::warning::Disposition receipt scan incomplete reason={issue} error={category}")
-    return issue
-
-def _fetch_github_disposition_receipts(
-    *, token: str, repository: str, repository_id: int, pr_number: int,
-    candidate_names: tuple[str, ...] = (), _ports: Any = None,
-) -> DispositionScan:
-    """List one page per exact name, or scan at most five repository-wide pages."""
-    artifacts: list[dict[str, Any]] = []
-    issues: list[str] = []
-    for name in candidate_names or (None,):
-        seen = 0
-        page_limit = 1 if name is not None else MAX_REPO_WIDE_HISTORY_PAGES
-        for page in range(1, page_limit + 1):
-            query = (f"name={urllib.parse.quote(name, safe='')}&per_page=100"
-                     if name is not None else f"per_page=100&page={page}")
-            try:
-                payload = _ports._github_json(
-                    token=token,
-                    url=f"https://api.github.com/repos/{repository}/actions/artifacts?{query}",
-                )
-            except Exception as exc:
-                issues.append(_disposition_scan_issue("github", "list_failed", exc))
-                break
-            rows = payload.get("artifacts") if isinstance(payload, dict) else None
-            total = payload.get("total_count") if isinstance(payload, dict) else None
-            if (
-                not isinstance(rows, list) or len(rows) > 100
-                or any(not isinstance(row, dict) or not isinstance(row.get("name"), str) for row in rows)
-                or (total is not None and (not _is_strict_int(total) or total < 0))
-            ):
-                issues.append(_disposition_scan_issue("github", "invalid_list"))
-                break
-            seen += len(rows)
-            artifacts.extend(
-                row for row in rows if row["name"].startswith(DISPOSITION_ARTIFACT_PREFIX)
-                and (name is None or row["name"] == name) and row.get("expired") is not True
-            )
-            if len(rows) < 100 or page == page_limit:
-                reached_tail = total == seen if total is not None else len(rows) < 100
-                if not reached_tail:
-                    issues.append(_disposition_scan_issue("github", "pagination_unconfirmed"))
-                break
-
-    receipts: list[Any] = []
-    read_issue = None
-    for artifact in artifacts:
-        archive_url = artifact.get("archive_download_url")
-        try:
-            if not isinstance(archive_url, str) or not archive_url.strip():
-                raise ValueError("missing archive URL")
-            raw = _ports._download_terminal_zip(token=token, url=archive_url)
-        except Exception as exc:
-            if read_issue is None:
-                read_issue = _disposition_scan_issue("github", "artifact_read_failed", exc)
-            continue
-        try:
-            receipt = _CONVERGENCE.parse_disposition_receipt(_ports._read_disposition_zip(raw))
-        except (ValueError, _CONVERGENCE.ReceiptValidationError):
-            # Successfully read but not compliant: not a missing receipt.
-            continue
-        except Exception as exc:
-            if read_issue is None:
-                read_issue = _disposition_scan_issue("github", "artifact_read_failed", exc)
-            continue
-        if receipt.pr_number == pr_number and receipt.repository_id == str(repository_id):
-            receipts.append(receipt)
-    if read_issue is not None:
-        issues.append(read_issue)
-    return DispositionScan(tuple(receipts), tuple(issues))
-
 def _silo_configured(_ports: Any = None) -> bool:
     return bool((os.environ.get("SILO_ENDPOINT") or "").strip())
 
@@ -291,7 +151,9 @@ def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int, _por
     try:
         objects = _ports._silo_objects_under(prefix, SILO_CLI_CALL_TIMEOUT_SECONDS)
     except Exception as exc:
-        return DispositionScan(issues=(_disposition_scan_issue("silo", "list_or_download_failed", exc),))
+        issue = "silo:list_or_download_failed"
+        print(f"::warning::Disposition receipt scan incomplete reason={issue} error={type(exc).__name__}")
+        return DispositionScan(issues=(issue,))
     receipts: list[Any] = []
     for _, raw in objects:
         try:
@@ -301,13 +163,3 @@ def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int, _por
         if receipt.pr_number == pr_number and receipt.repository_id == str(repository_id):
             receipts.append(receipt)
     return DispositionScan(tuple(receipts))
-
-def _fetch_disposition_receipts(
-    *, token: str, repository: str, repository_id: int, pr_number: int,
-    _ports: Any = None) -> DispositionScan:
-    """Disposition receipts are published only to Silo when it is configured."""
-    if _ports._silo_configured():
-        return _ports._fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
-    return _ports._fetch_github_disposition_receipts(
-        token=token, repository=repository, repository_id=repository_id, pr_number=pr_number,
-    )

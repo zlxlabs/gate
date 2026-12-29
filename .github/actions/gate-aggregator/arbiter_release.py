@@ -131,9 +131,8 @@ def _audit_unavailable(record: dict[str, Any]) -> str | None:
 
 def _release_item(
     decision: dict[str, Any], *, audit_sha256: str, source_attempt: int,
-    release_mode: str,
 ) -> dict[str, Any]:
-    item = {
+    return {
         "finding_id": decision["finding_id"],
         "producer_family": decision["producer_family"],
         "arbiter_family": decision["arbiter_family"],
@@ -141,13 +140,6 @@ def _release_item(
         "audit_sha256": audit_sha256,
         "source_attempt": source_attempt,
     }
-    if release_mode == "agent_comment":
-        # Independent-verify items carry no digest key at all (there was no
-        # author reply to digest), so downstream consumers must treat a
-        # missing key as no digest. Agent-comment items always carry the
-        # validated digest.
-        item["author_reply_digest"] = decision.get("author_reply_digest")
-    return item
 
 
 # Callers that omit ``tier`` stay on the strictest policy: only must_respond
@@ -162,10 +154,7 @@ _OWNER_PROTECTED_CATEGORIES = frozenset({"security", "test_integrity"})
 # author_source, published as the ``release_mode`` job output. The consumer
 # never infers mode from decision contents (that inference was the bypass
 # on zlxlabs/gate#570): an unknown/empty mode releases nothing.
-_RELEASE_MODES = frozenset({"agent_comment", "independent_verify"})
-_MODE_REJECT_REASONS = frozenset({
-    "release_mode_mismatch", "release_mode_unknown", "author_reply_digest_missing",
-})
+_MODE_REJECT_REASONS = frozenset({"release_mode_mismatch", "release_mode_unknown"})
 
 
 def _releasable_gate_actions(tier: str | None) -> frozenset[str]:
@@ -195,14 +184,13 @@ def consume_arbiter_release(
     switch, or a payload that names nothing releasable returns None so the
     terminal envelope stays byte-identical to today. Per-finding rejects are
     kept only alongside a release that was actually consumed, except
-    mode rejects (``release_mode_mismatch`` / ``release_mode_unknown`` /
-    ``author_reply_digest_missing``), which are returned even with zero
+    mode rejects (``release_mode_mismatch`` / ``release_mode_unknown``),
+    which are returned even with zero
     released so the reject reason stays visible in the release record;
     the terminal projection still drops an empty ``released`` list.
     ``release_mode`` is producer-explicit (the enforce job's
     ``author_source``): ``independent_verify`` rejects any digest-bearing
-    decision, ``agent_comment`` requires a legal sha256 digest on every
-    overturn, and anything else rejects the whole payload.
+    decision, and anything else rejects the whole payload.
     """
     if switch_state != "1" or not payload_b64:
         return None
@@ -233,7 +221,7 @@ def consume_arbiter_release(
     decisions = record.get("decisions")
     if not isinstance(decisions, list):
         return None
-    if release_mode not in _RELEASE_MODES:
+    if release_mode != "independent_verify":
         rejected_mode: list[dict[str, str]] = [
             {
                 "finding_id": decision["finding_id"]
@@ -246,18 +234,17 @@ def consume_arbiter_release(
         if not rejected_mode:
             rejected_mode = [{"finding_id": "", "reason": "release_mode_unknown"}]
         return {"released": [], "released_count": 0, "rejected": rejected_mode}
-    if release_mode == "independent_verify":
-        mismatched: list[dict[str, str]] = [
-            {
-                "finding_id": decision["finding_id"]
-                if isinstance(decision.get("finding_id"), str) else "",
-                "reason": "release_mode_mismatch",
-            }
-            for decision in decisions
-            if isinstance(decision, dict) and "author_reply_digest" in decision
-        ]
-        if mismatched:
-            return {"released": [], "released_count": 0, "rejected": mismatched}
+    mismatched: list[dict[str, str]] = [
+        {
+            "finding_id": decision["finding_id"]
+            if isinstance(decision.get("finding_id"), str) else "",
+            "reason": "release_mode_mismatch",
+        }
+        for decision in decisions
+        if isinstance(decision, dict) and "author_reply_digest" in decision
+    ]
+    if mismatched:
+        return {"released": [], "released_count": 0, "rejected": mismatched}
     for decision in decisions:
         if not isinstance(decision, dict) or decision.get("decision") != "overturn":
             continue
@@ -284,17 +271,6 @@ def consume_arbiter_release(
             reason = "owner_protected_category"
         elif matches[0].get("gate_action") not in _releasable_gate_actions(tier):
             reason = "not_must_respond"
-        elif release_mode == "agent_comment" and (
-            "author_reply_digest" not in decision
-            or not _release_text(decision.get("author_reply_digest"))
-            or _SHA256_RE.fullmatch(decision["author_reply_digest"]) is None
-        ):
-            # Mode comes from the producer, never from decision contents:
-            # in agent_comment mode every overturn must carry a legal
-            # sha256 digest. In independent_verify mode a present digest
-            # already rejected the whole payload above, and an absent one
-            # is that mode's shape; the evidence gate below is unchanged.
-            reason = "author_reply_digest_missing"
         elif not _release_text(decision.get("producer_family")) or not _release_text(decision.get("arbiter_family")):
             reason = "family_missing"
         elif not _evidence_ok(record, finding_id, decision.get("evidence_check_ids")):
@@ -303,7 +279,6 @@ def consume_arbiter_release(
         if reason is None:
             released.append(_release_item(
                 decision, audit_sha256=digest, source_attempt=audit_source_attempt,
-                release_mode=release_mode,
             ))
         else:
             rejected.append({"finding_id": finding_id if isinstance(finding_id, str) else "", "reason": reason})
