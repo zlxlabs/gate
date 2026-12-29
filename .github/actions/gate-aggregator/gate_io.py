@@ -163,18 +163,6 @@ def _read_audit_file(audit_dir: Optional[Path], _ports: Any = None) -> tuple[Any
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return None, f"could not parse {candidates[0].name}: {exc}", None
 
-def _write_convergence_receipt(path: str, receipt: Any, _ports: Any = None) -> None:
-    """Write one canonical receipt payload before any terminal publication."""
-    _CONVERGENCE.validate_receipt(receipt, receipt.scope)
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        receipt.as_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    temporary_path = target.with_name(f".{target.name}.tmp")
-    temporary_path.write_bytes(payload)
-    temporary_path.replace(target)
-
 def _read_disposition_zip(raw: bytes, _ports: Any = None) -> dict[str, Any]:
     with zipfile.ZipFile(io.BytesIO(raw)) as bundle:
         names = [name for name in bundle.namelist() if not name.endswith("/")]

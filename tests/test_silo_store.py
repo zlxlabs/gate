@@ -94,8 +94,6 @@ def test_archive_key_allows_only_per_run_review_evidence_pairs():
         (f"primary-review-diagnostics-v2-{repo_id}-{head_sha}-{run_id}-1", "manifest.json"),
         (f"primary-review-raw-evidence-v1-{repo_id}-{head_sha}-{run_id}-1", "invocation.json"),
         ("advisory-event-claude-glm-5-3-32446501755-1", "nested/advisory-event.json"),
-        (f"gate-convergence-receipt-v1-{repo_id}-{head_sha}-{run_id}-1", "convergence-receipt.json"),
-        (f"gate-status-panel-delivery-v1-{repo_id}-{head_sha}-{run_id}-1", "gate-status-panel-delivery.json"),
     )
     for artifact_name, relative_path in allowed:
         assert store.build_key("archive", repo_id, artifact_name, relative_path) == (
@@ -108,7 +106,8 @@ def test_archive_key_allows_only_per_run_review_evidence_pairs():
         (allowed[2][0], "primary-review-audit.json"),
         (f"primary-audit-v2-999-{head_sha}-{run_id}-1", "primary-review-audit.json"),
         (allowed[0][0], "nested/ledger.jsonl"),
-        (allowed[7][0], "nested/gate-status-panel-delivery.json"),
+        (f"gate-convergence-receipt-v1-{repo_id}-{head_sha}-{run_id}-1", "convergence-receipt.json"),
+        (f"gate-status-panel-delivery-v1-{repo_id}-{head_sha}-{run_id}-1", "gate-status-panel-delivery.json"),
         ("advisory-event-__none__-32446501755-1", "advisory/event.json"),
     )
     for artifact_name, relative_path in rejected:
@@ -154,10 +153,10 @@ def test_archive_directory_rejects_manifest_collision_and_existing_destination_b
     tmp_path, monkeypatch, capsys,
 ):
     repo_id = "1326603956"
-    name = f"gate-convergence-receipt-v1-{repo_id}-{'a' * 40}-32446501755-1"
-    source = tmp_path / "receipt"
+    name = "advisory-event-claude-32446501755-1"
+    source = tmp_path / "advisory"
     source.mkdir()
-    (source / "convergence-receipt.json").write_bytes(b"receipt")
+    (source / "advisory-event.json").write_bytes(b"{}")
     (source / store.ARCHIVE_MANIFEST_FILENAME).write_bytes(b"collision")
     fake = FakeS3()
     _use(monkeypatch, fake)
@@ -195,7 +194,7 @@ def test_archive_primary_diagnostics_requires_complete_original_manifest(tmp_pat
     assert fake.puts == []
 
 
-@pytest.mark.parametrize("artifact_class", ["primary", "advisory", "convergence"])
+@pytest.mark.parametrize("artifact_class", ["primary", "advisory"])
 def test_archive_empty_directory_semantics_match_each_producer(tmp_path, monkeypatch, capsys, artifact_class):
     repo_id = "1326603956"
     if artifact_class == "primary":
@@ -207,10 +206,7 @@ def test_archive_empty_directory_semantics_match_each_producer(tmp_path, monkeyp
         ]) == store.EXIT_OK
         assert "::notice::silo put-dir skipped" in capsys.readouterr().out
     else:
-        name = (
-            f"advisory-event-claude-32446501755-1" if artifact_class == "advisory"
-            else f"gate-convergence-receipt-v1-{repo_id}-{'a' * 40}-32446501755-1"
-        )
+        name = "advisory-event-claude-32446501755-1"
         empty = tmp_path / artifact_class
         with pytest.raises(SystemExit) as missing:
             store.main(["put-dir", "--tier", "archive", "--repo-id", repo_id, "--name", name, "--dir", str(empty)])
@@ -220,16 +216,17 @@ def test_archive_empty_directory_semantics_match_each_producer(tmp_path, monkeyp
 
 def test_archive_readback_mismatch_fails_after_put_and_does_not_retry(tmp_path, monkeypatch, capsys):
     repo_id = "1326603956"
-    name = f"gate-status-panel-delivery-v1-{repo_id}-{'a' * 40}-32446501755-1"
-    panel = tmp_path / "gate-status-panel-delivery.json"
-    panel.write_bytes(b"original panel")
-    fake = FakeS3(get_transform=lambda _key, _body: b"changed panel")
+    name = "advisory-event-claude-32446501755-1"
+    source = tmp_path / "advisory"
+    source.mkdir()
+    (source / "advisory-event.json").write_bytes(b"original advisory")
+    fake = FakeS3(get_transform=lambda _key, _body: b"changed advisory")
     _use(monkeypatch, fake)
     with pytest.raises(SystemExit) as mismatch:
-        store.main(["put", "--tier", "archive", "--repo-id", repo_id, "--name", name, "--file", str(panel)])
+        store.main(["put-dir", "--tier", "archive", "--repo-id", repo_id, "--name", name, "--dir", str(source)])
     assert mismatch.value.code == store.EXIT_ERROR
     assert "readback hash mismatch" in capsys.readouterr().err
-    key = f"archive/{repo_id}/{name}/gate-status-panel-delivery.json"
+    key = f"archive/{repo_id}/{name}/advisory-event.json"
     assert fake.puts == fake.gets == [key]
 
 

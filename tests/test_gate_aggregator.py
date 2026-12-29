@@ -97,8 +97,6 @@ def _cli_args(audit_dir, summary_path, **overrides):
         args.extend(["--caller-signal", values["caller_signal"]])
     if values.get("preflight_result") is not None:
         args.extend(["--preflight-result", values["preflight_result"]])
-    if values.get("convergence_receipt_path") is not None:
-        args.extend(["--convergence-receipt-path", values["convergence_receipt_path"]])
     return args
 
 
@@ -125,7 +123,7 @@ def test_single_round_gate_outcome_is_not_convergence_state():
     assert outcome.gate_result == "pass"
     assert not hasattr(outcome, "clean_streak")
     assert not hasattr(outcome, "epoch")
-    assert outcome.convergence_envelope is None
+    assert not hasattr(outcome, "convergence_envelope")
 
 
 def _valid_primary_record(**overrides):

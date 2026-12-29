@@ -9,7 +9,6 @@ from test_gate_v2_contract import (
     DIAGNOSTICS_PATH,
     DRAFT_GUARD,
     FORK_GUARD,
-    PANEL_DELIVERY_NAME_EXPR,
     PRIMARY_IF,
     PRIMARY_RESULT_EXPR,
     PRIMARY_RESULT_RAW_EXPR,
@@ -125,11 +124,11 @@ def test_gate_job_id_is_literally_gate_and_runs_always():
     assert set(needs if isinstance(needs, list) else [needs]) == {
         "quality", "preflight", "primary", "classify_pr_paths", "reply_arbiter_enforce",
     }
-def test_gate_and_notify_runs_on_use_the_same_guarded_control_plane_route():
+def test_gate_and_classify_runs_on_use_the_same_guarded_control_plane_route():
     raw, _ = _load_workflow()
     expected = (
         "${{ (inputs.runner == 'self' && inputs.control_runner != 'github-hosted' && "
-        "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) "
+        f"(github.event_name != 'pull_request' || ({FORK_GUARD} && {PR_AUTHOR_HUMAN_GUARD}))) "
         "&& fromJSON('[\"self-hosted\",\"linux\",\"codex\"]') || fromJSON('[\"ubuntu-latest\"]') }}"
     )
     workflow_text = WORKFLOW.read_text()
@@ -282,27 +281,6 @@ def test_gate_job_forwards_selected_audit_source_attempt_to_aggregator():
         "-${{ github.run_id }}-${{ needs.primary.outputs.audit_attempt }}"
     )
     assert '--audit-artifact-name "$AUDIT_ARTIFACT_NAME"' in aggregate_step["run"]
-def test_review_ledger_input_uploads_declare_one_day_retention():
-    raw, _ = _load_workflow()
-    ledger_steps = raw["jobs"]["ledger"]["steps"]
-    upload = next(
-        step for step in ledger_steps if step.get("name") == "Upload v2 review ledger inputs"
-    )
-    retry = next(
-        step
-        for step in ledger_steps
-        if step.get("name") == "Retry upload v2 review ledger inputs"
-    )
-    assert "--tier d1" in upload["run"]
-    assert "--tier d1" in retry["run"]
-    assert "$SILO_EXEC" in upload["run"]
-    assert upload["env"]["ARTIFACT_NAME"] == retry["env"]["ARTIFACT_NAME"]
-    assert upload["env"]["ARTIFACT_NAME"] == (
-        "review-ledger-input-v2-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}"
-        "-${{ github.run_id }}-${{ github.run_attempt }}"
-    )
-    assert "needs.quality" not in upload["env"]["ARTIFACT_NAME"]
-    assert "--repo-id \"${{ github.repository_id }}\"" in upload["run"]
 def test_quality_exposes_ledger_input_upload_outcome_to_ledger():
     raw, _ = _load_workflow()
     quality = raw["jobs"]["quality"]
@@ -420,8 +398,7 @@ def test_finding_relation_history_crosses_jobs_in_the_canonical_audit():
     aggregate_index = aggregate_tokens.index(
         "_gate-aggregator-src/.github/actions/gate-aggregator/aggregate.py"
     )
-    aggregate_end = aggregate_tokens.index("rc=$?", aggregate_index)
-    aggregate_args = aggregate_tokens[aggregate_index + 1:aggregate_end]
+    aggregate_args = aggregate_tokens[aggregate_index + 1:]
     assert "--previous-findings-path" not in aggregate_args
     audit_dir_index = aggregate_args.index("--audit-dir")
     assert aggregate_args[audit_dir_index + 1] == "${{ runner.temp }}/primary-audit"
@@ -446,7 +423,7 @@ def test_gate_job_enables_the_sticky_status_panel_without_a_per_run_switch():
     script = AGGREGATOR_SCRIPT.read_text(encoding="utf-8")
     assert '"--pr-comment"' not in script
     assert 'os.environ.get("GITHUB_TOKEN")' in script
-def test_gate_job_publishes_the_durable_panel_delivery_diagnostic():
+def test_gate_job_records_local_panel_delivery_diagnostic_and_warns_if_terminal_upload_fails():
     raw, _ = _load_workflow()
     gate_steps = raw["jobs"]["gate"]["steps"]
     publish_step = next(s for s in gate_steps if s.get("name") == "Publish gate status panel")
@@ -454,30 +431,11 @@ def test_gate_job_publishes_the_durable_panel_delivery_diagnostic():
     assert publish_step["env"]["GATE_PUBLISH_BUDGET_SECONDS"] == "${{ vars.GATE_PUBLISH_BUDGET_SECONDS || '120' }}"
     assert '--panel-delivery-path "$PANEL_DELIVERY_PATH"' in publish_step["run"]
 
-    upload = next(s for s in gate_steps if s.get("name") == "Upload gate status panel delivery diagnostic")
-    assert upload["if"] == "always()"
-    assert "uses" not in upload
-    assert upload["env"]["ARTIFACT_NAME"] == PANEL_DELIVERY_NAME_EXPR
-    assert upload["env"]["PANEL_PATH"] == "${{ runner.temp }}/gate-status-panel-delivery.json"
-    assert "--tier d3" in upload["run"]
-    assert "$SILO_EXEC" in upload["run"]
-    assert upload["id"] == "upload-gate-status-panel-diagnostic"
-    assert upload["continue-on-error"] is True
-    assert upload["env"]["PANEL_PATH"] == publish_step["env"]["PANEL_DELIVERY_PATH"]
-    warning = next(
-        s for s in gate_steps
-        if s.get("name") == "Warn when gate status panel delivery diagnostic is unavailable"
-    )
+    warning = next(s for s in gate_steps if s.get("name") == "Warn when gate terminal upload fails after retry")
     assert warning["if"] == (
-        "always() && (steps.upload-gate-status-panel-diagnostic.outcome == 'failure' || "
-        "(steps.upload-gate-terminal.outcome == 'failure' && "
-        "steps.retry-upload-gate-terminal.outcome == 'failure'))"
+        "always() && steps.upload-gate-terminal.outcome == 'failure' && "
+        "steps.retry-upload-gate-terminal.outcome == 'failure'"
     )
-    assert warning["env"] == {
-        "PANEL_DIAGNOSTIC_OUTCOME": "${{ steps.upload-gate-status-panel-diagnostic.outcome }}",
-        "TERMINAL_UPLOAD_OUTCOME": "${{ steps.upload-gate-terminal.outcome }}",
-        "TERMINAL_RETRY_OUTCOME": "${{ steps.retry-upload-gate-terminal.outcome }}",
-    }
     assert "::warning::" in warning["run"]
     assert "Gate terminal envelope upload failed after retry" in warning["run"]
 def test_gate_job_timeout_matches_aggregate_publish_budget():

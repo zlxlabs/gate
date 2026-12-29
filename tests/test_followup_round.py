@@ -1,11 +1,10 @@
-"""Follow-up treatment wiring (round >= 2) and clean-streak coverage gating.
+"""Follow-up treatment wiring (round >= 2).
 
 Covers the followup_round.py decision protocol (canonical round counting,
 previous canonical head, carry-form validation), the gate-v2 inject-step
 shell block (REVIEW_FOLLOWUP_MODE / REVIEW_PREV_HEAD_SHA exports and the
-GATE-FOLLOWUP-SKIPPED degradation line), producer-bytes pass-through to
-REVIEW_PREVIOUS_ROUND_PATH, and the convergence rule that a
-coverage-incomplete round never increases the clean streak.
+GATE-FOLLOWUP-SKIPPED degradation line), and producer-bytes pass-through to
+REVIEW_PREVIOUS_ROUND_PATH.
 """
 import hashlib
 import importlib.util
@@ -498,53 +497,3 @@ def test_shell_block_exports_pair_on_enable_and_skips_loudly_otherwise(tmp_path)
     stdout, exported = _run_shell_block(tmp_path, fake_line="unreachable", stub_exit=1, name="crash")
     assert stdout == "GATE-FOLLOWUP-SKIPPED reason=decision_cli_failed\n"
     assert exported == ""
-
-
-# --- clean streak: coverage-incomplete rounds are not clean rounds ---
-
-def _scope():
-    # internal tier: clean_rounds=2, so a two-round sequence stays collecting
-    return CONV.Scope(
-        repository_id=123, pr_number=42, base_sha="b" * 40, head_sha="h" * 40,
-        diff_digest="d" * 64, policy_version="policy-v1", policy_digest="p" * 64,
-        tier="internal", caller_sha="c" * 40, reusable_workflow_sha="w" * 40,
-    )
-
-
-def _clean_round(state, scope, *, run_id, coverage_status=None):
-    primary = CONV.CanonicalPrimary(
-        schema_version=1, repository_id=scope.repository_id, pr_number=scope.pr_number,
-        head_sha=scope.head_sha, run_id=run_id, run_attempt=1, verdict="pass",
-        p1_ids=(), p1_findings=(),
-    )
-    return CONV.evaluate_round(
-        state=state, scope=scope, primary=primary,
-        audit_digest=hashlib.sha256(f"round-{run_id}".encode()).hexdigest(),
-        waiver_receipts=(), processing_key=CONV.ProcessingKey(scope.repository_id, scope.pr_number, run_id, 1),
-        coverage_status=coverage_status,
-    )
-
-
-def test_coverage_incomplete_round_never_increases_clean_streak():
-    scope = _scope()
-    first = _clean_round(CONV.initial_state(scope), scope, run_id=1)
-    assert first.state.clean_streak == 1
-    second = _clean_round(first.state, scope, run_id=2, coverage_status="incomplete")
-    assert second.state.clean_streak == 0
-    assert second.state.eligible_rounds == 2
-    third = _clean_round(second.state, scope, run_id=3, coverage_status="complete")
-    assert (third.decision, third.state.clean_streak, third.state.eligible_rounds) == ("collecting", 1, 3)
-
-
-def test_coverage_complete_round_still_counts_clean():
-    scope = _scope()
-    first = _clean_round(CONV.initial_state(scope), scope, run_id=1, coverage_status="complete")
-    second = _clean_round(first.state, scope, run_id=2, coverage_status="complete")
-    assert second.state.clean_streak == 2
-
-
-def test_missing_coverage_keeps_base_clean_behavior():
-    scope = _scope()
-    first = _clean_round(CONV.initial_state(scope), scope, run_id=1)
-    second = _clean_round(first.state, scope, run_id=2)
-    assert second.state.clean_streak == 2

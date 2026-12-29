@@ -182,9 +182,7 @@ class Outcome:
     convergence: Optional[dict[str, int | bool | None]] = None
     audit_source_attempt: Optional[int] = None
     audit_artifact_name: Optional[str] = None
-    convergence_envelope: Optional[dict[str, Any]] = None
     convergence_shadow: Optional[dict[str, Any]] = None
-    convergence_receipt: Optional[Any] = None
     recorded_disposition_claims: list[str] = field(default_factory=list)
     # Typed receipt audit is the only source for the terminal receipt record.
     disposition_audit: Optional[Any] = None

@@ -49,8 +49,7 @@ if _GATE_ACTION is None:
     _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
 
 from gate_aggregate_models import (  # noqa: E402
-    CALLER_CHECKS_DOMAIN, CONVERGENCE_ENVELOPE_KIND,
-    CONVERGENCE_ENVELOPE_SCHEMA_VERSION, GATE_RESULT_DOMAIN, IDENTITY_QUINTUPLE,
+    CALLER_CHECKS_DOMAIN, GATE_RESULT_DOMAIN, IDENTITY_QUINTUPLE,
     PRIMARY_RESULT_DOMAIN, PRIMARY_SKIP_REASON_DOMAIN, PRIMARY_VERDICT_DOMAIN,
     PREFLIGHT_RESULT_DOMAIN, QUALITY_RESULT_DOMAIN, RUNNER_DOMAIN,
     SYNTHETIC_STATUS_ARTIFACT_MISSING, SYNTHETIC_STATUS_TIMED_OUT,
@@ -138,30 +137,6 @@ def _convergence_scope_from_audit(
         caller_sha=audit["caller_sha"],
         reusable_workflow_sha=audit["reusable_workflow_sha"],
     ), ()
-
-def build_convergence_envelope(
-    *, scope: Any, decision: Any, audit_digest: str,
-    source_attempt: Optional[int], artifact_name: Optional[str],
-) -> dict[str, Any]:
-    """Build the additive, explicitly versioned one-round convergence envelope."""
-    if not isinstance(scope, _CONVERGENCE.Scope):
-        raise ValueError("convergence envelope requires a convergence Scope")
-    if not isinstance(decision, _CONVERGENCE.RoundDecision):
-        raise ValueError("convergence envelope requires a RoundDecision")
-    if not isinstance(audit_digest, str) or len(audit_digest) != 64:
-        raise ValueError("convergence envelope requires a 64-character SHA-256 digest")
-    envelope = {
-        "schema_version": CONVERGENCE_ENVELOPE_SCHEMA_VERSION,
-        "kind": CONVERGENCE_ENVELOPE_KIND,
-        "scope": scope.as_dict(),
-        "epoch": decision.state.epoch,
-        "audit_digest": audit_digest,
-        "source_attempt": source_attempt,
-        "artifact_name": artifact_name,
-        "decision": decision.decision,
-        "state": decision.state.as_dict(),
-    }
-    return envelope
 
 def validate_audit_identity(record: Any, identity: Identity) -> list[str]:
     """Independent, minimal-but-strict structural check — NOT a
@@ -298,7 +273,6 @@ def evaluate(
     scope: Optional[Any] = None,
     audit_digest: Optional[str] = None,
     legacy_raw_audit_digest: Optional[str] = None,
-    convergence_state: Optional[Any] = None,
     waiver_receipts: Sequence[Any] = (),
     disposition_scan_issues: tuple[str, ...] = (),
     caller_checks: str = "",
@@ -567,9 +541,8 @@ def evaluate(
         audit_source_attempt=audit_source, audit_artifact_name=artifact_name,
     )
     release_block = None
-    # This is deliberately the only convergence hand-off in the single-round
-    # evaluator.  It runs only after the existing audit identity/job verdict
-    # checks have succeeded; the old Outcome fields remain single-round facts.
+    # Dispositions can affect the verdict only after audit identity and job
+    # verdict checks have succeeded.
     if scope is not None and convergence_eligible and audit_digest is not None and isinstance(audit, dict):
         p1_findings = () if audit.get("verdict") == "unavailable" and audit.get("result") is None else _canonical_p1_findings(audit)
         if p1_findings is None:
@@ -593,18 +566,13 @@ def evaluate(
             p1_findings=p1_findings,
         )
         # Blocking-matrix-v1 audits widen the receipt-coverable set to every
-        # finding whose gate_action is block/must_respond (including a saas
-        # minor). The round-convergence primary above stays P1-only; only the
-        # disposition projection below uses the widened set.
+        # finding whose gate_action is block/must_respond (including a saas minor).
         projection = _GATE_ACTION.disposition_projection(audit, primary)
         disposition_ids, disposition_primary, gate_actions, invalid_note = (
             projection if projection is not None else (p1_ids, primary, None, None)
         )
         if invalid_note:
             outcome.notes.append(invalid_note)
-        processing_key = _CONVERGENCE.ProcessingKey(
-            identity.repository_id, identity.pr, identity.run_id, identity.run_attempt,
-        )
         disposition_audit = _CONVERGENCE.record_dispositions(
             disposition_ids,
             waiver_receipts,
@@ -616,9 +584,8 @@ def evaluate(
             neighbor_evidence=neighbor_evidence,
             gate_actions=gate_actions,
         )
-        # Receipt validation above is unchanged. A qualified release only
-        # rewrites the remaining id tuple that convergence, the terminal
-        # projection, and the green-flip read afterwards.
+        # A qualified release changes only the remaining findings, not the
+        # receipt audit used to explain how dispositions were applied.
         release_block = _applied_arbiter_release(arbiter_release)
         if release_block is not None:
             released_ids = {item["finding_id"] for item in release_block["released"]}
@@ -632,35 +599,6 @@ def evaluate(
         outcome.disposition_audit = disposition_audit
         if release_block is not None:
             outcome.arbiter_release = release_block
-        state = convergence_state or _CONVERGENCE.initial_state(scope)
-        coverage_status = ((audit.get("result") or {}).get("coverage") or {}).get("status")
-        round_decision = _CONVERGENCE.evaluate_round(
-            state=state,
-            scope=scope,
-            primary=primary,
-            audit_digest=audit_digest,
-            waiver_receipts=waiver_receipts,
-            disposition_audit=disposition_audit,
-            processing_key=processing_key,
-            repository=repository, coverage_status=coverage_status,
-        )
-        outcome.convergence_envelope = build_convergence_envelope(
-            scope=scope,
-            decision=round_decision,
-            audit_digest=audit_digest,
-            source_attempt=audit_source,
-            artifact_name=artifact_name,
-        )
-        if round_decision.accepted and not round_decision.no_op and round_decision.event_id:
-            outcome.convergence_receipt = _CONVERGENCE.receipt_for_round(
-                scope=scope,
-                primary=primary,
-                audit_digest=audit_digest,
-                decision=round_decision,
-                coverage_status=coverage_status,
-                source_attempt=audit_source,
-                artifact_name=artifact_name,
-            )
         recorded_claim_lines = list(_CONVERGENCE.recorded_disposition_lines(disposition_audit))
         if recorded_claim_lines:
             outcome.recorded_disposition_claims = recorded_claim_lines
@@ -680,7 +618,7 @@ def evaluate(
             if qualified_release:
                 outcome.reason_code = "arbiter_release_resolved"
                 outcome.notes.append(
-                    "qualified arbiter releases cleared the remaining must_respond findings for this head and audit"
+                    "qualified arbiter releases cleared the remaining blocking findings for this head and audit"
                 )
             else:
                 outcome.reason_code = "disposition_resolved"

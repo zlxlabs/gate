@@ -14,7 +14,7 @@ import pytest
 
 from test_followup_round import FUP, PRODUCER_FIXTURE
 from test_gate_convergence_artifact import (
-    AGG, AGGREGATE_PATH, CONV, ROOT, _producer_env, _scope, _scoped_audit,
+    AGG, AGGREGATE_PATH, ROOT, _producer_env, _scope, _scoped_audit,
 )
 
 
@@ -22,20 +22,15 @@ REPO = "example/fixture"
 SCOPE = _scope(head_sha="a" * 40, policy_digest="e" * 64, reusable_workflow_sha="f" * 40, tier="personal")
 OWNER = {"id": 7, "login": "fixture-bot"}
 API = f"https://api.github.com/repos/{REPO}"
-# Exact receipt bytes emitted by _produce(tmp_path, 100, coverage="complete")
-# with AGGREGATE_PATH in an archive of 8f2694a59dfdb115d50ca1cce7bcb56b73d6d534.
-LEGACY_RECEIPT = b'{"artifact_id":null,"artifact_name":"primary-audit-v2-123-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-100-1","audit_digest":"94f269c003b3f4c1ead5749b7c0221b8dc3ebf15ea6aa4cd2bffa79534e2362b","clean_streak":1,"decision":"converged","eligible_rounds":1,"epoch":"1b18a326730b121aa32c3593855c0c26363acc22347b7e618adf6c7c05299666","event_id":"164d80b9af4044e12768fe8e89bbd33e968493658d4761723476bd037f0b4c8b","p1_findings":[],"p1_ids":[],"processing_key":[123,42,100,1],"receipt_kind":"canonical_primary","round_key":["1b18a326730b121aa32c3593855c0c26363acc22347b7e618adf6c7c05299666",100,"94f269c003b3f4c1ead5749b7c0221b8dc3ebf15ea6aa4cd2bffa79534e2362b"],"run_attempt":1,"run_id":100,"schema_version":1,"scope":{"base_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","caller_sha":"cccccccccccccccccccccccccccccccccccccccc","diff_digest":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","policy_digest":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","policy_version":"policy-v1","pr_number":42,"repository_id":123,"reusable_workflow_sha":"ffffffffffffffffffffffffffffffffffffffff","tier":"personal"},"source_attempt":1,"verdict":"pass"}'
 
 
-def _produce(tmp_path, run, *, fail=False, coverage=None, scope=SCOPE):
+def _produce(tmp_path, run, *, fail=False, scope=SCOPE):
     work = tmp_path / str(run)
     audit_dir = work / "audit"
     audit_dir.mkdir(parents=True)
     audit = _scoped_audit(scope, run_id=run)
-    if coverage is not None:
-        audit["result"]["coverage"] = {"status": coverage, "reasons": []}
     (audit_dir / "primary-review-audit.json").write_text(json.dumps(audit))
-    terminal, receipt = work / "terminal.json", work / "convergence.json"
+    terminal = work / "terminal.json"
     argv = [
         "--quality-result", "failure" if fail else "success", "--caller-checks", "failed" if fail else "passed",
         "--preflight-result", "success", "--primary-result", "success", "--runner", "self",
@@ -43,13 +38,13 @@ def _produce(tmp_path, run, *, fail=False, coverage=None, scope=SCOPE):
         "--repository", REPO, "--repository-id", "123", "--pr-number", "42", "--head-sha", scope.head_sha,
         "--run-id", str(run), "--run-attempt", "1", "--audit-source-attempt", "1",
         "--audit-artifact-name", f"primary-audit-v2-123-{scope.head_sha}-{run}-1", "--audit-dir", str(audit_dir),
-        "--terminal-path", str(terminal), "--convergence-receipt-path", str(receipt),
+        "--terminal-path", str(terminal),
     ]
     result = subprocess.run(
         [sys.executable, str(AGGREGATE_PATH), *argv], env=_producer_env(), capture_output=True, timeout=15,
     )
     assert result.returncode == int(fail), (result.stdout, result.stderr)
-    return argv, terminal, receipt
+    return argv, terminal
 
 
 def _response(payload):
@@ -65,8 +60,8 @@ def _publish(monkeypatch, tmp_path, argv, transport):
 
 
 def test_panel_patch_prefers_terminal_and_keeps_comment_only_row(monkeypatch, tmp_path):
-    argv, old_terminal, _ = _produce(tmp_path, 100)
-    _, new_terminal, _ = _produce(tmp_path, 101, fail=True)
+    argv, old_terminal = _produce(tmp_path, 100)
+    _, new_terminal = _produce(tmp_path, 101, fail=True)
     durable_row = AGG._terminal_row(json.loads(new_terminal.read_bytes()), repository=REPO, repository_id=123, pr_number=42)
     comment_body = AGG.render_status_panel([{**durable_row, "run_id": 99}, durable_row])
     AGG._write_terminal_history_cache(old_terminal, AGG.HistoryLoad(rows=[durable_row]))
@@ -95,63 +90,12 @@ def test_panel_patch_prefers_terminal_and_keeps_comment_only_row(monkeypatch, tm
     assert receipt["comment_body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
 
 
-def _unpack_receipt(payload):
-    fields = dict(payload)
-    fields["scope"] = CONV.Scope(**fields["scope"])
-    fields["processing_key"] = CONV.ProcessingKey(*fields["processing_key"])
-    fields["round_key"] = CONV.RoundKey(*fields["round_key"])
-    fields["p1_ids"] = tuple(fields["p1_ids"])
-    fields["p1_findings"] = tuple(map(tuple, fields["p1_findings"]))
-    for name in ("decision", "clean_streak", "eligible_rounds"):
-        fields[f"reported_{name}"] = fields.pop(name)
-    receipt = CONV.Receipt(**fields)
-    CONV.validate_receipt(receipt, SCOPE)
-    return receipt
-
-
-def _replay(payload):
-    state = CONV.replay_receipts(scope=SCOPE, receipts=[_unpack_receipt(payload)])
-    return state.decision, state.clean_streak
-
-
-def test_receipt_replays_producer_coverage_not_reported_decision(tmp_path):
-    for run, status, expected in [(100, "incomplete", ("collecting", 0)), (101, "complete", ("converged", 1))]:
-        _, _, path = _produce(tmp_path, run, coverage=status)
-        payload = json.loads(path.read_bytes())
-        assert (payload["decision"], payload["clean_streak"]) == expected
-        assert _replay(payload) == expected
-        assert payload["coverage_status"] == status
-        assert _replay(dict(payload, decision="manual_required", clean_streak=999, eligible_rounds=999)) == expected
-
-
-def test_legacy_receipt_preserves_archived_conclusion_separately_from_counts():
-    assert hashlib.sha256(LEGACY_RECEIPT).hexdigest() == "f242ccd1fc12b5df2ea77b9dfd9666799d7ac0a72c69717c01ad0db46cbb84c8"
-    payload = json.loads(LEGACY_RECEIPT)
-    assert "coverage_status" not in payload and payload["decision"] == "converged"
-    legacy = _unpack_receipt(payload)
-    replay = CONV.replay_receipts(scope=SCOPE, receipts=[legacy]).as_dict()
-    assert replay["terminal_decision"] == "coverage_evidence_incomplete"
-    assert replay["coverage_evidence_gaps"] == [{"run_id": 100, "run_attempt": 1, "archived_decision": "converged"}]
-    assert (replay["recomputed_decision"], replay["clean_streak"]) == ("collecting", 0)
-
-
-def test_legacy_receipt_never_adds_clean_to_later_round(tmp_path):
-    legacy = _unpack_receipt(json.loads(LEGACY_RECEIPT))
-    _, _, path = _produce(tmp_path, 101, coverage="complete")
-    current = _unpack_receipt(json.loads(path.read_bytes()))
-    for archived in (legacy, replace(legacy, reported_decision="manual_required", reported_clean_streak=999)):
-        replay = CONV.replay_receipts(scope=SCOPE, receipts=[current, archived])
-        assert (replay.clean_streak, replay.eligible_rounds) == (1, 2)
-        assert replay.decision == "coverage_evidence_incomplete"
-        assert replay.terminal_decision == "converged"  # Only the known clean round counts.
-
-
 @pytest.mark.parametrize("archive", ["complete", "missing", "github-only"])
 def test_gate_workflow_history_controls_terminal_and_followup(monkeypatch, tmp_path, capsys, archive):
     carry_head = json.loads(PRODUCER_FIXTURE.read_bytes())["head_sha"]
     prior_scope = replace(SCOPE, head_sha=carry_head)
     prior = {run: _produce(tmp_path, run, scope=prior_scope)[1] for run in (100, 101, 102)}
-    argv, terminal, _ = _produce(tmp_path, 103)
+    argv, terminal = _produce(tmp_path, 103)
     audit_path = Path(argv[argv.index("--audit-dir") + 1]) / "primary-review-audit.json"
     audit = json.loads(audit_path.read_bytes())
     audit["finding_relation"] = AGG.build_finding_relation([], {"available": True, "findings": []})
@@ -270,7 +214,7 @@ def test_retention_cli_accepts_only_positive_integer_before_yaml_comment(tmp_pat
 
 
 def test_confirmed_post_survives_verification_budget_expiry(monkeypatch, tmp_path):
-    argv, _, _ = _produce(tmp_path, 100)
+    argv, _ = _produce(tmp_path, 100)
     now = 0.0
     comments = []
     monkeypatch.setattr(AGG.time, "monotonic", lambda: now)

@@ -69,10 +69,6 @@ def _archive_single_file_name_pattern(repo_id: str) -> tuple[tuple[str, str], ..
             rf"gate-terminal-v1-{re.escape(repo_id)}-[0-9a-f]{{40}}-[0-9]+-[0-9]+",
             "gate-terminal.json",
         ),
-        (
-            rf"gate-status-panel-delivery-v1-{re.escape(repo_id)}-[0-9a-f]{{40}}-[0-9]+-[0-9]+",
-            "gate-status-panel-delivery.json",
-        ),
     )
 
 
@@ -81,12 +77,11 @@ def _archive_directory_name_patterns(repo_id: str) -> tuple[str, ...]:
         rf"primary-review-raw-evidence-v1-{re.escape(repo_id)}-[0-9a-f]{{40}}-[0-9]+-[0-9]+",
         rf"primary-review-diagnostics-v2-{re.escape(repo_id)}-[0-9a-f]{{40}}-[0-9]+-[0-9]+",
         r"advisory-event-(?!__none__-)[A-Za-z0-9_.-]+-[0-9]+-[0-9]+",
-        rf"gate-convergence-receipt-v1-{re.escape(repo_id)}-[0-9a-f]{{40}}-[0-9]+-[0-9]+",
     )
 
 
 def is_archive_directory_name(repo_id: str, artifact_name: str) -> bool:
-    """Return whether a Silo archive name is one of the four per-run directories."""
+    """Return whether a Silo archive name identifies a supported per-run directory."""
 
     return any(
         re.fullmatch(pattern, artifact_name)
@@ -544,7 +539,7 @@ def _validate_archive_directory_files(
     artifact_name: str,
     files: list[tuple[Path, str, bytes]],
 ) -> None:
-    """Reject incomplete primary and convergence d3 directory snapshots."""
+    """Reject incomplete primary diagnostic snapshots before archiving."""
 
     by_path = {relative: payload for _, relative, payload in files}
     if artifact_name.startswith("primary-review-diagnostics-v2-"):
@@ -595,10 +590,6 @@ def _validate_archive_directory_files(
         if manifest.get("other_file_count") != top_level_other:
             fail("archive primary diagnostics are incomplete: other file count differs from manifest.json")
         return
-
-    if artifact_name.startswith("gate-convergence-receipt-v1-"):
-        if set(by_path) != {"convergence-receipt.json"}:
-            fail("archive convergence directory is incomplete: expected only convergence-receipt.json")
 
 
 def _archive_prefix_is_empty(client, bucket: str, repo_id: str, artifact_name: str) -> None:
@@ -790,8 +781,6 @@ def cmd_put(args: argparse.Namespace) -> int:
     ]
     client = connect()
     bucket = bucket_name()
-    if args.tier == ARCHIVE_TIER and args.name.startswith("gate-status-panel-delivery-v1-"):
-        _archive_prefix_is_empty(client, bucket, args.repo_id, args.name)
     try:
         for path, key in keyed_files:
             payload = path.read_bytes()
@@ -799,8 +788,6 @@ def cmd_put(args: argparse.Namespace) -> int:
                 _put_monotonic_ledger_latest(client, bucket, key, payload, args.repo_id, getattr(args, "terminal_path", ""), artifact_name=args.name)
             elif args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v"):
                 _put_immutable_receipt(client, bucket, key, payload)
-            elif args.tier == ARCHIVE_TIER and args.name.startswith("gate-status-panel-delivery-v1-"):
-                _put_archive_bytes_and_verify(client, bucket, key, payload)
             else:
                 client.put_object(Bucket=bucket, Key=key, Body=payload)
                 print(key)

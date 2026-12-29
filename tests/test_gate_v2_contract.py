@@ -95,15 +95,6 @@ DIAGNOSTICS_NAME_EXPR = (
     "-${{ github.run_id }}-${{ github.run_attempt }}"
 )
 DIAGNOSTICS_PATH = "${{ runner.temp }}/primary-review-diagnostics/"
-PANEL_DELIVERY_NAME_EXPR = (
-    "gate-status-panel-delivery-v1-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}"
-    "-${{ github.run_id }}-${{ github.run_attempt }}"
-)
-CONVERGENCE_RECEIPT_NAME_EXPR = (
-    "gate-convergence-receipt-v1-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}"
-    "-${{ github.run_id }}-${{ github.run_attempt }}"
-)
-CONVERGENCE_RECEIPT_PATH = "${{ runner.temp }}/convergence-receipt"
 GATE_AGGREGATOR_JOB_NAMES = ("gate", "gate / gate", "gate / gate (draft)")
 GATE_AGGREGATOR_NAME_EXPRESSION = "${{ format('gate{0}', github.event.pull_request.draft && ' (draft)' || '') }}"
 QUALITY_ENTRY_PATH = "scripts/gate-quality"
@@ -753,13 +744,14 @@ def test_preflight_failure_precedes_unexpected_primary_skip(job, result, reason,
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (classification, code, gate)
 
 
-@pytest.mark.parametrize("receipt_ids,arbiter_ids,reason", [
-    ("ab", "", "disposition_resolved"),
-    ("", "ab", "arbiter_release_resolved"),
-    ("a", "b", "arbiter_release_resolved"),
+@pytest.mark.parametrize("receipt_ids,arbiter_ids,reason,gate_action", [
+    ("ab", "", "disposition_resolved", "must_respond"),
+    ("", "ab", "arbiter_release_resolved", "must_respond"),
+    ("a", "b", "arbiter_release_resolved", "must_respond"),
+    ("", "ab", "arbiter_release_resolved", "block"),
 ])
 def test_gate_round_trips_producer_outputs_and_fails_closed_on_skipped_quality(
-    tmp_path, scan_s3, receipt_ids, arbiter_ids, reason,
+    tmp_path, scan_s3, receipt_ids, arbiter_ids, reason, gate_action,
 ):
     from test_gate_aggregator import AGG, CONV
     from test_gate_aggregator_arbiter_release import _arbiter, _finding, _overturn, _premise
@@ -770,7 +762,9 @@ def test_gate_round_trips_producer_outputs_and_fails_closed_on_skipped_quality(
     audit = json.loads(LIVE_SAMPLE.read_bytes())
     source = str(audit["run_attempt"])
     identity = AGG.Identity(audit["repository_id"], audit["head_sha"], audit["run_id"], int(source), audit["pr"])
-    findings = [_finding("a", line=12), _finding("b", line=20)]
+    findings = [_finding("a", line=12, gate_action=gate_action), _finding("b", line=20, gate_action=gate_action)]
+    if gate_action == "block":
+        audit["tier"] = "saas"
     audit.update(verdict="fail", blocking_matrix={"version": 1, "tier": audit["tier"]})
     audit["result"]["findings"] = findings
     audit["finding_relation"] = AGG.build_finding_relation(findings, {"available": True, "findings": []})
@@ -864,7 +858,7 @@ def test_gate_round_trips_producer_outputs_and_fails_closed_on_skipped_quality(
         final = run(required["run"].replace("${{ runner.temp }}", str(tmp_path)),
                     QUALITY_RESULT=quality, QUALITY_CALLER_CHECKS=checks, QUALITY_CALLER_SIGNAL="",
                     QUALITY_PREFLIGHT_RESULT="success" if checks else "", PRIMARY_RESULT_RAW="failure",
-                    TERMINAL_PATH=str(terminal), CONVERGENCE_RECEIPT_PATH=str(tmp_path / "receipt.json"))
+                    TERMINAL_PATH=str(terminal))
         assert final.returncode == (0 if verdict == "pass" else 1), final.stdout + final.stderr
         envelope = json.loads(terminal.read_bytes())
         assert (envelope["gate_result"], envelope["reason_code"]) == (verdict, final_reason)
@@ -897,72 +891,30 @@ def test_gate_terminal_upload_declares_explicit_retention():
     )
 
 
-def test_gate_uploads_convergence_receipt_before_terminal_and_panel_publication():
+def test_gate_aggregates_before_terminal_upload_and_panel_publication():
     raw, _ = _load_workflow()
     steps = raw["jobs"]["gate"]["steps"]
     names = [step.get("name") for step in steps]
     aggregate_index = names.index("Aggregate required verdict")
-    receipt_index = names.index("Upload convergence receipt")
     terminal_index = names.index("Upload gate terminal envelope")
     panel_index = names.index("Publish gate status panel")
-    assert aggregate_index < receipt_index < terminal_index < panel_index
-
+    assert aggregate_index < terminal_index < panel_index
     aggregate = steps[aggregate_index]
     assert aggregate["id"] == "aggregate-required-verdict"
-    assert "--convergence-receipt-path \"$CONVERGENCE_RECEIPT_PATH\"" in aggregate["run"]
-    assert 'echo "convergence-receipt=present" >> "$GITHUB_OUTPUT"' in aggregate["run"]
-    assert aggregate["env"]["CONVERGENCE_RECEIPT_PATH"] == (
-        "${{ runner.temp }}/convergence-receipt/convergence-receipt.json"
-    )
-
-    upload = steps[receipt_index]
-    assert upload["if"] == "always() && steps.aggregate-required-verdict.outputs.convergence-receipt == 'present'"
-    assert "uses" not in upload
-    assert "always()" in str(upload["if"])
-    # bookkeeping (design A.4): a receipt upload failure must not flip the gate
-    # job; it emits the G3 replay-queue line instead.
-    assert upload["continue-on-error"] is True
-    assert upload["env"]["ARTIFACT_NAME"] == CONVERGENCE_RECEIPT_NAME_EXPR
-    assert upload["env"]["RECEIPT_DIR"] == CONVERGENCE_RECEIPT_PATH
-    assert "--tier d3" in upload["run"]
-    assert "$SILO_EXEC" in upload["run"]
-    # the legacy "no swallowed exit codes" guard, refined: the Silo invocation
-    # itself must never carry `|| true` (the `|| true` on the deferred-row
-    # reason extraction only guards grep's no-match exit under pipefail)
-    assert not any("$SILO_EXEC" in line and "|| true" in line for line in upload["run"].splitlines())
-    assert "GATE-ARCHIVE-DEFERRED kind=convergence-receipt " in upload["run"]
-
-
-def test_gate_aggregate_writes_receipt_output_and_transparently_exits_with_aggregate_rc():
-    raw, _ = _load_workflow()
-    aggregate = next(
-        step for step in raw["jobs"]["gate"]["steps"]
-        if step.get("name") == "Aggregate required verdict"
-    )
-    run = aggregate["run"]
-    python_index = run.index("python3 _gate-aggregator-src/.github/actions/gate-aggregator/aggregate.py")
-    set_plus_index = run.index("set +e")
-    rc_index = run.index("rc=$?", python_index)
-    set_minus_index = run.index("set -e", rc_index)
-    condition = 'if [ -f "$CONVERGENCE_RECEIPT_PATH" ]; then'
-    condition_index = run.index(condition, set_minus_index)
-    output_index = run.index('echo "convergence-receipt=present" >> "$GITHUB_OUTPUT"')
-    else_index = run.index("else", condition_index)
-    absent_index = run.index('echo "convergence-receipt=absent" >> "$GITHUB_OUTPUT"', else_index)
-    fi_index = run.index("fi", absent_index)
-    exit_index = run.index('exit "$rc"')
-    assert set_plus_index < python_index < rc_index < set_minus_index < condition_index
-    assert condition_index < output_index < else_index < absent_index < fi_index < exit_index
-    assert "|| true" not in run
+    assert "|| true" not in aggregate["run"]
     assert "continue-on-error" not in aggregate
+    assert aggregate["run"].rstrip().endswith('--arbiter-release-switch "$ARBITER_RELEASE_SWITCH_STATE"')
 
-    upload = next(
-        step for step in raw["jobs"]["gate"]["steps"]
-        if step.get("name") == "Upload convergence receipt"
-    )
-    assert upload["if"] == "always() && steps.aggregate-required-verdict.outputs.convergence-receipt == 'present'"
-    assert upload["continue-on-error"] is True
-    assert "GATE-ARCHIVE-DEFERRED" in upload["run"]
+
+def test_gate_does_not_publish_retired_silo_inputs():
+    raw, _ = _load_workflow()
+    retired = {
+        "Upload convergence receipt", "Archive convergence receipt permanently",
+        "Upload gate status panel delivery diagnostic", "Archive gate status panel delivery diagnostic permanently",
+        "Upload v2 review ledger inputs", "Retry upload v2 review ledger inputs",
+    }
+    names = {step.get("name") for job in raw["jobs"].values() for step in job.get("steps", ())}
+    assert retired.isdisjoint(names)
 
 
 # ── gate aggregator job: required-check identity + always() ─────────────────

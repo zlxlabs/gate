@@ -60,8 +60,7 @@ def test_opposite_same_location_requirement_is_conflict_and_not_pass(tmp_path):
         str(audit_dir / "primary-review-audit.json"), "--previous-findings-path", str(previous),
     ]) == 0
     summary = tmp_path / "summary.md"
-    receipt = tmp_path / "convergence-receipt.json"
-    rc = AGG.main(_cli_args(audit_dir, summary, convergence_receipt_path=str(receipt)))
+    rc = AGG.main(_cli_args(audit_dir, summary))
     terminal = json.loads(summary.with_name("gate-terminal.json").read_text())
     relation = terminal["finding_relation"]
     assert rc == 1
@@ -74,7 +73,6 @@ def test_opposite_same_location_requirement_is_conflict_and_not_pass(tmp_path):
         terminal, repository="zlxlabs/gate", repository_id=123, pr_number=42,
     )])
     assert "manual_required" in body and "round-a" in body
-    assert json.loads(receipt.read_text())["decision"] != "converged"
     same = dict(previous_finding, id="other", acceptance=current["acceptance"], issue=current["issue"])
     assert AGG.relate_findings([current], [same])[0]["relation_to_previous"] == "new"
 

@@ -13,15 +13,16 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from test_gate_aggregator import (
     AGG,
-    CONV,
     IDENTITY,
     _DIGEST_A,
     _base_kwargs,
+    _cli_args,
     _scope_for,
     _valid_scoped_primary_record,
 )
@@ -166,6 +167,49 @@ def _golden_terminal(audit, consumed):
         runner="self", outcome=outcome,
     )
     return json.dumps(terminal, ensure_ascii=False, indent=2) + "\n"
+
+
+@pytest.mark.parametrize("tier", ("personal", "internal", "saas"))
+def test_cli_forwards_tier_and_releases_qualified_block(tier, tmp_path, monkeypatch):
+    for name in ("GITHUB_TOKEN", "GH_TOKEN", "SILO_ACCESS_KEY", "AWS_ACCESS_KEY_ID"):
+        monkeypatch.delenv(name, raising=False)
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir()
+    audit_path = audit_dir / "primary-review-audit.json"
+    summary_path = tmp_path / "summary"
+    terminal_path = tmp_path / "gate-terminal.json"
+    audit = _valid_scoped_primary_record(
+        verdict="fail", tier=tier,
+        blocking_matrix={"version": 1, "tier": tier},
+        result={"findings": [_finding("p1", gate_action="block")]},
+    )
+    audit_path.write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+    payload = _b64(_bound_record(audit, _overturn()))
+
+    with patch.object(
+        AGG._RELEASE, "consume_arbiter_release", wraps=AGG._RELEASE.consume_arbiter_release,
+    ) as consume:
+        rc = AGG.main(_cli_args(audit_dir, summary_path, primary_result="failure") + [
+            "--arbiter-release-b64", payload,
+            "--arbiter-release-mode", "agent_comment",
+            "--arbiter-release-switch", "1",
+        ])
+    consume.assert_called_once()
+    assert consume.call_args.kwargs["tier"] == tier
+    assert consume.call_args.kwargs["payload_b64"] == payload
+
+    terminal = json.loads(terminal_path.read_bytes())
+    assert rc == 0
+    assert terminal["gate_result"] == "pass"
+    assert terminal["reason_code"] == "arbiter_release_resolved"
+    release = terminal["arbiter_release"]
+    assert release["released_count"] == 1
+    assert [item["finding_id"] for item in release["released"]] == ["p1"]
+    summary = summary_path.read_text(encoding="utf-8")
+    assert "Eligible `block` findings can be released this way." in summary
+    assert "This can include eligible `block` findings." in summary
+    assert "可包括符合条件的 `block`" in summary
+    assert "qualified arbiter releases cleared the remaining blocking findings" in summary
 
 
 def test_short_circuited_quality_cannot_ride_arbiter_release_to_pass():
@@ -702,22 +746,18 @@ def test_receipt_rows_stay_byte_identical_when_a_release_is_also_applied():
     assert with_release.reason_code == "arbiter_release_resolved"
 
 
-def test_effective_remaining_is_what_convergence_counts():
+def test_effective_remaining_is_what_the_gate_adjudicates():
     audit = _audit()
-    scope = _scope_for(audit)
-    state = CONV.initial_state(scope)
     blocked = _evaluate(audit, None)
     released = _evaluate(audit, _release(audit, _bound_record(audit, _overturn())))
-    assert blocked.convergence_envelope["state"]["clean_streak"] == 0
-    assert released.convergence_envelope["state"]["clean_streak"] == 1
-    # The envelope state has no remaining field; the round decision carries the
-    # effective remaining that the streak was computed from.
-    assert "remaining_p1_ids" not in released.convergence_envelope["state"]
-    # A second uncovered finding keeps the streak at 0.
+    assert blocked.disposition_audit.remaining_p1_ids == ("p1",)
+    assert blocked.gate_result == "fail"
+    assert released.disposition_audit.remaining_p1_ids == ()
+    assert released.gate_result == "pass"
     two = _audit(_finding("p1"), _finding("p2", line=20))
     partial = _evaluate(two, _release(two, _bound_record(two, _overturn("p1"))))
-    assert partial.convergence_envelope["state"]["clean_streak"] == 0
-    assert state.clean_streak == 0
+    assert partial.disposition_audit.remaining_p1_ids == ("p2",)
+    assert partial.gate_result == "fail"
 
 
 def test_release_stays_bound_to_audit_digest():
