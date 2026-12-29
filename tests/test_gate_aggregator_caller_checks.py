@@ -11,6 +11,7 @@ from test_gate_aggregator import (
     _CANARY_REPO_ID,
     _CANARY_RUN_ID,
     _CANARY_SHA,
+    _CANARY_TERMINAL_KEY,
     _DIGEST_A,
     _base_kwargs,
     _cli_args,
@@ -159,18 +160,11 @@ def test_primary_verdict_is_transported_from_validated_audit_to_terminal_history
 def test_invalid_primary_verdict_marks_terminal_history_incomplete(monkeypatch, verdict):
     record = json.loads(_canary_terminal_bytes())
     record["primary_verdict"] = verdict
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("gate-terminal.json", json.dumps(record))
-    monkeypatch.setattr(AGG, "_download_terminal_zip", lambda **kwargs: archive.getvalue())
-    history = AGG.HistoryLoad()
-
-    AGG._consume_terminal_artifact(
-        history,
-        artifact={"name": "gate-terminal-v1-1327629472-test", "expired": False,
-                  "archive_download_url": "https://api.github.com/artifacts/1/zip"},
-        token="test-token", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID,
-        pr_number=42,
+    _install_dual_read(monkeypatch, github_artifacts=[], github_blobs={},
+                       silo_objects=[(_CANARY_TERMINAL_KEY, json.dumps(record).encode())])
+    history = AGG._fetch_silo_terminal_history(
+        repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42,
+        target_run_ids=[_CANARY_RUN_ID],
     )
 
     assert history.rows == []
@@ -344,12 +338,6 @@ def _canary_terminal_bytes(gate_result="pass", *, run_id=_CANARY_RUN_ID, run_att
         "reason_code": "primary_pass" if gate_result == "pass" else "primary_findings",
     }
     return json.dumps(record).encode()
-
-def _canary_terminal_zip(gate_result="pass", **kwargs):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as bundle:
-        bundle.writestr("gate-terminal.json", _canary_terminal_bytes(gate_result, **kwargs))
-    return buf.getvalue()
 
 def _primary_convergence_row(
     run_id, attempt, verdict, *, primary_result=None, skip_reason=None, audit_available=None,

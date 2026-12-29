@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 
@@ -151,19 +152,18 @@ def test_unknown_reason_code_degrades_history_instead_of_failing_the_fetch(monke
         "head_sha": "a" * 40, "gate_result": "pass", "classification": "code_pass",
         "reason_code": "not-a-reason",
     }
-    archive = __import__("io").BytesIO()
-    with __import__("zipfile").ZipFile(archive, "w") as bundle:
-        bundle.writestr("gate-terminal.json", json.dumps(record))
-    monkeypatch.setattr(
-        aggregate, "_github_json",
-        lambda **kwargs: {"artifacts": [{
-            "name": "gate-terminal-v1-123-bad", "expired": False,
-            "archive_download_url": "bad",
-        }]},
-    )
-    monkeypatch.setattr(aggregate, "_download_terminal_zip", lambda **kwargs: archive.getvalue())
-    result = aggregate._fetch_terminal_history(
-        token="tok", repository="zlxlabs/gate", repository_id=123, pr_number=42,
+    key = f"d30/123/gate-terminal-v1-123-{'a' * 40}-9-1/gate-terminal.json"
+
+    def silo_cli(argv, timeout):
+        if argv[0] == "list":
+            return CompletedProcess(argv, 0, stdout=f"{key}\n")
+        assert argv[:3] == ["get", "--key", key]
+        Path(argv[argv.index("--dest") + 1]).write_text(json.dumps(record), encoding="utf-8")
+        return CompletedProcess(argv, 0)
+
+    monkeypatch.setattr(aggregate, "_silo_cli", silo_cli)
+    result = aggregate._fetch_silo_terminal_history(
+        repository="zlxlabs/gate", repository_id=123, pr_number=42, target_run_ids=[9],
     )
     assert result.rows == []
     assert result.skipped_records and result.incomplete_reasons

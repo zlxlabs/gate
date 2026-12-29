@@ -61,17 +61,6 @@ if _GATE_IO is None:
     sys.modules[_GATE_IO_NAME] = _GATE_IO
     _GATE_IO_SPEC.loader.exec_module(_GATE_IO)
 
-_TERMINAL_HISTORY_NAME = "gate_terminal_history"
-_TERMINAL_HISTORY = sys.modules.get(_TERMINAL_HISTORY_NAME)
-if _TERMINAL_HISTORY is None:
-    _TERMINAL_HISTORY_SPEC = importlib.util.spec_from_file_location(
-        _TERMINAL_HISTORY_NAME, Path(__file__).with_name("terminal_history.py")
-    )
-    assert _TERMINAL_HISTORY_SPEC and _TERMINAL_HISTORY_SPEC.loader
-    _TERMINAL_HISTORY = importlib.util.module_from_spec(_TERMINAL_HISTORY_SPEC)
-    sys.modules[_TERMINAL_HISTORY_NAME] = _TERMINAL_HISTORY
-    _TERMINAL_HISTORY_SPEC.loader.exec_module(_TERMINAL_HISTORY)
-
 _CARRY_FINDINGS_NAME = "gate_carry_findings_from_aggregate"
 _CARRY_FINDINGS = sys.modules.get(_CARRY_FINDINGS_NAME)
 if _CARRY_FINDINGS is None:

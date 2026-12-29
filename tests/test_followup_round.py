@@ -1,11 +1,4 @@
-"""Follow-up treatment wiring (round >= 2).
-
-Covers the followup_round.py decision protocol (canonical round counting,
-previous canonical head, carry-form validation), the gate-v2 inject-step
-shell block (REVIEW_FOLLOWUP_MODE / REVIEW_PREV_HEAD_SHA exports and the
-GATE-FOLLOWUP-SKIPPED degradation line), and producer-bytes pass-through to
-REVIEW_PREVIOUS_ROUND_PATH.
-"""
+"""Latest-ledger follow-up decisions and their gate-v2 shell contract."""
 import hashlib
 import importlib.util
 import json
@@ -16,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from _gate_aggregator_support import _module as _load_aggregate
 from test_review_ledger import _live_record_audit
 import yaml
 
@@ -28,7 +22,7 @@ PREVIOUS_JSON_EXPR = "${RUNNER_TEMP}/previous-findings.json"
 REVIEW_JSON_EXPR = "${RUNNER_TEMP}/previous-findings-review.json"
 INJECT_DEGRADE_JSON = '{"available": false, "detail": "inject-step-failed", "findings": [], "dispositions": []}'
 
-H1, H2, H3, H4 = (f"{n:02x}" * 20 for n in range(1, 5))
+H3, H4 = (f"{n:02x}" * 20 for n in (3, 4))
 
 
 def _module(name, path):
@@ -49,83 +43,104 @@ CONV = _module("gate_convergence_from_aggregate", AGGREGATOR_DIR / "convergence.
 FUP = _module("gate_followup_round", AGGREGATOR_DIR / "followup_round.py")
 
 
-def _row(run_id, head, *, attempt=1):
-    return {"run_id": run_id, "run_attempt": attempt, "head_sha": head, "_eligible_primary_round": True}
+def _resolve(path, *, run_id=400, head_sha=H4):
+    return FUP.resolve_followup_round(run_id=run_id, head_sha=head_sha, previous_json=str(path))
 
 
-def _patch_history(monkeypatch, *, status="available", rows=()):
-    aggregate = FUP._load_aggregate()
+@pytest.fixture
+def latest_carry(tmp_path, monkeypatch):
+    aggregate = _load_aggregate()
+    output = tmp_path / "previous-findings.json"
 
-    def fake_load(*, repository, repository_id, pr_number, current_run_id):
-        prior = tuple(row["run_id"] for row in rows if row.get("_eligible_primary_round") is True)
-        return status, prior, aggregate.HistoryLoad(rows=list(rows))
+    def produce(*, ledger_run_id=300, head_sha=H3, silo_status=0):
+        calls = []
 
-    monkeypatch.setattr(aggregate, "_load_pr_convergence_history", fake_load)
+        def silo_cli(argv, timeout):
+            calls.append(argv[:3])
+            if silo_status == 0:
+                assert argv[0] == "get"
+                Path(argv[argv.index("--dest") + 1]).write_text(json.dumps({
+                    "schema_version": 2, "pr_number": 42,
+                    "head_sha": head_sha, "run_id": ledger_run_id, "run_attempt": 1,
+                    "primary_identity": {
+                        "repository_id": 123, "pr": 42, "head_sha": head_sha,
+                        "run_id": ledger_run_id, "run_attempt": 1,
+                    },
+                    "review": {"verdict": "pass", "result": {"findings": []}},
+                }), encoding="utf-8")
+            return subprocess.CompletedProcess(argv, silo_status, stdout="", stderr="")
+
+        monkeypatch.setattr(aggregate, "_silo_configured", lambda: True)
+        monkeypatch.setattr(aggregate, "_silo_cli", silo_cli)
+        monkeypatch.setattr(aggregate, "_silo_objects_under", lambda *args: [])
+        assert aggregate.main([
+            "--render-previous-context", "--repository-id", "123", "--pr-number", "42",
+            "--run-id", "400", "--run-attempt", "2", "--previous-json", str(output),
+        ]) == 0
+        assert calls == [["get", "--key", "d30/123/codex-review-ledger-latest-v1-123-pr42/ledger.jsonl"]]
+        return output
+
+    return produce
 
 
-CARRY_FORM = {
-    "available": True, "detail": "", "head_sha": H3,
-    "open_findings": [{"id": "c10f-f1", "severity": "blocker", "file": "a.py", "line": 1, "issue": "open"}],
-    "dispositions": [],
-}
+def test_first_round_uses_real_absent_carry(latest_carry):
+    output = latest_carry(silo_status=2)
+    payload = json.loads(output.read_bytes())
+    assert payload["available"] is False and payload["detail"] == "silo-ledger-latest-absent"
+    assert _resolve(output) == "action=none"
 
 
-def _carry(tmp_path, payload):
+def test_followup_uses_real_latest_carry(latest_carry):
+    output = latest_carry()
+    before = output.read_bytes()
+    payload = json.loads(before)
+    assert payload["previous_run_id"] == 300 and payload["open_findings"] == []
+    assert _resolve(output) == f"action=enable prev_head_sha={H3}"
+    assert _resolve(output, head_sha=H3) == "action=skip reason=same_head"
+    assert output.read_bytes() == before
+
+
+def test_same_run_uses_real_prior_attempt_carry(latest_carry):
+    output = latest_carry(ledger_run_id=400)
+    assert json.loads(output.read_bytes())["previous_run_id"] == 400
+    assert _resolve(output) == "action=none"
+
+
+def test_future_ledger_stays_degraded(latest_carry):
+    output = latest_carry(ledger_run_id=401)
+    assert json.loads(output.read_bytes())["detail"] == "silo-ledger-latest-not-prior"
+    assert _resolve(output) == "action=skip reason=carry_missing"
+
+
+def test_bad_or_missing_carry_fails_open(latest_carry):
+    output = latest_carry(silo_status=1)
+    assert json.loads(output.read_bytes())["available"] is False
+    assert _resolve(output) == "action=skip reason=carry_missing"
+    output.unlink()
+    assert _resolve(output) == "action=skip reason=carry_missing"
+    for bad in (b"{", b"\xff", b"[]", b"true", b'{"available":false,"detail":[]}',
+                b'{"available":1,"open_findings":[]}', b'{"available":true,"open_findings":null}'):
+        output.write_bytes(bad)
+        assert _resolve(output) == "action=skip reason=carry_missing", bad
+
+
+@pytest.mark.parametrize("detail", ["no_previous_ledger", "not_found", "same_run"])
+def test_first_round_detail_aliases(tmp_path, detail):
     path = tmp_path / "previous-findings.json"
-    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
-    return str(path)
+    path.write_text(json.dumps({"available": False, "detail": detail}), encoding="utf-8")
+    assert _resolve(path) == "action=none"
 
 
-def _resolve(tmp_path, monkeypatch, *, rows, carry=None, head_sha=H4):
-    _patch_history(monkeypatch, rows=rows)
-    payload = CARRY_FORM if carry is None else carry
-    return FUP.resolve_followup_round(
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, run_id=400,
-        tier="personal", head_sha=head_sha, previous_json=_carry(tmp_path, payload),
-    )
+def test_invalid_head_and_run_id_alias(latest_carry):
+    output = latest_carry(head_sha="invalid")
+    assert _resolve(output) == "action=skip reason=prev_head_unavailable"
+    payload = json.loads(output.read_bytes())
+    payload["run_id"] = payload.pop("previous_run_id")
+    output.write_text(json.dumps(payload), encoding="utf-8")
+    assert _resolve(output, run_id=300) == "action=none"
 
 
-def test_round_four_with_distinct_head_enables_treatment(tmp_path, monkeypatch):
-    rows = [_row(101, H1), _row(102, H2), _row(103, H3)]
-    assert _resolve(tmp_path, monkeypatch, rows=rows) == f"action=enable prev_head_sha={H3}"
-
-
-def test_round_two_with_distinct_head_enables_treatment(tmp_path, monkeypatch):
-    # gate-hub#2649: the second canonical round is already incremental — one
-    # prior canonical row plus the current round is enough (eligible_rounds=2).
-    rows = [_row(101, H3)]
-    assert _resolve(tmp_path, monkeypatch, rows=rows) == f"action=enable prev_head_sha={H3}"
-
-
-def test_round_two_still_enforces_carry_guard(tmp_path, monkeypatch):
-    # Lowering the start round does not weaken the free-form guards: an
-    # unusable carry keeps the round on the full-review path.
-    rows = [_row(101, H3)]
-    unusable = {**CARRY_FORM, "available": False}
-    assert _resolve(tmp_path, monkeypatch, rows=rows, carry=unusable) == "action=skip reason=carry_missing"
-
-
-def test_min_followup_round_is_two_and_round_one_stays_silent(tmp_path, monkeypatch):
-    assert FUP.MIN_FOLLOWUP_ROUND == 2
-    # eligible_rounds=1 (current round only): silent full review.
-    assert _resolve(tmp_path, monkeypatch, rows=[]) == "action=none"
-
-
-def test_round_four_on_same_head_does_not_enable(tmp_path, monkeypatch):
-    rows = [_row(101, H1), _row(102, H2), _row(103, H4)]
-    assert _resolve(tmp_path, monkeypatch, rows=rows, head_sha=H4) == "action=skip reason=same_head"
-
-
-def test_unavailable_history_skips_conservatively(tmp_path, monkeypatch):
-    _patch_history(monkeypatch, status="history_unavailable", rows=[_row(101, H1)])
-    line = FUP.resolve_followup_round(
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, run_id=400,
-        tier="personal", head_sha=H4, previous_json=str(tmp_path / "absent.json"),
-    )
-    assert line == "action=skip reason=history_unavailable"
-
-
-def test_producer_fixture_bytes_carry_open_findings_and_enable_treatment(tmp_path, monkeypatch):
+def test_producer_fixture_bytes_carry_open_findings_and_enable_treatment():
     # Producer contract: the committed fixture is the actual
     # --render-previous-context output bytes (generated through AGG.main on a
     # synthetic saas blocking-matrix ledger); its top-level open_findings is
@@ -148,62 +163,34 @@ def test_producer_fixture_bytes_carry_open_findings_and_enable_treatment(tmp_pat
     assert "carry-comment-nit" not in open_ids
     assert "carry-mr-minor-open" in open_ids
     assert "carry-deferred-block" in open_ids
-    prev_head = payload["head_sha"]
-    rows = [_row(101, H1), _row(102, H2), _row(103, prev_head)]
-    assert _resolve(tmp_path, monkeypatch, rows=rows, carry=payload) == (
-        f"action=enable prev_head_sha={prev_head}"
-    )
+    assert _resolve(PRODUCER_FIXTURE) == f"action=enable prev_head_sha={payload['head_sha']}"
 
 
-def test_carry_head_mismatch_skips(tmp_path, monkeypatch):
-    rows = [_row(101, H1), _row(102, H2), _row(103, H3)]
-    carry = {**CARRY_FORM, "head_sha": H2}
-    assert _resolve(tmp_path, monkeypatch, rows=rows, carry=carry) == "action=skip reason=head_mismatch"
-
-
-STUB_AGGREGATE = '''
-import sys
-ROWS = %(rows)r
-STATUS = %(status)r
-class _H:
-    rows = ROWS
-def _load_pr_convergence_history(*, repository, repository_id, pr_number, current_run_id):
-    print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=silo_not_configured")
-    return STATUS, (), _H()
-class _C:
-    @staticmethod
-    def pr_round_budget(*, prior_run_ids, current_run_id, current_eligible, tier):
-        return {"eligible_rounds": len(set(prior_run_ids) | {current_run_id})}
-_CONVERGENCE = _C()
-'''
-
-
-def _run_cli(tmp_path, *, rows, status="available", carry_payload=None):
-    workdir = tmp_path / "pkg"
-    workdir.mkdir(exist_ok=True)
-    (workdir / "aggregate.py").write_text(STUB_AGGREGATE % {"rows": rows, "status": status}, encoding="utf-8")
-    (workdir / "followup_round.py").write_bytes((AGGREGATOR_DIR / "followup_round.py").read_bytes())
-    carry = workdir / "carry.json"
-    carry.write_text(json.dumps(carry_payload if carry_payload is not None else CARRY_FORM) + "\n", encoding="utf-8")
+def test_cli_stdout_is_exactly_one_action_line_without_history_io(tmp_path, latest_carry):
+    entry = tmp_path / "followup_round.py"
+    entry.write_bytes((AGGREGATOR_DIR / entry.name).read_bytes())
+    carry = latest_carry()
     proc = subprocess.run(
-        [sys.executable, str(workdir / "followup_round.py"), "--repository", "zlxlabs/gate",
-         "--repository-id", "123", "--pr-number", "42", "--run-id", "400", "--tier", "personal",
+        [sys.executable, "-I", "-c", """
+import runpy, sys
+
+def guard(event, args):
+    if event.startswith(('socket.', 'subprocess.')) or event == 'os.system':
+        raise SystemExit(f'unexpected follow-up I/O: {event}')
+    if event == 'open' and isinstance(args[0], str) and args[0].endswith('/aggregate.py'):
+        raise SystemExit('follow-up tried to load aggregate.py')
+
+sys.addaudithook(guard)
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+""", str(entry), "--repository", "zlxlabs/gate", "--repository-id", "123",
+         "--pr-number", "42", "--run-id", "400", "--tier", "personal",
          "--head-sha", H4, "--previous-json", str(carry)],
         capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    return proc
-
-
-def test_cli_stdout_is_exactly_one_action_line(tmp_path):
-    rows = [_row(101, H1), _row(102, H2), _row(103, H3)]
-    proc = _run_cli(tmp_path, rows=rows)
     assert proc.stdout == f"action=enable prev_head_sha={H3}\n"
-    assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE" in proc.stderr
-    proc = _run_cli(tmp_path, rows=[])
-    assert proc.stdout == "action=none\n"
-    proc = _run_cli(tmp_path, rows=rows, status="history_unavailable")
-    assert proc.stdout == "action=skip reason=history_unavailable\n"
+    assert proc.stderr == ""
 
 
 def _inject_step():
@@ -252,7 +239,7 @@ def _carry_producer_output(ledger, receipts, tmp_path, monkeypatch):
     ``ledger`` (the ledger-latest object) and ``receipts``; second consumer
     of the fake-silo producer drive (test_gate_aggregator keeps the PR1063
     variant). Returns (returncode, parsed payload)."""
-    aggregate = FUP._load_aggregate()
+    aggregate = _load_aggregate()
     repository_id = ledger["primary_identity"]["repository_id"]
     identity = aggregate.Identity(repository_id, ledger["head_sha"], ledger["run_id"], ledger["run_attempt"], ledger["pr_number"])
     ledger["primary_identity"] = {
@@ -437,19 +424,6 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     )
     assert "REVIEW_FOLLOWUP_MODE" not in (review.get("env") or {})
     assert "REVIEW_PREV_HEAD_SHA" not in (review.get("env") or {})
-
-
-def test_producer_bytes_flow_through_one_path_expression(tmp_path, monkeypatch):
-    # The committed fixture is the actual --render-previous-context output
-    # bytes; feed them to the decision exactly as the inject step would.
-    # With the carry produced (open_findings + head match) the same bytes
-    # that pre-c10f2 reported carry_missing now enable treatment.
-    payload = json.loads(PRODUCER_FIXTURE.read_text(encoding="utf-8"))
-    assert _resolve(
-        tmp_path, monkeypatch,
-        rows=[_row(101, H1), _row(102, H2), _row(103, payload["head_sha"])],
-        carry=payload,
-    ) == f"action=enable prev_head_sha={payload['head_sha']}"
 
 
 def _run_shell_block(tmp_path, *, fake_line, stub_exit=0, name="case"):

@@ -42,8 +42,6 @@ def _routes(*runs):
     return {
         f"{API}/pulls/{PR}": {"head": {"ref": "topic"}, "base": {"repo": REPOSITORY}},
         LIST: {"total_count": len(runs), "workflow_runs": list(runs)},
-        f"{API}/actions/artifacts?per_page=100&page=1": {"artifacts": []},
-        **{f"{RUNS}/{run['id']}/artifacts": {"artifacts": []} for run in runs},
     }
 
 
@@ -58,6 +56,7 @@ def load_history(monkeypatch):
             assert token == "test-token"
             budget = AGG._ACTIVE_PUBLISH_BUDGET.get()
             assert budget.current_operation == "HISTORY_RECONSTRUCTION" and budget.timeout() > 0
+            assert "/artifacts" not in url
             value = routes[url]
             if isinstance(value, Exception):
                 raise value
@@ -166,7 +165,7 @@ def test_inconsistent_draft_jobs_keep_history_unavailable(
 
     result, ids, history = load_history(routes)
     assert (result, ids, history.target_run_ids) == ("history_unavailable", (), (CURRENT, 501))
-    assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=github_history_incomplete" in capsys.readouterr().out
+    assert "GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal" in capsys.readouterr().out
 
 
 def test_gate_job_skip_condition_is_only_converted_to_draft():
@@ -235,8 +234,8 @@ def test_draft_non_producer_requires_present_skipped_primary_and_quality():
 
 @pytest.mark.parametrize("result,quality,exit_code", [("pass", "success", 0), ("fail", "failure", 1)])
 def test_real_terminal_producer_and_followup_consumer_keep_rounds_and_gate(tmp_path, monkeypatch, result, quality, exit_code):
-    # Stub only the external HTTP and Silo transports; both CLIs are real
-    # processes and the consumers read the producer's unmodified terminal bytes.
+    # Aggregate reads its unmodified terminal producer bytes back from Silo.
+    # Follow-up stays independent of that history, including when it has gaps.
     monkeypatch.setenv("PYTHONPATH", str(tmp_path))
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     monkeypatch.setenv("SILO_ENDPOINT", "test-endpoint")
@@ -307,21 +306,15 @@ else:
 
     baseline = _routes(*prior_runs, _run(CURRENT))
     mixed = _routes(*prior_runs, _run(CURRENT), _run(951, _association(PR + 1)), _run(952, _association(PR)))
-    del mixed[f"{RUNS}/951/artifacts"]  # the other PR must not reach the artifact transport
     mixed[f"{RUNS}/952"] = {"id": 952, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1}
     mixed[f"{RUNS}/952/attempts/1/jobs?per_page=100"] = {"total_count": 3, "jobs": [
         *_jobs(952)["jobs"], *_jobs(952, name="gate / primary")["jobs"],
         *_jobs(952, name="gate / quality")["jobs"],
     ]}
     gap = {**mixed, LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953))[LIST],
-           f"{RUNS}/953/artifacts": {"artifacts": []},
            f"{RUNS}/953": {"id": 953, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1},
            f"{RUNS}/953/attempts/1/jobs?per_page=100": _jobs(953, conclusion="success")}
-    for routes, rounds, action in (
-        (baseline, 4, f"action=enable prev_head_sha={prev_head}"),
-        (mixed, 4, f"action=enable prev_head_sha={prev_head}"),
-        (gap, None, "action=skip reason=history_unavailable"),
-    ):
+    for routes, rounds in ((baseline, 4), (mixed, 4), (gap, None)):
         (tmp_path / "routes.json").write_text(json.dumps(routes))
         terminal = json.loads(produce(IDENTITY, quality, exit_code))
         assert terminal["gate_result"] == result
@@ -334,4 +327,4 @@ else:
              "--tier", "personal", "--head-sha", IDENTITY.head_sha, "--previous-json", str(PRODUCER_FIXTURE)],
             check=True, capture_output=True, text=True, timeout=30,
         )
-        assert proc.stdout == action + "\n"
+        assert proc.stdout == f"action=enable prev_head_sha={prev_head}\n"

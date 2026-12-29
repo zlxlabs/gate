@@ -719,17 +719,11 @@ def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_does_not_reload(
     summary_path = tmp_path / "summary.md"
     monkeypatch.setenv("SILO_ENDPOINT", "https://silo.example.test:9000")
     monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [])
+    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [IDENTITY.run_id])
     monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **kwargs: AGG.DispositionScan())
     monkeypatch.setattr(
         AGG, "load_previous_round_findings",
         lambda **kwargs: {"available": False, "detail": "fixture", "findings": []},
-    )
-    monkeypatch.setattr(
-        AGG, "_fetch_github_terminal_history",
-        lambda **kwargs: AGG.HistoryLoad(
-            incomplete_reasons=["no terminal artifact matched gate-terminal-v1-123-"],
-        ),
     )
     terminal_prefix_calls = []
 
