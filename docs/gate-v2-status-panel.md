@@ -29,11 +29,17 @@ POST self-healing still enforce the one-comment invariant.
 
 The panel shows the current verdict and recipient action, the current Run,
 Attempt and Head, and applicable primary findings from the matching audit.
-The input is the current `gate-terminal.json`; an old comment supplies only
-its marker and author for lookup, never content for the new body. Publication
-does not list or download Actions artifacts or Silo objects. Current-round
-evidence already in the terminal record, such as disposition and convergence
-annotations, can still be displayed. The marker is not an ownership credential.
+The input is the current `gate-terminal.json`. The publisher compares Run and
+Attempt from the footer of own comments already returned by the comment API;
+a newer panel is never knowingly overwritten or deleted by an older run.
+If the initial lookup finds a newer panel, delivery is `skipped` with reason
+`stale_run`, and no comment is modified. An unreadable footer does not veto
+an update. If a newer panel appears during POST verification, the receipt
+still records the POST, but duplicate cleanup is left to a newer run.
+Publication does not list or download Actions artifacts or Silo objects.
+Current-round evidence already in the terminal record, such as disposition
+and convergence annotations, can still be displayed. The marker is not an
+ownership credential.
 
 The aggregate step writes `gate-terminal.json` first. The terminal artifact is
 uploaded before the independent `--publish-only` step can PATCH/POST the
@@ -41,11 +47,13 @@ panel; an upload failure therefore suppresses the panel update for that run.
 
 Every aggregate GitHub API request has a 15-second per-call timeout. The
 `--publish-only` phase has a wall-clock budget controlled by
-`GATE_PUBLISH_BUDGET_SECONDS`, defaulting to 120 seconds. When the total
-budget is exhausted, no later request is started and the phase remains
-fail-open with `reason_code=publish_budget_exhausted`. The durable receipt
+`GATE_PUBLISH_BUDGET_SECONDS`, defaulting to 120 seconds. Rendering and
+outbound scrubbing count toward the same budget. Once exhausted, no later
+request is started and the phase remains fail-open with
+`reason_code=publish_budget_exhausted`. The durable receipt
 `gate-status-panel-delivery.json` records `completed_operations` and
-`pending_operations`.
+`pending_operations`. Its v1 history keys remain present with neutral values
+for compatibility; the publisher no longer produces history diagnostics.
 
 `gate_result` is the aggregate's existing finite domain: `pass`, `fail`,
 `skipped`, and `unavailable`. The explicit recipient buckets are respectively
@@ -68,7 +76,7 @@ share a 120-second publish budget.
 
 ## 发布失败与陈旧面板
 
-面板查找 GET 和更新评论 PATCH 对网络错误、超时及 HTTP 5xx 最多尝试三次，间隔固定两秒；HTTP 4xx 不重试。PATCH 结果不明时先 GET 原评论，只有回读正文与待发布的脱敏正文完全一致时才视为成功；回读失败会占用尝试次数。创建评论 POST 不重试。
+面板查找 GET 和更新评论 PATCH 对网络错误、超时及 HTTP 5xx 最多尝试三次，间隔固定两秒；HTTP 4xx 不重试。PATCH 结果不明时先 GET 原评论：回读正文与待发布的脱敏正文一致则视为成功，回读发现更新轮次则停止重试；回读失败会占用尝试次数。创建评论 POST 不重试。
 
 日志可用 `PANEL_PUBLISH_FAILED` 检索，包含 `operation`、`attempts`、`exc_type` 和脱敏的 `reason`。delivery 回执记录 `operation`（例如 `comment_lookup`、`comment_patch`、`comment_create`）、`attempts` 与 `exception_type`；结果不明时 `delivery=unknown` 表示服务端写入状态未知，HTTP 4xx 沿用 `not_created`。面板发布失败不会改变 gate 裁决或 `--publish-only` 退出码。
 

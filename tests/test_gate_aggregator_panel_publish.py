@@ -60,6 +60,97 @@ def test_status_panel_publisher_creates_once_then_patches(monkeypatch):
     assert body.startswith(AGG.PANEL_MARKER)
     assert sum(operation[0] == "POST" for operation in operations) == 1
 
+
+@pytest.mark.parametrize(
+    "existing_run,duplicate_run,delivery",
+    [
+        ((101, 1), None, "skipped"),
+        ((100, 3), None, "skipped"),
+        ((99, 4), (101, 1), "skipped"),
+        ((100, 2), None, "updated"),
+        ((100, 1), None, "updated"),
+        ((99, 4), None, "updated"),
+    ],
+    ids=["older-run", "older-attempt", "newer-duplicate", "equal", "newer-attempt", "newer-run"],
+)
+def test_panel_update_preserves_latest_own_run(monkeypatch, existing_run, duplicate_run, delivery):
+    repo = "zlxlabs/gate"
+    owner = {"id": 99, "login": "workflow-bot"}
+    current = _panel_terminal_row(100, 2, "pass", "a" * 40)
+    existing = AGG.render_status_panel([_panel_terminal_row(*existing_run, "fail", "b" * 40)])
+    comments = [
+        {"id": 6, "body": AGG.render_status_panel([_panel_terminal_row(500, 1, "fail")]), "user": {"id": 7}},
+        {"id": 7, "body": existing, "user": owner},
+    ]
+    if duplicate_run:
+        comments.append({
+            "id": 8, "body": AGG.render_status_panel([_panel_terminal_row(*duplicate_run, "fail")]), "user": owner,
+        })
+    requests, patches = [], []
+    comments_url = f"https://api.github.com/repos/{repo}/issues/42/comments?per_page=100&page=1"
+    comment_url = f"https://api.github.com/repos/{repo}/issues/comments/7"
+
+    def transport(request, timeout):
+        route = (request.get_method(), request.full_url)
+        requests.append(route)
+        if route == ("GET", "https://api.github.com/user"):
+            return _FakeResponse(json.dumps(owner).encode())
+        if route == ("GET", comments_url):
+            return _FakeResponse(json.dumps(comments).encode())
+        if route == ("PATCH", comment_url):
+            patches.append(json.loads(request.data))
+            return _FakeResponse()
+        raise AssertionError(route)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setattr(urllib.request, "urlopen", transport)
+    _, receipt = AGG._post_status_panel_fail_open(
+        current=current, repository=repo, pr_number=42, identity=AGG.Identity(123, "a" * 40, 100, 2, 42),
+    )
+    assert receipt["delivery"] == delivery
+    assert receipt["comment_created"] is False
+    assert receipt["pending_operations"] == []
+    expected = [("GET", "https://api.github.com/user"), ("GET", comments_url)]
+    if delivery == "skipped":
+        assert requests == expected
+        assert patches == []
+        assert receipt["reason_code"] == "stale_run"
+        assert receipt["completed_operations"] == ["IDENTITY", "COMMENT_LOOKUP"]
+    else:
+        assert requests == [*expected, ("PATCH", comment_url)]
+        assert patches == [{"body": AGG.render_status_panel([current])}]
+        assert receipt["reason_code"] == "patched"
+
+
+def test_post_verification_leaves_a_concurrently_created_newer_panel_alone(monkeypatch):
+    owner = {"id": 99, "login": "workflow-bot"}
+    current = _panel_terminal_row(5, 1, "pass")
+    newer = AGG.render_status_panel([_panel_terminal_row(6, 1, "fail")])
+    comments, writes = [], []
+
+    def post(**kwargs):
+        writes.append("POST")
+        comments.extend([
+            {"id": 7, "body": kwargs["body"], "user": owner},
+            {"id": 8, "body": newer, "user": owner},
+        ])
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
+    monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: comments)
+    monkeypatch.setattr(AGG, "_post_issue_comment", post)
+    monkeypatch.setattr(AGG, "_patch_issue_comment", lambda **kwargs: writes.append("PATCH"))
+    monkeypatch.setattr(AGG, "_delete_issue_comment", lambda **kwargs: writes.append("DELETE"))
+
+    _, receipt = AGG._post_status_panel_fail_open(
+        current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
+    )
+    assert writes == ["POST"]
+    assert receipt["delivery"] == "created" and receipt["comment_created"] is True
+    assert receipt["reason_code"] == "post_self_heal_superseded"
+    assert receipt["pending_operations"] == []
+
+
 def test_status_panel_scrub_failure_prevents_github_write(monkeypatch):
     operations = []
     monkeypatch.setattr(AGG, "scrub_for_publish", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("scrub failed")))
@@ -362,6 +453,8 @@ def test_publish_only_subprocess_writes_current_delivery_receipt_bytes(monkeypat
         "comment_created": True, "comment_expected": True,
         "completed_operations": ["IDENTITY", "COMMENT_LOOKUP", "COMMENT_PUBLISH", "POST_VERIFY"],
         "delivery": "created", "error_category": None, "head_sha": "a" * 40, "http_status": None,
+        "history_error": None, "history_skipped_records": [], "history_skipped_count": 0,
+        "history_incomplete_reasons": [], "history_incomplete": False,
         "identity_source": "user_api", "kind": "gate_v2_status_panel_delivery",
         "operation": "POST", "pending_operations": [], "pr_number": 42, "reason_code": "posted",
         "repository": "zlxlabs/gate", "repository_id": 123, "run_attempt": 1, "run_id": 999,
@@ -503,6 +596,35 @@ def test_status_panel_missing_token_is_fail_open_without_network(monkeypatch):
     assert receipt["reason_code"] == "missing_token"
     assert receipt["error_category"] == "configuration"
 
+def test_publish_budget_includes_scrubbing_before_any_http(monkeypatch):
+    clock = AGG.time.monotonic
+    elapsed = 0
+    scrub_calls, requests = [], []
+    original_scrub = AGG.scrub_for_publish
+
+    def slow_scrub(text, **kwargs):
+        nonlocal elapsed
+        scrub_calls.append(text)
+        elapsed += 61
+        return original_scrub(text, **kwargs)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setenv("GATE_PUBLISH_BUDGET_SECONDS", "60")
+    monkeypatch.setattr(AGG.time, "monotonic", lambda: clock() + elapsed)
+    monkeypatch.setattr(AGG, "scrub_for_publish", slow_scrub)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, **kwargs: requests.append(request))
+    _, receipt = AGG._post_status_panel_fail_open(
+        current=_panel_terminal_row(999, 1, "pass"), repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
+    )
+    assert len(scrub_calls) == 1 and scrub_calls[0].startswith(AGG.PANEL_MARKER)
+    assert requests == []
+    assert receipt["delivery"] == "not_created"
+    assert receipt["reason_code"] == "publish_budget_exhausted"
+    assert receipt["operation"] == "IDENTITY"
+    assert receipt["completed_operations"] == []
+    assert receipt["pending_operations"][0] == "IDENTITY"
+
+
 def test_github_timeout_and_publish_budget_defaults_are_centralized(monkeypatch):
     assert AGG.GITHUB_API_TIMEOUT_SECONDS == 15
     assert AGG.DEFAULT_PUBLISH_BUDGET_SECONDS <= 120
@@ -573,7 +695,10 @@ def test_comment_lookup_http_4xx_is_not_retried(monkeypatch):
     assert receipt["attempts"] == 1
     assert receipt["reason_code"] == "http_error"
 
-@pytest.mark.parametrize("readback,expected_patch_calls", [("applied", 1), ("not-applied", 2), ("stale-same-run", 2)])
+@pytest.mark.parametrize(
+    "readback,expected_patch_calls",
+    [("applied", 1), ("not-applied", 2), ("stale-same-run", 2), ("newer-run", 1)],
+)
 def test_patch_timeout_reads_back_before_retry(monkeypatch, readback, expected_patch_calls):
     owner = {"id": 99, "login": "workflow-bot"}
     comments = [{"id": 77, "created_at": "2026-08-16T00:00:00Z", "body": AGG.PANEL_MARKER, "user": owner}]
@@ -599,6 +724,8 @@ def test_patch_timeout_reads_back_before_retry(monkeypatch, readback, expected_p
                 comments[0]["body"] = next_body
             if readback == "stale-same-run":
                 comments[0]["body"] = next_body.replace("可合并", "旧动作")
+            if readback == "newer-run":
+                comments[0]["body"] = AGG.render_status_panel([_panel_terminal_row(1000, 1, "pass")])
             raise socket.timeout("response lost")
         comments[0]["body"] = next_body
         return _FakeResponse()
@@ -611,9 +738,13 @@ def test_patch_timeout_reads_back_before_retry(monkeypatch, readback, expected_p
     assert patch_calls == expected_patch_calls
     assert readback_calls == 1
     assert [request.get_method() for request in requests] == (
-        ["GET", "PATCH", "GET"] if readback == "applied" else ["GET", "PATCH", "GET", "PATCH"]
+        ["GET", "PATCH", "GET"] if expected_patch_calls == 1 else ["GET", "PATCH", "GET", "PATCH"]
     )
-    assert receipt["delivery"] == "updated"
+    if readback == "newer-run":
+        assert receipt["delivery"] == "skipped"
+        assert receipt["reason_code"] == "stale_run"
+    else:
+        assert receipt["delivery"] == "updated"
 
 @pytest.mark.parametrize("readback_fails", [False, True], ids=["patch-exhausted", "readback-failure-counts"])
 def test_patch_retry_exhaustion_is_visible_and_publish_only_stays_green(monkeypatch, capsys, tmp_path, readback_fails):

@@ -546,6 +546,7 @@ def render_status_panel(rows: list[dict[str, Any]]) -> str:
     repo_url = f"https://github.com/{current['repository']}"
     run_id, attempt, head = current["run_id"], current["run_attempt"], current["head_sha"]
     run_url = f"{repo_url}/actions/runs/{run_id}"
+    # The publisher compares this footer against the current run before updating an own comment.
     lines.extend([
         "",
         f"Run [{run_id}]({run_url}) · Attempt [{attempt}]({run_url}/attempts/{attempt}) · "

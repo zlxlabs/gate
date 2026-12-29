@@ -39,6 +39,17 @@ def _find_panel_comments(comments: Any, owner: dict[str, Any]) -> list[dict[str,
             selected.append(comment)
     return sorted(selected, key=lambda comment: (str(comment.get("created_at", "")), int(comment.get("id", 0))))
 
+def _panel_shows_newer_run(body: str, current_run: tuple[int, int], repository: str) -> bool:
+    # Only the final Run/Attempt/Head line is generated from the terminal identity.
+    footer = body.rstrip().rpartition("\n")[2]
+    run_url = re.escape(f"https://github.com/{repository}/actions/runs/")
+    match = re.fullmatch(
+        rf"Run \[(?P<run>[0-9]{{1,20}})\]\({run_url}(?P=run)\) · "
+        rf"Attempt \[(?P<attempt>[0-9]{{1,20}})\]\({run_url}(?P=run)/attempts/(?P=attempt)\) · Head .+",
+        footer,
+    )
+    return match is not None and (int(match["run"]), int(match["attempt"])) > current_run
+
 def _warn(message: str) -> None:
     """Print one ::warning:: annotation, itself fail-open: this only runs
     inside the fail-open boundary below, where stdout may already be a
@@ -71,11 +82,17 @@ def _build_panel_delivery(
         "run_attempt": identity.run_attempt if identity else None,
         "head_sha": identity.head_sha if identity else None,
         "comment_expected": delivery != "not_enabled",
-        "comment_created": True if delivery == "created" else False if delivery in ("updated", "not_created") else None,
+        "comment_created": True if delivery == "created" else False if delivery in ("updated", "not_created", "skipped") else None,
         "delivery": delivery,
         "reason_code": reason_code,
         "error_category": error_category,
         "http_status": http_status,
+        # Retain the v1 receipt shape without reconstructing history.
+        "history_error": None,
+        "history_skipped_records": [],
+        "history_skipped_count": 0,
+        "history_incomplete_reasons": [],
+        "history_incomplete": False,
         "self_heal_errors": self_heal_errors or [],
         "operation": operation,
         "attempts": attempts,
@@ -159,27 +176,33 @@ def _bounded_panel_request(
     return None, attempts, False, last_error
 
 def _publish_panel_patch(
-    *, repository: str, comment_id: int, body: str, token: str, _ports: Any = None,
+    *, repository: str, comment_id: int, body: str, token: str,
+    current_run: tuple[int, int], _ports: Any = None,
 ) -> tuple[int, bool, Optional[Exception]]:
-    def already_written() -> bool:
+    """PATCH unless readback during a retry shows it has been superseded."""
+    superseded = False
+
+    def stop_retrying() -> bool:
+        nonlocal superseded
         comment = _ports._github_json(
             token=token,
             url=f"https://api.github.com/repos/{repository}/issues/comments/{comment_id}",
         )
         if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
             raise ValueError("issue comment readback has an invalid shape")
-        return comment["body"] == body
+        superseded = _panel_shows_newer_run(comment["body"], current_run, repository)
+        return superseded or comment["body"] == body
 
-    _, attempts, recovered, error = _ports._bounded_panel_request(
+    _, attempts, _, error = _ports._bounded_panel_request(
         lambda: _ports._patch_issue_comment(
             repository=repository, comment_id=comment_id, body=body, token=token,
         ),
-        before_retry=already_written,
+        before_retry=stop_retrying,
     )
-    return attempts, recovered, error
+    return attempts, superseded, error
 
 def _post_status_panel_fail_open_with_budget(
-    *, body: str, repository: Optional[str], pr_number: Optional[int],
+    *, body: str, current_run: tuple[int, int], repository: Optional[str], pr_number: Optional[int],
     identity: Optional[Identity], budget: _PublishBudget, _ports: Any = None,
 ) -> tuple[str, dict[str, Any]]:
     """Publish the one marker-located status panel without affecting verdict."""
@@ -229,13 +252,24 @@ def _post_status_panel_fail_open_with_budget(
         self_heal_errors: list[str] = []
         if existing:
             budget.discard("POST_VERIFY")
-            budget.begin("COMMENT_PUBLISH")
-            failure_operation = "comment_patch"
-            failure_attempts, _, patch_error = _ports._publish_panel_patch(
-                repository=repository, comment_id=int(existing["id"]), body=body, token=token,
-            )
-            if patch_error is not None:
-                raise patch_error
+            superseded = any(_panel_shows_newer_run(panel["body"], current_run, repository) for panel in own_panels)
+            if not superseded:
+                budget.begin("COMMENT_PUBLISH")
+                failure_operation = "comment_patch"
+                failure_attempts, superseded, patch_error = _ports._publish_panel_patch(
+                    repository=repository, comment_id=int(existing["id"]), body=body, token=token,
+                    current_run=current_run,
+                )
+                if patch_error is not None:
+                    raise patch_error
+            if superseded:
+                budget.discard("COMMENT_PUBLISH")
+                budget.discard("SELF_HEAL")
+                return body, _ports._build_panel_delivery(
+                    body=body, repository=repository, pr_number=pr_number, identity=identity,
+                    delivery="skipped", reason_code="stale_run", identity_source=identity_source,
+                    completed_operations=budget.completed_operations, pending_operations=budget.pending_operations,
+                )
             budget.complete("COMMENT_PUBLISH")
             failure_operation = None
             for duplicate in own_panels[1:]:
@@ -275,22 +309,27 @@ def _post_status_panel_fail_open_with_budget(
             self_heal_errors.append(f"post verification: {type(exc).__name__}: {exc}")
             after_post = []
             budget.discard("POST_VERIFY")
-        if after_post:
+        superseded = any(_panel_shows_newer_run(panel["body"], current_run, repository) for panel in after_post)
+        if after_post and not superseded:
             winner = after_post[0]
             if winner.get("body") != body or len(after_post) > 1:
                 budget.add("SELF_HEAL")
                 budget.begin("SELF_HEAL")
                 try:
                     failure_operation = "comment_patch"
-                    failure_attempts, _, patch_error = _ports._publish_panel_patch(
+                    failure_attempts, superseded, patch_error = _ports._publish_panel_patch(
                         repository=repository, comment_id=int(winner["id"]), body=body, token=token,
+                        current_run=current_run,
                     )
                     if patch_error is not None:
                         raise patch_error
                     failure_operation = None
-                    for duplicate in after_post[1:]:
-                        _ports._delete_issue_comment(repository=repository, comment_id=int(duplicate["id"]), token=token)
-                    budget.complete("SELF_HEAL")
+                    if superseded:
+                        budget.discard("SELF_HEAL")
+                    else:
+                        for duplicate in after_post[1:]:
+                            _ports._delete_issue_comment(repository=repository, comment_id=int(duplicate["id"]), token=token)
+                        budget.complete("SELF_HEAL")
                 except _PublishBudgetExhausted:
                     raise
                 except Exception as exc:
@@ -301,9 +340,10 @@ def _post_status_panel_fail_open_with_budget(
                 budget.discard("SELF_HEAL")
         else:
             budget.discard("SELF_HEAL")
+        reason_code = "post_self_heal_superseded" if superseded else "post_self_heal_partial" if self_heal_errors else "posted"
         return body, _ports._build_panel_delivery(
             body=body, repository=repository, pr_number=pr_number, identity=identity,
-            delivery="created", reason_code="post_self_heal_partial" if self_heal_errors else "posted",
+            delivery="created", reason_code=reason_code,
             operation="POST", self_heal_errors=self_heal_errors,
             identity_source=identity_source, completed_operations=budget.completed_operations,
             pending_operations=budget.pending_operations,
@@ -314,7 +354,7 @@ def _post_status_panel_fail_open_with_budget(
             else "unknown" if failure_operation in ("comment_patch", "comment_create") else "not_created"
         )
         operation = failure_operation or exc.operation
-        _, _, _, safe_reason = _ports._panel_failure(exc)
+        safe_reason = str(exc)
         _ports._panel_warning(
             phase="publish budget", exc=exc, reason_code="publish_budget_exhausted",
             category="network_error", http_status=None, operation=operation,
@@ -370,10 +410,6 @@ def _post_status_panel_fail_open(
     *, current: dict[str, Any], repository: Optional[str], pr_number: Optional[int],
     identity: Optional[Identity], _ports: Any = None,
 ) -> tuple[str, dict[str, Any]]:
-    body = _ports.scrub_for_publish(
-        _ports.render_status_panel([current]),
-        runtime_values=_ports.runtime_values_from_environment(),
-    )
     try:
         budget = _PublishBudget.from_environment(for_panel=True)
     except ValueError as exc:
@@ -381,14 +417,19 @@ def _post_status_panel_fail_open(
             phase="publish budget", exc=exc, reason_code="invalid_publish_budget",
             category="configuration", http_status=None,
         )
-        return body, _ports._build_panel_delivery(
-            body=body, repository=repository, pr_number=pr_number, identity=identity,
+        return "", _ports._build_panel_delivery(
+            body="", repository=repository, pr_number=pr_number, identity=identity,
             delivery="not_created", reason_code="invalid_publish_budget", error_category="configuration",
         )
+    body = _ports.scrub_for_publish(
+        _ports.render_status_panel([current]),
+        runtime_values=_ports.runtime_values_from_environment(),
+    )
     token = _ACTIVE_PUBLISH_BUDGET.set(budget)
     try:
         return _ports._post_status_panel_fail_open_with_budget(
-            body=body, repository=repository, pr_number=pr_number, identity=identity, budget=budget,
+            body=body, current_run=(current["run_id"], current["run_attempt"]),
+            repository=repository, pr_number=pr_number, identity=identity, budget=budget,
         )
     finally:
         _ACTIVE_PUBLISH_BUDGET.reset(token)

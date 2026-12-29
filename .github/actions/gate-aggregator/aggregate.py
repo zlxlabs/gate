@@ -623,14 +623,14 @@ def _bounded_panel_request(
 ) -> tuple[Any, int, bool, Optional[Exception]]:
     return _PANEL_PUBLISH._bounded_panel_request(request, before_retry=before_retry, _ports=_panel_publish_ports())
 def _publish_panel_patch(
-    *, repository: str, comment_id: int, body: str, token: str,
+    *, repository: str, comment_id: int, body: str, token: str, current_run: tuple[int, int],
 ) -> tuple[int, bool, Optional[Exception]]:
-    return _PANEL_PUBLISH._publish_panel_patch(repository=repository, comment_id=comment_id, body=body, token=token, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._publish_panel_patch(repository=repository, comment_id=comment_id, body=body, token=token, current_run=current_run, _ports=_panel_publish_ports())
 def _post_status_panel_fail_open_with_budget(
-    *, body: str, repository: Optional[str], pr_number: Optional[int],
+    *, body: str, current_run: tuple[int, int], repository: Optional[str], pr_number: Optional[int],
     identity: Optional[Identity], budget: _PublishBudget,
 ) -> tuple[str, dict[str, Any]]:
-    return _PANEL_PUBLISH._post_status_panel_fail_open_with_budget(body=body, repository=repository, pr_number=pr_number, identity=identity, budget=budget, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._post_status_panel_fail_open_with_budget(body=body, current_run=current_run, repository=repository, pr_number=pr_number, identity=identity, budget=budget, _ports=_panel_publish_ports())
 def _post_status_panel_fail_open(
     *, current: dict[str, Any], repository: Optional[str], pr_number: Optional[int],
     identity: Optional[Identity],
