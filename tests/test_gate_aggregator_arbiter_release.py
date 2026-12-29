@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -168,35 +169,47 @@ def _golden_terminal(audit, consumed):
     return json.dumps(terminal, ensure_ascii=False, indent=2) + "\n"
 
 
-def test_cli_only_releases_block_for_saas(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tier", ("personal", "internal", "saas"))
+def test_cli_forwards_tier_and_releases_qualified_block(tier, tmp_path, monkeypatch):
     for name in ("GITHUB_TOKEN", "GH_TOKEN", "SILO_ACCESS_KEY", "AWS_ACCESS_KEY_ID"):
         monkeypatch.delenv(name, raising=False)
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir()
     audit_path = audit_dir / "primary-review-audit.json"
+    summary_path = tmp_path / "summary"
     terminal_path = tmp_path / "gate-terminal.json"
+    audit = _valid_scoped_primary_record(
+        verdict="fail", tier=tier,
+        blocking_matrix={"version": 1, "tier": tier},
+        result={"findings": [_finding("p1", gate_action="block")]},
+    )
+    audit_path.write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+    payload = _b64(_bound_record(audit, _overturn()))
 
-    for tier, gate_result in (("personal", "fail"), ("internal", "fail"), ("saas", "pass")):
-        audit = _valid_scoped_primary_record(
-            verdict="fail", tier=tier,
-            blocking_matrix={"version": 1, "tier": tier},
-            result={"findings": [_finding("p1", gate_action="block")]},
-        )
-        audit_path.write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
-        release = _bound_record(audit, _overturn())
-        rc = AGG.main(_cli_args(audit_dir, tmp_path / "summary", primary_result="failure") + [
-            "--arbiter-release-b64", _b64(release),
+    with patch.object(
+        AGG._RELEASE, "consume_arbiter_release", wraps=AGG._RELEASE.consume_arbiter_release,
+    ) as consume:
+        rc = AGG.main(_cli_args(audit_dir, summary_path, primary_result="failure") + [
+            "--arbiter-release-b64", payload,
             "--arbiter-release-mode", "agent_comment",
             "--arbiter-release-switch", "1",
         ])
-        terminal = json.loads(terminal_path.read_bytes())
-        assert terminal["gate_result"] == gate_result, (tier, terminal)
-        assert rc == (0 if gate_result == "pass" else 1)
-        if tier == "saas":
-            assert terminal["reason_code"] == "arbiter_release_resolved"
-            assert [item["finding_id"] for item in terminal["arbiter_release"]["released"]] == ["p1"]
-        else:
-            assert "arbiter_release" not in terminal
+    consume.assert_called_once()
+    assert consume.call_args.kwargs["tier"] == tier
+    assert consume.call_args.kwargs["payload_b64"] == payload
+
+    terminal = json.loads(terminal_path.read_bytes())
+    assert rc == 0
+    assert terminal["gate_result"] == "pass"
+    assert terminal["reason_code"] == "arbiter_release_resolved"
+    release = terminal["arbiter_release"]
+    assert release["released_count"] == 1
+    assert [item["finding_id"] for item in release["released"]] == ["p1"]
+    summary = summary_path.read_text(encoding="utf-8")
+    assert "Eligible `block` findings can be released this way." in summary
+    assert "This can include eligible `block` findings." in summary
+    assert "可包括符合条件的 `block`" in summary
+    assert "qualified arbiter releases cleared the remaining blocking findings" in summary
 
 
 def test_short_circuited_quality_cannot_ride_arbiter_release_to_pass():

@@ -4,7 +4,7 @@ import hashlib
 import importlib.util
 import json
 import sys
-from dataclasses import replace
+from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
@@ -1205,7 +1205,7 @@ def test_neighbor_finding_key_matches_replay_pairs_and_tolerance_edge(left, righ
 
 
 def test_neighbor_finding_key_rejects_delta_5_null_line_minor_and_empty_file():
-    source = MODULE_PATH.read_text(encoding="utf-8")
+    source = MODULE_PATH.with_name("convergence_contract.py").read_text(encoding="utf-8")
     assert "187↔190" in source and "116↔118" in source and "37↔40" in source
     encoded = CONV.canonical_finding_key(_replay_finding(187))
     decoded = CONV._decode_canonical_finding_key(encoded)

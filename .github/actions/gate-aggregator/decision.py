@@ -618,7 +618,7 @@ def evaluate(
             if qualified_release:
                 outcome.reason_code = "arbiter_release_resolved"
                 outcome.notes.append(
-                    "qualified arbiter releases cleared the remaining must_respond findings for this head and audit"
+                    "qualified arbiter releases cleared the remaining blocking findings for this head and audit"
                 )
             else:
                 outcome.reason_code = "disposition_resolved"
