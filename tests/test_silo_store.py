@@ -1104,18 +1104,19 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     # design A.3: the audit now arrives via the primary job output
     read_audit = next(step for step in steps if step.get("name") == "Read canonical primary audit from primary job output for ledger")
     archive_audit = next(step for step in steps if step.get("name") == "Archive canonical primary audit permanently")
-    download_terminal = next(step for step in steps if step.get("name") == "Download gate terminal envelope for ledger")
+    read_terminal = next(step for step in steps if step.get("id") == "read-gate-terminal-for-ledger")
     archive_terminal = next(step for step in steps if step.get("name") == "Archive gate terminal envelope permanently")
     build_ledger = next(step for step in steps if step.get("name") == "Build v2 review effectiveness ledger")
     archive_ledger = next(step for step in steps if step.get("name") == "Upload v2 raw review ledger to permanent archive")
-    assert steps.index(read_audit) < steps.index(download_terminal) < steps.index(build_ledger)
+    assert steps.index(read_audit) < steps.index(read_terminal) < steps.index(build_ledger)
     assert steps.index(build_ledger) < steps.index(archive_ledger) < steps.index(archive_audit) < steps.index(archive_terminal)
-    assert download_terminal["if"] == "always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''"
+    assert read_terminal["if"] == "always()"
+    assert "steps.read-gate-terminal-for-ledger.outcome == 'success'" in build_ledger["if"]
     assert archive_ledger["if"] == "always() && steps.build-review-ledger.outcome == 'success'"
     assert archive_audit["if"] == "always() && needs.primary.outputs.audit_key != ''"
-    assert archive_terminal["if"] == "always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''"
+    assert archive_terminal["if"] == "always() && steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name != ''"
     assert archive_audit["env"]["ARTIFACT_NAME"] == "${{ needs.primary.outputs.audit_key }}"
-    assert archive_terminal["env"]["ARTIFACT_PREFIX"] == "${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id }}"
+    assert archive_terminal["env"]["ARTIFACT_NAME"] == "${{ steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name }}"
     # bookkeeping (design A.4): failures degrade to deferred rows
     assert archive_audit["continue-on-error"] is True
     assert archive_terminal["continue-on-error"] is True
@@ -1146,10 +1147,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
     )
     subprocess.run(
         [
-            sys.executable, "-c",
-            "import runpy,sys; n=runpy.run_path(sys.argv.pop(1)); "
-            "n['main'].__globals__['_load_pr_convergence_history']=lambda **_: ('available', (), n['HistoryLoad']()); "
-            "sys.exit(n['main']())",
+            sys.executable,
             str(_REPO_ROOT / ".github/actions/gate-aggregator/aggregate.py"),
             "--quality-result", "success",
             "--primary-result", "success",
@@ -1177,6 +1175,46 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path):
         text=True,
     )
     terminal_bytes = terminal_path.read_bytes()
+    gate = workflow["jobs"]["gate"]
+    encode = next(step for step in gate["steps"] if step.get("id") == "encode-gate-terminal")
+    assert gate["outputs"]["terminal_json_gz_b64"] == "${{ steps.encode-gate-terminal.outputs.terminal_json_gz_b64 }}"
+    assert read_terminal["env"]["TERMINAL_B64"] == "${{ needs.gate.outputs.terminal_json_gz_b64 }}"
+    output = tmp_path / "github-output"
+    env = {"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(output)}
+    producer_env = {**env, "TERMINAL_PATH": str(terminal_path)}
+    encoded = subprocess.run(["bash", "-c", encode["run"]], env=producer_env, capture_output=True, text=True)
+    assert encoded.returncode == 0, encoded.stderr
+    key, value = output.read_text().rstrip("\n").split("=", 1)
+    assert key == "terminal_json_gz_b64"
+    terminal_path.unlink()
+    output.unlink()
+    consumer_env = {
+        **env, "TERMINAL_B64": value, "TERMINAL_PATH": str(terminal_path), "REVIEW_EXPECTED": "true",
+        "REPOSITORY": audit["repository"], "REPO_ID": str(audit["repository_id"]),
+        "PR_NUMBER": str(audit["pr"]), "HEAD_SHA": audit["head_sha"], "RUN_ID": str(audit["run_id"]),
+        "CURRENT_ATTEMPT": str(current_attempt),
+    }
+    for overrides, diagnostic in (
+        ({"HEAD_SHA": "0" * 40}, "does not match this run identity"),
+        ({"CURRENT_ATTEMPT": str(audit_source_attempt - 1)}, "invalid source attempt"),
+        ({"TERMINAL_B64": ""}, "Required gate terminal job output missing"),
+    ):
+        rejected = subprocess.run(["bash", "-c", read_terminal["run"]], env={**consumer_env, **overrides},
+                                  capture_output=True, text=True)
+        assert rejected.returncode != 0 and diagnostic in rejected.stderr
+        assert not terminal_path.exists() and not output.exists()
+    consumed = subprocess.run(["bash", "-c", read_terminal["run"]], env=consumer_env, capture_output=True, text=True)
+    assert consumed.returncode == 0, consumed.stderr
+    assert output.read_bytes() == f"terminal_artifact_name={terminal_name}\n".encode()
+    terminal_name = output.read_text().rstrip("\n").split("=", 1)[1]
+    assert terminal_path.read_bytes() == terminal_bytes
+    output.unlink()
+    oversized = tmp_path / "oversized-terminal.json"
+    oversized.write_bytes(hashlib.shake_256(b"terminal size fixture").digest(100_000))
+    rejected = subprocess.run(["bash", "-c", encode["run"]],
+                              env={**producer_env, "TERMINAL_PATH": str(oversized)}, capture_output=True, text=True)
+    assert rejected.returncode != 0 and "exceeds the single environment variable budget" in rejected.stderr
+    assert not output.exists()
     assert (audit_dir / "primary-review-audit.json").read_bytes() == annotated_audit_bytes
     ledger_path = tmp_path / "ledger.jsonl"
     ledger_path.write_bytes(b'{"source":"ledger"}\n')
