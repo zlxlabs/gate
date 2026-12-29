@@ -20,6 +20,7 @@ CURRENT = IDENTITY.run_id
 API = f"https://api.github.com/repos/{REPO}"
 RUNS = f"{API}/actions/runs"
 LIST = f"{RUNS}?event=pull_request&branch=topic&per_page=100"
+FOLLOWUP_LIST = f"{RUNS}?event=pull_request&per_page=100&page=1"
 REPOSITORY = {"id": REPO_ID}
 
 
@@ -28,7 +29,7 @@ def _association(number, *, head_repo=REPOSITORY):
 
 
 def _run(run_id, *pulls):
-    return {"id": run_id, "workflow_id": 70, "repository": REPOSITORY,
+    return {"id": run_id, "workflow_id": 70, "run_attempt": 1, "repository": REPOSITORY,
             "head_repository": REPOSITORY, "pull_requests": list(pulls)}
 
 
@@ -42,6 +43,8 @@ def _routes(*runs):
     return {
         f"{API}/pulls/{PR}": {"head": {"ref": "topic"}, "base": {"repo": REPOSITORY}},
         LIST: {"total_count": len(runs), "workflow_runs": list(runs)},
+        # followup_round.py lists repo-wide pull_request runs instead of the branch.
+        FOLLOWUP_LIST: {"total_count": len(runs), "workflow_runs": list(runs)},
     }
 
 
@@ -313,11 +316,16 @@ else:
         *_jobs(952)["jobs"], *_jobs(952, name="gate / primary")["jobs"],
         *_jobs(952, name="gate / quality")["jobs"],
     ]}
-    gap = {**mixed, LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953))[LIST],
+    gap = {**mixed, LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953, _association(PR)))[LIST],
+           FOLLOWUP_LIST: _routes(*mixed[LIST]["workflow_runs"], _run(953, _association(PR)))[FOLLOWUP_LIST],
+           # Not a draft non-producer: its gate job ran, so it may have reviewed.
+           f"{RUNS}/953/jobs?per_page=100": _jobs(953, conclusion="success"),
            f"{RUNS}/953": {"id": 953, "event": "pull_request", "status": "completed", "conclusion": "success", "run_attempt": 1},
            f"{RUNS}/953/attempts/1/jobs?per_page=100": _jobs(953, conclusion="success")}
     carry = tmp_path / "previous-findings.json"
-    carry.write_text(json.dumps({**json.loads(PRODUCER_FIXTURE.read_bytes()), "previous_run_id": 903}))
+    carry.write_text(json.dumps({
+        **json.loads(PRODUCER_FIXTURE.read_bytes()), "previous_run_id": 903, "previous_run_attempt": 1,
+    }))
     for routes, rounds, action in (
         (baseline, 4, "enable"), (mixed, 4, "enable"), (gap, None, "stale_ledger"),
     ):

@@ -136,7 +136,7 @@ def test_publish_only_rejects_terminal_for_another_round(monkeypatch, tmp_path, 
     (101, "stale_ledger"),  # Run 102 reviewed a newer head but uploaded no ledger.
     ("draft-gap", "enable"),  # Run 102 is a proven draft non-producer.
     ("http-error", "history_unavailable"),  # Freshness cannot be checked.
-    ("truncated", "history_unavailable"),
+    ("not-listed", "history_unavailable"),  # The pointer's run is absent from the PR event runs.
 ])
 def test_gate_workflow_history_controls_terminal_and_followup(
     monkeypatch, tmp_path, capsys, ledger_run, expected_action,
@@ -184,12 +184,14 @@ else:
             metadata_calls.append("runs")
             if phase == "followup" and ledger_run == "http-error":
                 raise urllib.error.HTTPError(request.full_url, 503, "unavailable", None, None)
-            return _response({"total_count": 6 if phase == "followup" and ledger_run == "truncated" else 5, "workflow_runs": [
+            listed = [103, 101, 100] if phase == "followup" and ledger_run == "not-listed" else [103, 102, 101, 100]
+            return _response({"total_count": len(listed) + 1, "workflow_runs": [
                 # Shape and workflow IDs from PR #490's real Actions listing;
                 # run IDs here match our local CLI-produced terminal fixtures.
-                {"id": 104, "workflow_id": 310062981, "path": ".github/workflows/ci.yml"},
-                *({"id": run, "workflow_id": 310062982, "path": ".github/workflows/gate.yml"}
-                  for run in (103, 102, 101, 100)),
+                {"id": 104, "workflow_id": 310062981, "path": ".github/workflows/ci.yml", "run_attempt": 1},
+                *({"id": run, "workflow_id": 310062982, "path": ".github/workflows/gate.yml", "run_attempt": 1,
+                   "pull_requests": [{"number": 42}]}
+                  for run in listed),
             ]})
         queried.append(path)
         if path == "/actions/runs/103/artifacts":
@@ -197,9 +199,12 @@ else:
         if path == "/actions/runs/102":
             return _response({"id": 102, "event": "pull_request", "status": "completed",
                               "conclusion": "success" if draft else "failure", "run_attempt": 1})
-        assert draft and path == "/actions/runs/102/attempts/1/jobs?per_page=100", path
+        assert phase == "followup" and path in (
+            "/actions/runs/102/attempts/1/jobs?per_page=100", "/actions/runs/102/jobs?per_page=100",
+        ), path
         return _response({"total_count": 3, "jobs": [
-            {"run_id": 102, "run_attempt": 1, "status": "completed", "conclusion": "skipped", "name": name}
+            {"run_id": 102, "run_attempt": 1, "status": "completed",
+             "conclusion": "skipped" if draft else "success", "name": name}
             for name in ("gate / gate (draft)", "gate / primary", "gate / quality")
         ]})
 
@@ -221,9 +226,11 @@ else:
     assert metadata_calls == ["pull", "runs"]
     assert queried == []  # Dispositions come from Silo; no terminal artifact scan.
 
-    pointer = {"draft-gap": 101, "http-error": 102, "truncated": 102}.get(ledger_run, ledger_run)
+    pointer = {"draft-gap": 101, "http-error": 102, "not-listed": 102}.get(ledger_run, ledger_run)
     carry = tmp_path / "previous-findings.json"
-    carry.write_text(json.dumps({**json.loads(PRODUCER_FIXTURE.read_bytes()), "previous_run_id": pointer}))
+    carry.write_text(json.dumps({
+        **json.loads(PRODUCER_FIXTURE.read_bytes()), "previous_run_id": pointer, "previous_run_attempt": 1,
+    }))
     phase = "followup"
     capsys.readouterr()
     assert FUP.main([
@@ -237,12 +244,14 @@ else:
         else f"action=skip reason={expected_action}\n"
     )
     assert out.err == ("GATE-FOLLOWUP-FRESHNESS-UNAVAILABLE reason=HTTPError\n" if ledger_run == "http-error" else "")
-    assert metadata_calls == ["pull", "runs"] * 2  # Same PR scoping in both consumers; never independent CI.
+    # Aggregate scopes by PR branch; follow-up lists the repo's pull_request runs.
+    assert metadata_calls == ["pull", "runs", "runs"]
     assert queried == (
         ["/actions/runs/102", "/actions/runs/102/attempts/1/jobs?per_page=100"] if draft
-        else ["/actions/runs/102"] if expected_action == "stale_ledger" else []
+        # A failed run is not a draft skip before any Jobs request; its jobs still name a gate job.
+        else ["/actions/runs/102", "/actions/runs/102/jobs?per_page=100"] if expected_action == "stale_ledger" else []
     )
-    assert not any("/artifacts" in path for path in queried[1:])
+    assert not any("/artifacts" in path for path in queried)
 
 
 def test_retention_cli_accepts_only_positive_integer_before_yaml_comment(tmp_path):
