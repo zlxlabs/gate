@@ -510,6 +510,7 @@ def test_workflow_classify_pure_revert_step_run_cross_boundary(tmp_path):
     script_dest = work / "_gate-classify-src" / "scripts" / "verify_pure_revert.py"
     script_dest.parent.mkdir(parents=True)
     shutil.copyfile(SCRIPT, script_dest)
+    shutil.copyfile(SCRIPT.with_name("gate_source.py"), script_dest.with_name("gate_source.py"))
 
     def run_step(head_sha: str, label: str, script_text: str | None = None) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
         if script_text is not None:

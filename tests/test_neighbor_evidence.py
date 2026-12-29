@@ -356,13 +356,24 @@ def test_anchor_projection_shares_total_git_deadline(caller_repo, monkeypatch):
 
 
 @pytest.mark.parametrize("entrypoint", ["anchor", "neighbor"])
-@pytest.mark.parametrize("fault", [None, "missing", "mismatch", "prepare"])
+@pytest.mark.parametrize("fault", [None, "missing", "mismatch", "prepare", "blob"])
 def test_service_cross_round_reads_only_the_locked_mirror(caller_repo, monkeypatch, tmp_path, capsys, entrypoint, fault):
     sha_a, sha_b = caller_repo["sha_a"], caller_repo["sha_b"]
+    source = caller_repo["repo"]
+    if fault == "blob":
+        # An unchanged tree makes diff succeed even though show and grep need the blob.
+        _git(source, "checkout", "--quiet", "--detach", sha_a)
+        _git(source, "commit", "--allow-empty", "-m", "same tree")
+        sha_b = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
     root = tmp_path / "service"
     mirror = root / f"{REPOSITORY}.git"
     mirror.parent.mkdir(parents=True)
-    _git(tmp_path, "clone", "--quiet", "--bare", str(caller_repo["repo"]), str(mirror))
+    _git(tmp_path, "clone", "--quiet", "--bare", str(source), str(mirror))
+    if fault == "blob":
+        blob = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", f"{sha_a}:{ANCHOR_FILE}"], text=True,
+        ).strip()
+        (mirror / "objects" / blob[:2] / blob[2:]).unlink()
     _git(mirror, "remote", "set-url", "origin", "https://127.0.0.1:1/unreachable")
     _git(mirror, "update-ref", f"refs/demand/{sha_a}", sha_a)
     if fault != "missing":
@@ -425,8 +436,11 @@ def test_service_cross_round_reads_only_the_locked_mirror(caller_repo, monkeypat
         marker = "GATE-NEIGHBOR-EVIDENCE-UNAVAILABLE"
 
     if fault:
-        reason = {"missing": "SOURCE-DEMAND-REF-MISSING", "mismatch": "SOURCE-PIN-MISMATCH",
-                  "prepare": "SOURCE-CLIENT-FAILED"}[fault]
+        reason = {
+            "missing": "SOURCE-DEMAND-REF-MISSING", "mismatch": "SOURCE-PIN-MISMATCH",
+            "prepare": "SOURCE-CLIENT-FAILED",
+            "blob": "git_show_failed" if entrypoint == "anchor" else "counterevidence_rerun_failed",
+        }[fault]
         assert any(marker in line and f"reason={reason}" in line for line in capsys.readouterr().out.splitlines())
     calls = [json.loads(line) for line in prepare_log.read_text().splitlines()]
     assert [argv[:5] for argv in calls] == [

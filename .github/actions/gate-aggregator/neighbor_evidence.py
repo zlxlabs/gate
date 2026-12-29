@@ -63,7 +63,7 @@ _SOURCE_SPEC.loader.exec_module(gate_source)
 
 
 class _CallerGitUnavailable(RuntimeError):
-    """An origin setup or shallow fetch failed."""
+    """Caller Git evidence could not be read."""
 
 # Same canonical-or-legacy-raw digest equality rule the consumer applies.
 _receipt_audit_digest_matches = _CONVERGENCE._receipt_audit_digest_matches
@@ -159,7 +159,7 @@ def _bounded_git_timeout_s(maximum_s: float, deadline: Optional[float]) -> float
     return min(maximum_s, remaining_s)
 
 
-def _ancestors_are_trees(run_git, sha: str, path: str, *, timeout_s: float) -> bool:
+def _ancestors_are_trees(run_git, sha: str, path: str, *, timeout_s: float, from_mirror: bool) -> bool:
     """Missing ancestors can mean deletion; existing ones must be trees."""
     ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
     if not ancestors:
@@ -168,6 +168,8 @@ def _ancestors_are_trees(run_git, sha: str, path: str, *, timeout_s: float) -> b
         ["git", "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--", *ancestors],
         timeout_s=timeout_s,
     )
+    if from_mirror and parents.returncode != 0:
+        raise _CallerGitUnavailable("git_tree_lookup_failed")
     return parents.returncode == 0 and (not parents.stdout or parents.stdout.endswith(b"\0")) and all(
         entry.startswith(b"040000 tree ") for entry in parents.stdout.split(b"\0")[:-1]
     )
@@ -206,8 +208,10 @@ def collect_anchor_updates(
         current_head_sha=current_head_sha, terminal_history_rows=(), token=token)
     deadline = time.monotonic() + _GIT_SETUP_TIMEOUT_S
     try:
-        with collector._caller_git(previous_head_sha, current_head_sha, deadline=deadline) as run_git:
-            return _project_anchor_updates(run_git, candidates, previous_head_sha, current_head_sha, deadline)
+        with collector._caller_git(previous_head_sha, current_head_sha, deadline=deadline) as (run_git, from_mirror):
+            return _project_anchor_updates(
+                run_git, candidates, previous_head_sha, current_head_sha, deadline, from_mirror,
+            )
     except (gate_source.SourceError, _CallerGitUnavailable) as error:
         print(f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={error}")
         return None
@@ -222,11 +226,11 @@ def collect_anchor_updates(
             shutil.rmtree(collector._caller_dir, ignore_errors=True)
 
 
-def _project_anchor_updates(run_git, candidates, previous_head_sha, current_head_sha, deadline):
+def _project_anchor_updates(run_git, candidates, previous_head_sha, current_head_sha, deadline, from_mirror):
     updates: dict[str, Optional[int]] = {}
     for path in {anchor[0] for _finding_id, anchor in candidates}:
         if not _ancestors_are_trees(
-            run_git, current_head_sha, path,
+            run_git, current_head_sha, path, from_mirror=from_mirror,
             timeout_s=_bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline),
         ):
             continue
@@ -246,6 +250,14 @@ def _project_anchor_updates(run_git, candidates, previous_head_sha, current_head
             ["git", "show", f"{previous_head_sha}:{path}"],
             timeout_s=_bounded_git_timeout_s(_GIT_DIFF_TIMEOUT_S, deadline))
         if old_file.returncode != 0:
+            if from_mirror:
+                # An absent path is ineligible; an entry with unreadable data is not evidence.
+                entry = run_git(
+                    ["git", "--literal-pathspecs", "ls-tree", "--full-tree", "-z", previous_head_sha, "--", path],
+                    timeout_s=_bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline),
+                )
+                if entry.returncode != 0 or entry.stdout:
+                    raise _CallerGitUnavailable("git_show_failed")
             continue
         try:
             old_lines = old_file.stdout.decode("utf-8").splitlines()
@@ -492,15 +504,17 @@ class _Collector:
             return None
 
         try:
-            with self._caller_git(receipt.head_sha, self._current_head_sha) as run_git:
+            with self._caller_git(receipt.head_sha, self._current_head_sha) as (run_git, from_mirror):
                 return self._read_neighbor(
-                    run_git, receipt_scope, receipt_argv, anchor_file, anchor_line, key_sha, tolerance,
+                    run_git, receipt_scope, receipt_argv, anchor_file, anchor_line, key_sha, tolerance, from_mirror,
                 )
         except (gate_source.SourceError, _CallerGitUnavailable, OSError) as error:
             self._fail(key_sha, str(error))
             return None
 
-    def _read_neighbor(self, run_git, receipt_scope, receipt_argv, anchor_file, anchor_line, key_sha, tolerance):
+    def _read_neighbor(
+        self, run_git, receipt_scope, receipt_argv, anchor_file, anchor_line, key_sha, tolerance, from_mirror,
+    ):
         # -- anchor window against the real diff --
         try:
             diff = run_git(
@@ -550,6 +564,8 @@ class _Collector:
         except OSError:
             self._fail(key_sha, "counterevidence_rerun_spawn_failed")
             return None
+        if from_mirror and completed.returncode not in (0, 1):
+            raise _CallerGitUnavailable("counterevidence_rerun_failed")
         stdout = completed.stdout or b""
         match_count = len([line for line in stdout.splitlines() if line])
 
@@ -572,7 +588,8 @@ class _Collector:
                 self._repository, shas, deadline_epoch=int(time.time() + budget),
                 prepared=self._prepared_heads,
             ) as mirror:
-                yield partial(_run_git, cwd=mirror, env=dict(gate_source.mirror_git_env(mirror), GIT_DIR=str(mirror)))
+                env = dict(gate_source.mirror_git_env(mirror), GIT_DIR=str(mirror))
+                yield partial(_run_git, cwd=mirror, env=env), True
             return
 
         if self._caller_dir is None and (reason := self._init_caller_repo(deadline=deadline)):
@@ -583,7 +600,7 @@ class _Collector:
             if sha not in self._fetched_heads:
                 if reason := self._fetch_commit_into(caller_dir, sha, deadline=deadline):
                     raise _CallerGitUnavailable(reason)
-        yield partial(_run_git, cwd=caller_dir)
+        yield partial(_run_git, cwd=caller_dir), False
 
     def _init_caller_repo(self, *, deadline: Optional[float] = None) -> Optional[str]:
         """Set up the throwaway caller repo; ``None`` = ready to fetch, else
