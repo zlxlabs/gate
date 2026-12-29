@@ -58,8 +58,6 @@ MAX_TARGETED_HISTORY_RUNS = 50
 
 SILO_CLI_CALL_TIMEOUT_SECONDS = 120
 
-MAX_HISTORY_WARNING_CHARS = 500
-
 DISPOSITION_ARTIFACT_PREFIX = "gate-disposition-receipt-v3-"
 
 SILO_TERMINAL_TIER = "d30"
@@ -69,7 +67,6 @@ SILO_DISPOSITION_TIER = "d30"
 PUBLISH_OPERATION_ORDER = (
     "IDENTITY",
     "COMMENT_LOOKUP",
-    "HISTORY_RECONSTRUCTION",
     "COMMENT_PUBLISH",
     "POST_VERIFY",
     "SELF_HEAL",
@@ -226,12 +223,12 @@ class _PublishBudget:
     operation_deadline: Optional[float] = field(default=None, init=False)
 
     @classmethod
-    def from_environment(cls) -> "_PublishBudget":
+    def from_environment(cls, *, for_panel: bool = False) -> "_PublishBudget":
         raw = os.environ.get(PUBLISH_BUDGET_ENV)
         seconds = DEFAULT_PUBLISH_BUDGET_SECONDS if raw is None else float(raw)
         if seconds <= 0:
             raise ValueError(f"{PUBLISH_BUDGET_ENV} must be greater than zero")
-        history_raw = os.environ.get(HISTORY_RECONSTRUCTION_BUDGET_ENV)
+        history_raw = None if for_panel else os.environ.get(HISTORY_RECONSTRUCTION_BUDGET_ENV)
         history_seconds = (
             DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS
             if history_raw is None else float(history_raw)

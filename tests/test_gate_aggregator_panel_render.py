@@ -1,4 +1,3 @@
-import re
 
 from test_gate_aggregator import (
     AGG,
@@ -399,14 +398,18 @@ def test_status_panel_renders_every_gate_result_and_action_bucket(gate_result):
     assert f"当前状态：**{gate_result}**" in body
     assert AGG.PANEL_BUCKET_BY_GATE_RESULT[gate_result] in body
 
-def test_status_panel_is_pure_and_history_is_sorted_by_durable_run_identity():
-    rows = [_panel_row(3, 1, "pass"), _panel_row(2, 2, "fail"), _panel_row(2, 1, "skipped")]
-    original = [dict(row) for row in rows]
-    body = AGG.render_status_panel(rows)
-    assert rows == original
-    identities = re.findall(r"^\| \[(\d+)\]\([^)]+\) \| (\d+) \|", body, re.MULTILINE)
-    assert [(int(run), int(attempt)) for run, attempt in identities] == [(2, 1), (2, 2), (3, 1)]
+def test_status_panel_is_pure_and_links_only_the_current_run_identity():
+    row = _panel_row(3, 2, "skipped")
+    original = dict(row)
+    body = AGG.render_status_panel([row])
+    assert row == original
+    run_url = f"https://github.com/{row['repository']}/actions/runs/3"
+    assert f"Run [3]({run_url}) · Attempt [2]({run_url}/attempts/2)" in body
+    assert f"Head [`{row['head_sha'][:7]}`](https://github.com/{row['repository']}/commit/{row['head_sha']})" in body
+    assert "Gate 历史" not in body
     assert "主审未跑，绿≠过审" in body
+    with pytest.raises(ValueError):
+        AGG.render_status_panel([row, _panel_row(2, 1, "fail")])
 
 @pytest.mark.parametrize(
     "audit,expected",

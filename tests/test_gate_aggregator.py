@@ -737,7 +737,6 @@ def _publish_only_panel_body(
     comments = []
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: [])
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG, "_post_issue_comment", lambda **kwargs: comments.append(kwargs["body"]))
     publish_args = _cli_args(
         audit_dir, summary_path, primary_result=primary_result,
@@ -762,7 +761,6 @@ def test_status_panel_sends_scrubbed_body(monkeypatch):
     monkeypatch.setenv("RUNNER_NAME", "runner-secret")
     monkeypatch.setattr(AGG, "_github_identity", lambda token: {"id": 99, "login": "workflow-bot"})
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: [])
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG, "render_status_panel", lambda *args, **kwargs: "runner-secret 10.0.0.1")
     monkeypatch.setattr(
         urllib.request, "urlopen",
@@ -771,7 +769,7 @@ def test_status_panel_sends_scrubbed_body(monkeypatch):
 
     AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(1, 1, "pass", "a" * 40),
-        repository="org/repo", repository_id=123, pr_number=7, identity=IDENTITY,
+        repository="org/repo", pr_number=7, identity=IDENTITY,
     )
 
     assert len(operations) == 1

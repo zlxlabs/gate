@@ -59,35 +59,75 @@ def _publish(monkeypatch, tmp_path, argv, transport):
     return json.loads(receipt.read_bytes())
 
 
-def test_panel_patch_prefers_terminal_and_keeps_comment_only_row(monkeypatch, tmp_path):
-    argv, old_terminal = _produce(tmp_path, 100)
-    _, new_terminal = _produce(tmp_path, 101, fail=True)
-    durable_row = AGG._terminal_row(json.loads(new_terminal.read_bytes()), repository=REPO, repository_id=123, pr_number=42)
-    comment_body = AGG.render_status_panel([{**durable_row, "run_id": 99}, durable_row])
-    AGG._write_terminal_history_cache(old_terminal, AGG.HistoryLoad(rows=[durable_row]))
-    patches = []
+def test_panel_patch_uses_only_current_terminal_not_legacy_history(monkeypatch, tmp_path):
+    argv, terminal = _produce(tmp_path, 100)
+    _, prior = _produce(tmp_path, 99, fail=True)
+    prior_row = AGG._terminal_row(json.loads(prior.read_bytes()), repository=REPO, repository_id=123, pr_number=42)
+    cache = terminal.with_name(terminal.name + ".history.json")
+    cache.write_text(json.dumps({"schema_version": 1, "rows": [prior_row], "skipped_records": [], "incomplete_reasons": []}))
+    comment_body = "\n".join([
+        AGG.PANEL_MARKER,
+        "#### Gate 历史（v1；来源为持久化 `gate_terminal` 制品）",
+        f"| [99](https://github.com/{REPO}/actions/runs/99) | 1 | `aaaaaaa` | `fail` | 要修代码 |",
+    ])
+    requests, patches, reads, silo_calls = [], [], [], []
+    original_read = Path.read_text
+
+    def read(path, *args, **kwargs):
+        reads.append(path)
+        return original_read(path, *args, **kwargs)
+
+    def silo_cli(*args, **kwargs):
+        silo_calls.append(args)
+        raise AssertionError("publish-only must not call Silo")
 
     def transport(request, timeout):
         path = request.full_url.removeprefix(API)
+        method = request.get_method()
+        requests.append((method, path))
         if path == "https://api.github.com/user":
             return _response(OWNER)
-        if request.get_method() == "GET" and path.startswith("/issues/42/comments?"):
+        if method == "GET" and path.startswith("/issues/42/comments?"):
             return _response([{"id": 7, "user": OWNER, "body": comment_body}])
-        if request.get_method() == "GET" and path in ("/actions/runs/99/artifacts", "/actions/runs/101/artifacts"):
-            return _response({"artifacts": []})
-        assert (request.get_method(), path) == ("PATCH", "/issues/comments/7")
+        assert (method, path) == ("PATCH", "/issues/comments/7")
         patches.append(request.data)
         return _response({})
 
+    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(AGG, "_silo_cli", silo_cli)
+    monkeypatch.setenv("SILO_ENDPOINT", "fixture")
     receipt = _publish(monkeypatch, tmp_path, argv, transport)
+    assert requests == [
+        ("GET", "https://api.github.com/user"),
+        ("GET", "/issues/42/comments?per_page=100&page=1"),
+        ("PATCH", "/issues/comments/7"),
+    ]
+    assert terminal in reads and cache not in reads
+    assert silo_calls == []
     [patch] = patches
     body = json.loads(patch)["body"]
-    assert "当前裁决：`ci_failure` / `quality_failure`" in body
+    assert body.startswith(AGG.PANEL_MARKER)
+    assert "当前裁决：`code_pass` / `primary_pass`" in body
     assert "PR 累计主审轮（影子）：`" in body
-    assert [row["run_id"] for row in AGG._parse_panel_history(body)] == [99, 100, 101]
+    assert f"Run [100](https://github.com/{REPO}/actions/runs/100)" in body
+    assert "/actions/runs/99" not in body
+    assert "Gate 历史" not in body and "历史可能不完整" not in body
     assert receipt["delivery"] == "updated"
-    assert "artifact history does not contain cached rows: 99/1" in receipt["history_incomplete_reasons"]
+    assert receipt["reason_code"] == "patched"
     assert receipt["comment_body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("flag,value", [("--run-id", "101"), ("--run-attempt", "2"), ("--head-sha", "b" * 40)])
+def test_publish_only_rejects_terminal_for_another_round(monkeypatch, tmp_path, flag, value):
+    argv, _ = _produce(tmp_path, 100)
+    argv[argv.index(flag) + 1] = value
+    requested = []
+    receipt = _publish(monkeypatch, tmp_path, argv, lambda request, timeout: requested.append(request))
+    assert requested == []
+    assert receipt["delivery"] == "not_created"
+    assert receipt["reason_code"] == "terminal_unavailable"
+    assert receipt["operation"] == "PUBLISH_ONLY"
+    assert receipt["exception_type"] == "ValueError"
 
 
 @pytest.mark.parametrize("archive", ["complete", "missing", "github-only"])
@@ -178,15 +218,13 @@ else:
 
     assert AGG.main(argv) == 0
     shadow = json.loads(terminal.read_bytes())["convergence_shadow"]
-    sidecar = json.loads(AGG._terminal_history_cache_path(terminal).read_bytes())
+    assert not terminal.with_name(terminal.name + ".history.json").exists()
     assert metadata_calls == ["pull", "runs"]
     if archive == "complete":
         assert (shadow["history_status"], shadow.get("eligible_rounds")) == ("available", 4)
-        assert not sidecar["incomplete_reasons"]
         expected_action = f"action=enable prev_head_sha={carry_head}"
     else:
         assert shadow["history_status"] == "history_unavailable" and "eligible_rounds" not in shadow
-        assert sidecar["incomplete_reasons"]
         expected_action = "action=skip reason=history_unavailable"
 
     capsys.readouterr()
@@ -218,7 +256,7 @@ def test_confirmed_post_survives_verification_budget_expiry(monkeypatch, tmp_pat
     now = 0.0
     comments = []
     monkeypatch.setattr(AGG.time, "monotonic", lambda: now)
-    monkeypatch.setattr(AGG._PublishBudget, "from_environment", lambda: AGG._PublishBudget(120.0, started_at=0.0))
+    monkeypatch.setattr(AGG._PublishBudget, "from_environment", lambda **kwargs: AGG._PublishBudget(120.0, started_at=0.0))
 
     def transport(request, timeout):
         nonlocal now
@@ -232,8 +270,7 @@ def test_confirmed_post_survives_verification_budget_expiry(monkeypatch, tmp_pat
             if comments:
                 now = 121.0
             return _response(comments)
-        assert path.startswith("/actions/artifacts?")
-        return _response({"artifacts": []})
+        raise AssertionError(f"unexpected publish request: {path}")
 
     receipt = _publish(monkeypatch, tmp_path, argv, transport)
     [comment] = comments

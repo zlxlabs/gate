@@ -1,3 +1,5 @@
+import hashlib
+
 from test_gate_aggregator import (
     AGG,
     IDENTITY,
@@ -24,9 +26,7 @@ from test_gate_aggregator import (
 
 def test_status_panel_publisher_creates_once_then_patches(monkeypatch):
     current = _panel_terminal_row(5, 1, "pass", "e" * 40)
-    history = [_panel_terminal_row(i, 1, result, chr(96 + i) * 40) for i, result in enumerate(
-        ["skipped", "fail", "fail", "unavailable"], start=1
-    )]
+
     owner = {"id": 99, "login": "workflow-bot"}
     existing_comment = {"id": 77, "created_at": "2026-08-16T00:00:00Z", "body": AGG.PANEL_MARKER + "\nold", "user": owner}
     comments = [[], [existing_comment], [existing_comment]]
@@ -35,7 +35,8 @@ def test_status_panel_publisher_creates_once_then_patches(monkeypatch):
     monkeypatch.setenv("GH_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: comments.pop(0))
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=history))
+
+
     monkeypatch.setattr(
         AGG, "_post_issue_comment",
         lambda **kwargs: operations.append(("POST", kwargs["body"])),
@@ -44,23 +45,111 @@ def test_status_panel_publisher_creates_once_then_patches(monkeypatch):
         AGG, "_patch_issue_comment",
         lambda **kwargs: operations.append(("PATCH", kwargs["comment_id"], kwargs["body"])),
     )
-
     body, receipt = AGG._post_status_panel_fail_open(
-        current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        identity=IDENTITY,
+        current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert receipt["delivery"] == "created"
-    assert operations[0][0] == "POST"
-    assert body.count("| [") == 5
+    assert operations[0] == ("POST", body)
+    assert body.startswith(AGG.PANEL_MARKER)
 
     body, receipt = AGG._post_status_panel_fail_open(
-        current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        identity=IDENTITY,
+        current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert receipt["delivery"] == "updated"
-    assert operations[1][0:2] == ("PATCH", 77)
-    assert body.count("| [") == 5
+    assert operations[1] == ("PATCH", 77, body)
+    assert body.startswith(AGG.PANEL_MARKER)
     assert sum(operation[0] == "POST" for operation in operations) == 1
+
+
+@pytest.mark.parametrize(
+    "existing_run,duplicate_run,delivery",
+    [
+        ((101, 1), None, "skipped"),
+        ((100, 3), None, "skipped"),
+        ((99, 4), (101, 1), "skipped"),
+        ((100, 2), None, "updated"),
+        ((100, 1), None, "updated"),
+        ((99, 4), None, "updated"),
+    ],
+    ids=["older-run", "older-attempt", "newer-duplicate", "equal", "newer-attempt", "newer-run"],
+)
+def test_panel_update_preserves_latest_own_run(monkeypatch, existing_run, duplicate_run, delivery):
+    repo = "zlxlabs/gate"
+    owner = {"id": 99, "login": "workflow-bot"}
+    current = _panel_terminal_row(100, 2, "pass", "a" * 40)
+    existing = AGG.render_status_panel([_panel_terminal_row(*existing_run, "fail", "b" * 40)])
+    comments = [
+        {"id": 6, "body": AGG.render_status_panel([_panel_terminal_row(500, 1, "fail")]), "user": {"id": 7}},
+        {"id": 7, "body": existing, "user": owner},
+    ]
+    if duplicate_run:
+        comments.append({
+            "id": 8, "body": AGG.render_status_panel([_panel_terminal_row(*duplicate_run, "fail")]), "user": owner,
+        })
+    requests, patches = [], []
+    comments_url = f"https://api.github.com/repos/{repo}/issues/42/comments?per_page=100&page=1"
+    comment_url = f"https://api.github.com/repos/{repo}/issues/comments/7"
+
+    def transport(request, timeout):
+        route = (request.get_method(), request.full_url)
+        requests.append(route)
+        if route == ("GET", "https://api.github.com/user"):
+            return _FakeResponse(json.dumps(owner).encode())
+        if route == ("GET", comments_url):
+            return _FakeResponse(json.dumps(comments).encode())
+        if route == ("PATCH", comment_url):
+            patches.append(json.loads(request.data))
+            return _FakeResponse()
+        raise AssertionError(route)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setattr(urllib.request, "urlopen", transport)
+    _, receipt = AGG._post_status_panel_fail_open(
+        current=current, repository=repo, pr_number=42, identity=AGG.Identity(123, "a" * 40, 100, 2, 42),
+    )
+    assert receipt["delivery"] == delivery
+    assert receipt["comment_created"] is False
+    assert receipt["pending_operations"] == []
+    expected = [("GET", "https://api.github.com/user"), ("GET", comments_url)]
+    if delivery == "skipped":
+        assert requests == expected
+        assert patches == []
+        assert receipt["reason_code"] == "stale_run"
+        assert receipt["completed_operations"] == ["IDENTITY", "COMMENT_LOOKUP"]
+    else:
+        assert requests == [*expected, ("PATCH", comment_url)]
+        assert patches == [{"body": AGG.render_status_panel([current])}]
+        assert receipt["reason_code"] == "patched"
+
+
+def test_post_verification_leaves_a_concurrently_created_newer_panel_alone(monkeypatch):
+    owner = {"id": 99, "login": "workflow-bot"}
+    current = _panel_terminal_row(5, 1, "pass")
+    newer = AGG.render_status_panel([_panel_terminal_row(6, 1, "fail")])
+    comments, writes = [], []
+
+    def post(**kwargs):
+        writes.append("POST")
+        comments.extend([
+            {"id": 7, "body": kwargs["body"], "user": owner},
+            {"id": 8, "body": newer, "user": owner},
+        ])
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
+    monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: comments)
+    monkeypatch.setattr(AGG, "_post_issue_comment", post)
+    monkeypatch.setattr(AGG, "_patch_issue_comment", lambda **kwargs: writes.append("PATCH"))
+    monkeypatch.setattr(AGG, "_delete_issue_comment", lambda **kwargs: writes.append("DELETE"))
+
+    _, receipt = AGG._post_status_panel_fail_open(
+        current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
+    )
+    assert writes == ["POST"]
+    assert receipt["delivery"] == "created" and receipt["comment_created"] is True
+    assert receipt["reason_code"] == "post_self_heal_superseded"
+    assert receipt["pending_operations"] == []
+
 
 def test_status_panel_scrub_failure_prevents_github_write(monkeypatch):
     operations = []
@@ -70,7 +159,7 @@ def test_status_panel_scrub_failure_prevents_github_write(monkeypatch):
     with pytest.raises(RuntimeError, match="scrub failed"):
         AGG._post_status_panel_fail_open(
             current=_panel_terminal_row(1, 1, "pass", "a" * 40),
-            repository="org/repo", repository_id=123, pr_number=7, identity=IDENTITY,
+            repository="org/repo", pr_number=7, identity=IDENTITY,
         )
 
     assert operations == []
@@ -106,8 +195,6 @@ def test_installation_token_identity_403_or_404_falls_back_and_publishes(monkeyp
             raise identity_error
         if "/issues/42/comments" in url:
             return []
-        if "/actions/artifacts" in url:
-            return {"artifacts": []}
         raise AssertionError(f"unexpected GitHub API call: {url}")
 
     monkeypatch.setenv("GH_TOKEN", "installation-token")
@@ -115,8 +202,7 @@ def test_installation_token_identity_403_or_404_falls_back_and_publishes(monkeyp
     monkeypatch.setattr(AGG, "_post_issue_comment", lambda **kwargs: operations.append(kwargs["body"]))
 
     _, receipt = AGG._post_status_panel_fail_open(
-        current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        identity=IDENTITY,
+        current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
 
     assert calls.count("https://api.github.com/user") == 1
@@ -125,71 +211,21 @@ def test_installation_token_identity_403_or_404_falls_back_and_publishes(monkeyp
     assert receipt["operation"] == "POST"
     assert receipt["identity_source"] == "actions_bot_fallback"
 
-def test_identity_http_500_is_reported_as_identity_failure(monkeypatch):
-    error = urllib.error.HTTPError("https://api.github.com/user", 500, "server error", hdrs=None, fp=None)
+@pytest.mark.parametrize("status", [401, 500])
+
+def test_non_fallback_http_error_is_reported_as_identity_failure(monkeypatch, status):
+    error = urllib.error.HTTPError("https://api.github.com/user", status, "identity error", hdrs=None, fp=None)
     monkeypatch.setenv("GH_TOKEN", "installation-token")
     monkeypatch.setattr(AGG, "_github_json", lambda **kwargs: (_ for _ in ()).throw(error))
 
     _, receipt = AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(1, 1, "pass", "a" * 40),
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, identity=IDENTITY,
+        repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
 
     assert receipt["operation"] == "IDENTITY"
-    assert receipt["http_status"] == 500
-    assert receipt["error_category"] == "server_error"
-
-def test_status_panel_rebuild_after_comment_deletion_uses_terminal_history(monkeypatch):
-    current = _panel_terminal_row(5, 1, "pass", "e" * 40)
-    history = [_panel_terminal_row(i, 1, result, chr(96 + i) * 40) for i, result in enumerate(
-        ["skipped", "fail", "fail", "unavailable"], start=1
-    )]
-    operations = []
-    monkeypatch.setenv("GH_TOKEN", "tok")
-    owner = {"id": 99, "login": "workflow-bot"}
-    monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
-    monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: [])
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=history))
-    monkeypatch.setattr(
-        AGG, "_post_issue_comment",
-        lambda **kwargs: operations.append(("POST", kwargs["body"])),
-    )
-    body, receipt = AGG._post_status_panel_fail_open(
-        current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        identity=IDENTITY,
-    )
-    assert receipt["delivery"] == "created"
-    assert sum(operation[0] == "POST" for operation in operations) == 1
-    assert body.count("| [") == 5
-    assert "当前状态：**pass** · **可合并**" in body
-
-def test_existing_panel_history_targets_cached_runs_without_repo_wide_scan(monkeypatch):
-    current = _panel_terminal_row(10, 1, "pass", "j" * 40)
-    cached = [_panel_terminal_row(run_id, 1, "fail", chr(96 + run_id) * 40) for run_id in (7, 8, 9)]
-    owner = {"id": 99, "login": "workflow-bot"}
-    comments = [{"id": 7, "created_at": "2026-08-16T00:00:00Z", "body": AGG.render_status_panel(cached), "user": owner}]
-    calls = []
-    operations = []
-
-    monkeypatch.setenv("GH_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
-    monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: comments)
-    monkeypatch.setattr(AGG, "_github_json", lambda **kwargs: calls.append(kwargs["url"]) or {"artifacts": []})
-    monkeypatch.setattr(AGG, "_patch_issue_comment", lambda **kwargs: operations.append(kwargs["body"]))
-
-    body, receipt = AGG._post_status_panel_fail_open(
-        current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        identity=IDENTITY,
-    )
-
-    assert calls == [
-        "https://api.github.com/repos/zlxlabs/gate/actions/runs/7/artifacts",
-        "https://api.github.com/repos/zlxlabs/gate/actions/runs/8/artifacts",
-        "https://api.github.com/repos/zlxlabs/gate/actions/runs/9/artifacts",
-    ]
-    assert all("/actions/artifacts?" not in url for url in calls)
-    assert receipt["history_incomplete"] is True
-    assert operations == [body]
+    assert receipt["http_status"] == status
+    assert receipt["error_category"] == ("server_error" if status == 500 else "http_error")
 
 def test_targeted_history_run_count_is_bounded(monkeypatch):
     calls = []
@@ -307,7 +343,6 @@ def test_status_panel_post_or_patch_failure_is_fail_open(monkeypatch, existing):
     comments = [{"id": 7, "created_at": "2026-08-16T00:00:00Z", "body": AGG.PANEL_MARKER, "user": owner}] if existing else []
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: comments)
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     requests = []
     if existing:
         def fail_patch(**kwargs):
@@ -320,8 +355,7 @@ def test_status_panel_post_or_patch_failure_is_fail_open(monkeypatch, existing):
             raise error
         monkeypatch.setattr(AGG, "_post_issue_comment", fail_post)
     _, receipt = AGG._post_status_panel_fail_open(
-        current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        identity=IDENTITY,
+        current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert receipt["http_status"] == 403
     assert receipt["error_category"] == "permission_or_rate_limit"
@@ -334,7 +368,6 @@ def test_status_panel_post_or_patch_failure_is_fail_open(monkeypatch, existing):
 
 def test_status_panel_mail_invariant_for_five_runs(monkeypatch):
     states = ["skipped", "fail", "fail", "unavailable", "pass"]
-    rows = []
     comments = []
     operations = []
     monkeypatch.setenv("GH_TOKEN", "tok")
@@ -353,25 +386,26 @@ def test_status_panel_mail_invariant_for_five_runs(monkeypatch):
 
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
     monkeypatch.setattr(AGG, "_fetch_panel_comments", fake_comments)
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=list(rows)))
     monkeypatch.setattr(AGG, "_post_issue_comment", post)
     monkeypatch.setattr(AGG, "_patch_issue_comment", patch)
 
     for run_id, state in enumerate(states, start=1):
         current = _panel_terminal_row(run_id, 1, state, chr(96 + run_id) * 40)
         AGG._post_status_panel_fail_open(
-            current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-            identity=IDENTITY,
+            current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
         )
-        rows.append(current)
+        body = comments[0]["body"]
+        assert f"当前状态：**{state}**" in body
+        assert f"/actions/runs/{run_id})" in body
+        assert all(f"/actions/runs/{prior}/" not in body for prior in range(1, run_id))
 
     assert operations.count("POST") == 1
     assert operations.count("PATCH") == 4
     assert len(comments) == 1
-    assert comments[0]["body"].count("| [") == 5
+    assert "Gate 历史" not in comments[0]["body"]
     assert "当前状态：**pass** · **可合并**" in comments[0]["body"]
 
-def test_terminal_artifact_written_by_real_aggregate_is_panel_history_producer_fixture(monkeypatch, tmp_path):
+def test_terminal_artifact_written_by_real_aggregate_is_panel_producer_fixture(monkeypatch, tmp_path):
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
     monkeypatch.delenv("GH_TOKEN", raising=False)
     audit_dir = tmp_path / "audit"
@@ -401,7 +435,6 @@ def test_publish_only_consumes_the_real_terminal_producer_fixture_after_upload(m
     monkeypatch.setenv("GH_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: [])
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG, "_post_issue_comment", lambda **kwargs: operations.append(kwargs["body"]))
     publish_args = _cli_args(
         audit_dir, summary_path, terminal_path=str(terminal_path), panel_delivery_path=str(delivery_path),
@@ -409,22 +442,19 @@ def test_publish_only_consumes_the_real_terminal_producer_fixture_after_upload(m
     assert AGG.main(publish_args) == 0
     receipt = json.loads(delivery_path.read_text(encoding="utf-8"))
     assert receipt["delivery"] == "created"
-    assert receipt["history_incomplete"] is False
     assert receipt["completed_operations"] == [
-        "IDENTITY", "COMMENT_LOOKUP", "HISTORY_RECONSTRUCTION", "COMMENT_PUBLISH", "POST_VERIFY",
+        "IDENTITY", "COMMENT_LOOKUP", "COMMENT_PUBLISH", "POST_VERIFY",
     ]
     assert receipt["pending_operations"] == []
     assert operations and AGG.PANEL_MARKER in operations[0]
 
-def test_publish_only_subprocess_writes_additive_delivery_receipt_bytes(monkeypatch, tmp_path):
-    # Captured from base 85916ed's real _build_panel_delivery producer for this terminal row.
-    old_receipt = {
-        "comment_body_sha256": "e1eec6dfd3e6568367e09430ba0d4fd4f24924429ecfbe977fe448d6766cf370",
+def test_publish_only_subprocess_writes_current_delivery_receipt_bytes(monkeypatch, tmp_path):
+    expected_receipt = {
         "comment_created": True, "comment_expected": True,
-        "completed_operations": ["IDENTITY", "COMMENT_LOOKUP", "HISTORY_RECONSTRUCTION", "COMMENT_PUBLISH", "POST_VERIFY"],
-        "delivery": "created", "error_category": None, "head_sha": "a" * 40,
-        "history_error": None, "history_incomplete": False, "history_incomplete_reasons": [],
-        "history_skipped_count": 0, "history_skipped_records": [], "http_status": None,
+        "completed_operations": ["IDENTITY", "COMMENT_LOOKUP", "COMMENT_PUBLISH", "POST_VERIFY"],
+        "delivery": "created", "error_category": None, "head_sha": "a" * 40, "http_status": None,
+        "history_error": None, "history_skipped_records": [], "history_skipped_count": 0,
+        "history_incomplete_reasons": [], "history_incomplete": False,
         "identity_source": "user_api", "kind": "gate_v2_status_panel_delivery",
         "operation": "POST", "pending_operations": [], "pr_number": 42, "reason_code": "posted",
         "repository": "zlxlabs/gate", "repository_id": 123, "run_attempt": 1, "run_id": 999,
@@ -452,15 +482,15 @@ def test_publish_only_subprocess_writes_additive_delivery_receipt_bytes(monkeypa
             pass
 
         def do_GET(self):
+            self.server.requests.append(("GET", self.path))
             if self.path == "/user":
                 return self.respond(owner)
             if self.path.startswith("/repos/zlxlabs/gate/issues/42/comments"):
                 return self.respond(self.server.comments)
-            if self.path.startswith("/repos/zlxlabs/gate/actions/artifacts"):
-                return self.respond({"artifacts": []})
             self.send_error(404)
 
         def do_POST(self):
+            self.server.requests.append(("POST", self.path))
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             self.server.comments.append({
                 "id": 1, "created_at": "2026-09-30T00:00:00Z", "body": body["body"], "user": owner,
@@ -469,6 +499,7 @@ def test_publish_only_subprocess_writes_additive_delivery_receipt_bytes(monkeypa
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api)
     server.comments = []
+    server.requests = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -485,22 +516,12 @@ def test_publish_only_subprocess_writes_additive_delivery_receipt_bytes(monkeypa
             "urllib.request.urlopen = urlopen\n",
             encoding="utf-8",
         )
+        silo_trace = tmp_path / "silo-called"
         silo_store = tmp_path / "fake_silo.py"
-        artifact_name = "gate-terminal-v1-123-" + "a" * 40 + "-999-1"
-        key = f"d30/123/{artifact_name}/gate-terminal.json"
         silo_store.write_text(
-            "import pathlib, sys\n"
-            "args = sys.argv[1:]\n"
-            f"key = {key!r}\n"
-            f"body = pathlib.Path({str(terminal_path)!r}).read_bytes()\n"
-            "if args[0] == 'get':\n"
-            "    pathlib.Path(args[args.index('--dest') + 1]).write_bytes(body)\n"
-            "elif '--dest' in args:\n"
-            "    dest = pathlib.Path(args[args.index('--dest') + 1])\n"
-            "    target = dest / key.split('/')[2] / key.split('/', 3)[3]\n"
-            "    target.parent.mkdir(parents=True, exist_ok=True)\n"
-            "    target.write_bytes(body)\n"
-            "print(key)\n",
+            "from pathlib import Path\n"
+            f"Path({str(silo_trace)!r}).touch()\n"
+            "raise SystemExit('publish-only must not call Silo')\n",
             encoding="utf-8",
         )
         env = os.environ.copy()
@@ -508,6 +529,8 @@ def test_publish_only_subprocess_writes_additive_delivery_receipt_bytes(monkeypa
         env["GH_TOKEN"] = "test-token"
         env["SILO_ENDPOINT"] = "http://local-test"
         env["SILO_STORE"] = str(silo_store)
+        env["GATE_HISTORY_RECONSTRUCTION_BUDGET_SECONDS"] = "invalid-for-convergence"
+        env.pop("GATE_PUBLISH_BUDGET_SECONDS", None)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(site_dir), env.get("PYTHONPATH", "")]))
         delivery_path = tmp_path / "delivery.json"
         args = _cli_args(
@@ -528,7 +551,19 @@ def test_publish_only_subprocess_writes_additive_delivery_receipt_bytes(monkeypa
     assert receipt_bytes.endswith(b"\n")
     assert b'"attempts": null' in receipt_bytes
     assert b'"exception_type": null' in receipt_bytes
-    assert receipt == {**old_receipt, "attempts": None, "exception_type": None}
+    assert not silo_trace.exists()
+    assert server.requests == [
+        ("GET", "/user"),
+        ("GET", "/repos/zlxlabs/gate/issues/42/comments?per_page=100&page=1"),
+        ("POST", "/repos/zlxlabs/gate/issues/42/comments"),
+        ("GET", "/repos/zlxlabs/gate/issues/42/comments?per_page=100&page=1"),
+    ]
+    [posted] = server.comments
+    assert posted["body"].startswith(AGG.PANEL_MARKER)
+    assert receipt == {
+        **expected_receipt, "attempts": None, "exception_type": None,
+        "comment_body_sha256": hashlib.sha256(posted["body"].encode()).hexdigest(),
+    }
 
 @pytest.mark.parametrize(
     "status,category",
@@ -540,8 +575,7 @@ def test_status_panel_http_failure_is_fail_open_and_diagnostic(monkeypatch, caps
     monkeypatch.setattr(AGG, "_github_json", lambda **kwargs: (_ for _ in ()).throw(error))
     current = _panel_terminal_row(1, 1, "pass", "a" * 40)
     body, receipt = AGG._post_status_panel_fail_open(
-        current=current, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-        identity=IDENTITY,
+        current=current, repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert receipt["delivery"] in {"not_created", "unknown"}
     assert receipt["http_status"] == status
@@ -556,11 +590,40 @@ def test_status_panel_missing_token_is_fail_open_without_network(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("network call")))
     _, receipt = AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(1, 1, "pass", "a" * 40),
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, identity=IDENTITY,
+        repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert receipt["delivery"] == "not_created"
     assert receipt["reason_code"] == "missing_token"
     assert receipt["error_category"] == "configuration"
+
+def test_publish_budget_includes_scrubbing_before_any_http(monkeypatch):
+    clock = AGG.time.monotonic
+    elapsed = 0
+    scrub_calls, requests = [], []
+    original_scrub = AGG.scrub_for_publish
+
+    def slow_scrub(text, **kwargs):
+        nonlocal elapsed
+        scrub_calls.append(text)
+        elapsed += 61
+        return original_scrub(text, **kwargs)
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setenv("GATE_PUBLISH_BUDGET_SECONDS", "60")
+    monkeypatch.setattr(AGG.time, "monotonic", lambda: clock() + elapsed)
+    monkeypatch.setattr(AGG, "scrub_for_publish", slow_scrub)
+    monkeypatch.setattr(urllib.request, "urlopen", lambda request, **kwargs: requests.append(request))
+    _, receipt = AGG._post_status_panel_fail_open(
+        current=_panel_terminal_row(999, 1, "pass"), repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
+    )
+    assert len(scrub_calls) == 1 and scrub_calls[0].startswith(AGG.PANEL_MARKER)
+    assert requests == []
+    assert receipt["delivery"] == "not_created"
+    assert receipt["reason_code"] == "publish_budget_exhausted"
+    assert receipt["operation"] == "IDENTITY"
+    assert receipt["completed_operations"] == []
+    assert receipt["pending_operations"][0] == "IDENTITY"
+
 
 def test_github_timeout_and_publish_budget_defaults_are_centralized(monkeypatch):
     assert AGG.GITHUB_API_TIMEOUT_SECONDS == 15
@@ -595,7 +658,6 @@ def test_comment_lookup_retries_transient_failure_twice(monkeypatch, failure):
     requests = []
     monkeypatch.setenv("GH_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG.time, "sleep", lambda seconds: None)
 
     def fake_urlopen(request, timeout=None):
@@ -609,7 +671,7 @@ def test_comment_lookup_retries_transient_failure_twice(monkeypatch, failure):
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     _, receipt = AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(999, 1, "pass", "a" * 40),
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, identity=IDENTITY,
+        repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert [request.get_method() for request in requests] == ["GET", "GET", "GET", "PATCH"]
     assert sum(request.get_method() == "GET" for request in requests) == 3
@@ -624,7 +686,7 @@ def test_comment_lookup_http_4xx_is_not_retried(monkeypatch):
     monkeypatch.setattr(urllib.request, "urlopen", lambda request, timeout=None: (requests.append(request), (_ for _ in ()).throw(error))[1])
     _, receipt = AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(999, 1, "pass", "a" * 40),
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, identity=IDENTITY,
+        repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert len(requests) == 1
     assert requests[0].get_method() == "GET"
@@ -633,8 +695,11 @@ def test_comment_lookup_http_4xx_is_not_retried(monkeypatch):
     assert receipt["attempts"] == 1
     assert receipt["reason_code"] == "http_error"
 
-@pytest.mark.parametrize("server_applied,expected_patch_calls", [(True, 1), (False, 2)])
-def test_patch_timeout_reads_back_before_retry(monkeypatch, server_applied, expected_patch_calls):
+@pytest.mark.parametrize(
+    "readback,expected_patch_calls",
+    [("applied", 1), ("not-applied", 2), ("stale-same-run", 2), ("newer-run", 1)],
+)
+def test_patch_timeout_reads_back_before_retry(monkeypatch, readback, expected_patch_calls):
     owner = {"id": 99, "login": "workflow-bot"}
     comments = [{"id": 77, "created_at": "2026-08-16T00:00:00Z", "body": AGG.PANEL_MARKER, "user": owner}]
     requests = []
@@ -642,7 +707,6 @@ def test_patch_timeout_reads_back_before_retry(monkeypatch, server_applied, expe
     readback_calls = 0
     monkeypatch.setenv("GH_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG.time, "sleep", lambda seconds: None)
 
     def fake_urlopen(request, timeout=None):
@@ -656,8 +720,12 @@ def test_patch_timeout_reads_back_before_retry(monkeypatch, server_applied, expe
         patch_calls += 1
         next_body = json.loads(request.data.decode())["body"]
         if patch_calls == 1:
-            if server_applied:
+            if readback == "applied":
                 comments[0]["body"] = next_body
+            if readback == "stale-same-run":
+                comments[0]["body"] = next_body.replace("可合并", "旧动作")
+            if readback == "newer-run":
+                comments[0]["body"] = AGG.render_status_panel([_panel_terminal_row(1000, 1, "pass")])
             raise socket.timeout("response lost")
         comments[0]["body"] = next_body
         return _FakeResponse()
@@ -665,14 +733,18 @@ def test_patch_timeout_reads_back_before_retry(monkeypatch, server_applied, expe
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
     _, receipt = AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(999, 1, "pass", "a" * 40),
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, identity=IDENTITY,
+        repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert patch_calls == expected_patch_calls
     assert readback_calls == 1
     assert [request.get_method() for request in requests] == (
-        ["GET", "PATCH", "GET"] if server_applied else ["GET", "PATCH", "GET", "PATCH"]
+        ["GET", "PATCH", "GET"] if expected_patch_calls == 1 else ["GET", "PATCH", "GET", "PATCH"]
     )
-    assert receipt["delivery"] == "updated"
+    if readback == "newer-run":
+        assert receipt["delivery"] == "skipped"
+        assert receipt["reason_code"] == "stale_run"
+    else:
+        assert receipt["delivery"] == "updated"
 
 @pytest.mark.parametrize("readback_fails", [False, True], ids=["patch-exhausted", "readback-failure-counts"])
 def test_patch_retry_exhaustion_is_visible_and_publish_only_stays_green(monkeypatch, capsys, tmp_path, readback_fails):
@@ -689,7 +761,6 @@ def test_patch_retry_exhaustion_is_visible_and_publish_only_stays_green(monkeypa
     requests = []
     monkeypatch.setenv("GH_TOKEN", "tok")
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG.time, "sleep", lambda seconds: None)
 
     def fake_urlopen(request, timeout=None):
@@ -718,7 +789,7 @@ def test_patch_retry_exhaustion_is_visible_and_publish_only_stays_green(monkeypa
     assert "PANEL_PUBLISH_FAILED operation=comment_patch attempts=3 exc_type=URLError" in output
     assert "面板发布失败，面板可能显示旧状态" in summary_path.read_text(encoding="utf-8")
 
-def test_history_reconstruction_budget_has_one_bounded_configuration_point(monkeypatch):
+def test_convergence_history_budget_has_one_bounded_configuration_point(monkeypatch):
     assert AGG.DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS <= 45
     monkeypatch.delenv(AGG.HISTORY_RECONSTRUCTION_BUDGET_ENV, raising=False)
     assert AGG._PublishBudget.from_environment().history_seconds == 45
@@ -736,7 +807,7 @@ def test_warning_output_failure_stays_fail_open(monkeypatch):
     monkeypatch.setattr("builtins.print", broken_print)
     _, receipt = AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(1, 1, "pass", "a" * 40),
-        repository="zlxlabs/gate", repository_id=123, pr_number=42, identity=IDENTITY,
+        repository="zlxlabs/gate", pr_number=42, identity=IDENTITY,
     )
     assert receipt["reason_code"] == "missing_token"
 

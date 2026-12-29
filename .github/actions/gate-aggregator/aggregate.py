@@ -207,7 +207,7 @@ from gate_aggregate_models import (  # noqa: E402
     FINDING_SUMMARY_MAX_TITLE_CHARS, FINDING_SUMMARY_UNAVAILABLE,
     GATE_RESULT_DOMAIN, GITHUB_API_TIMEOUT_SECONDS,
     HISTORY_RECONSTRUCTION_BUDGET_ENV, IDENTITY_QUINTUPLE,
-    MAX_HISTORY_WARNING_CHARS, MAX_REPO_WIDE_HISTORY_PAGES, MAX_TARGETED_HISTORY_RUNS,
+    MAX_REPO_WIDE_HISTORY_PAGES, MAX_TARGETED_HISTORY_RUNS,
     PANEL_BUCKET_BY_GATE_RESULT, PANEL_DELIVERY_KIND, PANEL_DELIVERY_SCHEMA_VERSION,
     PANEL_HISTORY_ROW_SCHEMA_VERSION, PANEL_MARKER, PREFLIGHT_RESULT_DOMAIN,
     PRIMARY_BUDGET_EXHAUSTED_EXIT_CODE, PRIMARY_BUDGET_EXHAUSTED_REASON,
@@ -217,7 +217,7 @@ from gate_aggregate_models import (  # noqa: E402
     RUNNER_DOMAIN, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_DISPOSITION_TIER,
     SILO_TERMINAL_TIER, SYNTHETIC_STATUS_ARTIFACT_MISSING,
     SYNTHETIC_STATUS_TIMED_OUT, TERMINAL_CLASSIFICATION_DOMAIN,
-    TERMINAL_HISTORY_CACHE_SCHEMA_VERSION, TERMINAL_PRIMARY_VERDICT_DOMAIN,
+    TERMINAL_PRIMARY_VERDICT_DOMAIN,
     TERMINAL_REASON_DOMAIN, _ACTIVE_PUBLISH_BUDGET, _COLON_RUN,
     _FINDING_SUMMARY_COLUMNS, _IDENTITY_INT_FIELDS, BoolParseError, DispositionScan, HistoryLoad,
     Identity, Outcome, _PublishBudget, _PublishBudgetExhausted, as_bool,
@@ -323,9 +323,6 @@ def _terminal_history_ports() -> SimpleNamespace:
         _fetch_silo_terminal_history=_fetch_silo_terminal_history,
         _pr_target_run_ids=_pr_target_run_ids,
         _load_pr_convergence_history=_load_pr_convergence_history,
-        _terminal_history_cache_path=_terminal_history_cache_path,
-        _write_terminal_history_cache=_write_terminal_history_cache,
-        _read_terminal_history_cache=_read_terminal_history_cache,
         _merge_history_loads=_merge_history_loads,
         _fetch_terminal_history=_fetch_terminal_history,
         _download_terminal_zip=_download_terminal_zip,
@@ -409,9 +406,6 @@ _action_sentence = _RENDERING._action_sentence
 render_summary = _RENDERING.render_summary
 _primary_budget_exhausted_action = _RENDERING._primary_budget_exhausted_action
 _panel_action = _RENDERING._panel_action
-_history_reason_category = _RENDERING._history_reason_category
-_summarize_history_reasons = _RENDERING._summarize_history_reasons
-_bounded_history_warning = _RENDERING._bounded_history_warning
 render_status_panel = _RENDERING.render_status_panel
 
 def _rendering_ports() -> SimpleNamespace:
@@ -422,11 +416,6 @@ def _rendering_ports() -> SimpleNamespace:
 
 def _read_audit_file(audit_dir: Optional[Path]) -> tuple[Any, Optional[str], Optional[bytes]]:
     return _GATE_IO._read_audit_file(audit_dir=audit_dir, _ports=_gate_io_ports())
-
-
-# The status panel is the only aggregate PR comment. It is a marker-located
-# projection of durable gate-terminal artifacts; its body is never treated as
-# the history database. PATCH updates do not notify GitHub subscribers.
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -584,18 +573,6 @@ def _load_pr_convergence_history(
     )
 
 
-def _terminal_history_cache_path(terminal_path: str | Path) -> Path:
-    return _TERMINAL_HISTORY._terminal_history_cache_path(terminal_path=terminal_path, _ports=_terminal_history_ports())
-
-
-def _write_terminal_history_cache(terminal_path: str | Path, history: HistoryLoad) -> None:
-    return _TERMINAL_HISTORY._write_terminal_history_cache(terminal_path=terminal_path, history=history, _ports=_terminal_history_ports())
-
-
-def _read_terminal_history_cache(path: str | Path) -> HistoryLoad:
-    return _TERMINAL_HISTORY._read_terminal_history_cache(path=path, _ports=_terminal_history_ports())
-
-
 def _merge_history_loads(github: HistoryLoad, silo: HistoryLoad) -> HistoryLoad:
     return _TERMINAL_HISTORY._merge_history_loads(github=github, silo=silo, _ports=_terminal_history_ports())
 
@@ -630,9 +607,7 @@ if _PANEL_PUBLISH is None:
     sys.modules[_PANEL_PUBLISH_NAME] = _PANEL_PUBLISH
     _PANEL_PUBLISH_SPEC.loader.exec_module(_PANEL_PUBLISH)
 
-_merge_panel_rows = _PANEL_PUBLISH._merge_panel_rows
 _find_panel_comments = _PANEL_PUBLISH._find_panel_comments
-_parse_panel_history = _PANEL_PUBLISH._parse_panel_history
 _warn = _PANEL_PUBLISH._warn
 _build_panel_delivery = _PANEL_PUBLISH._build_panel_delivery
 def _panel_failure(exc: BaseException) -> tuple[str, str, Optional[int], str]:
@@ -648,21 +623,19 @@ def _bounded_panel_request(
 ) -> tuple[Any, int, bool, Optional[Exception]]:
     return _PANEL_PUBLISH._bounded_panel_request(request, before_retry=before_retry, _ports=_panel_publish_ports())
 def _publish_panel_patch(
-    *, repository: str, comment_id: int, body: str, token: str, run_id: int, run_attempt: int,
+    *, repository: str, comment_id: int, body: str, token: str, current_run: tuple[int, int],
 ) -> tuple[int, bool, Optional[Exception]]:
-    return _PANEL_PUBLISH._publish_panel_patch(repository=repository, comment_id=comment_id, body=body, token=token, run_id=run_id, run_attempt=run_attempt, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._publish_panel_patch(repository=repository, comment_id=comment_id, body=body, token=token, current_run=current_run, _ports=_panel_publish_ports())
 def _post_status_panel_fail_open_with_budget(
-    *, current: dict[str, Any], repository: Optional[str], repository_id: Optional[int],
-    pr_number: Optional[int], identity: Optional[Identity], budget: _PublishBudget,
-    silo_history: Optional[HistoryLoad] = None,
+    *, body: str, current_run: tuple[int, int], repository: Optional[str], pr_number: Optional[int],
+    identity: Optional[Identity], budget: _PublishBudget,
 ) -> tuple[str, dict[str, Any]]:
-    return _PANEL_PUBLISH._post_status_panel_fail_open_with_budget(current=current, repository=repository, repository_id=repository_id, pr_number=pr_number, identity=identity, budget=budget, silo_history=silo_history, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._post_status_panel_fail_open_with_budget(body=body, current_run=current_run, repository=repository, pr_number=pr_number, identity=identity, budget=budget, _ports=_panel_publish_ports())
 def _post_status_panel_fail_open(
-    *, current: dict[str, Any], repository: Optional[str], repository_id: Optional[int],
-    pr_number: Optional[int], identity: Optional[Identity],
-    silo_history: Optional[HistoryLoad] = None,
+    *, current: dict[str, Any], repository: Optional[str], pr_number: Optional[int],
+    identity: Optional[Identity],
 ) -> tuple[str, dict[str, Any]]:
-    return _PANEL_PUBLISH._post_status_panel_fail_open(current=current, repository=repository, repository_id=repository_id, pr_number=pr_number, identity=identity, silo_history=silo_history, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._post_status_panel_fail_open(current=current, repository=repository, pr_number=pr_number, identity=identity, _ports=_panel_publish_ports())
 _write_panel_delivery = _PANEL_PUBLISH._write_panel_delivery
 _panel_current_row = _PANEL_PUBLISH._panel_current_row
 def _persist_panel_delivery(path: str, receipt: dict[str, Any]) -> None:
@@ -678,16 +651,14 @@ def _panel_publish_ports() -> SimpleNamespace:
         runtime_values_from_environment=runtime_values_from_environment,
         render_status_panel=render_status_panel,
         _warn=_warn, _github_json=_github_json, _bounded_panel_request=_bounded_panel_request,
-        _patch_issue_comment=_patch_issue_comment, _parse_panel_history=_parse_panel_history,
+        _patch_issue_comment=_patch_issue_comment,
         _panel_warning=_panel_warning, _build_panel_delivery=_build_panel_delivery,
         _github_identity=_github_identity, _fetch_panel_comments=_fetch_panel_comments,
-        _find_panel_comments=_find_panel_comments, _fetch_terminal_history=_fetch_terminal_history,
-        _merge_panel_rows=_merge_panel_rows, _publish_panel_patch=_publish_panel_patch,
+        _find_panel_comments=_find_panel_comments, _publish_panel_patch=_publish_panel_patch,
         _delete_issue_comment=_delete_issue_comment, _panel_failure=_panel_failure,
         _post_status_panel_fail_open_with_budget=_post_status_panel_fail_open_with_budget,
         _write_panel_delivery=_write_panel_delivery, _terminal_row=_terminal_row,
-        _terminal_history_cache_path=_terminal_history_cache_path,
-        _read_terminal_history_cache=_read_terminal_history_cache, _panel_current_row=_panel_current_row,
+        _panel_current_row=_panel_current_row,
         _read_audit_file=_read_audit_file, validate_audit_identity=validate_audit_identity,
         _post_status_panel_fail_open=_post_status_panel_fail_open,
         _append_panel_diagnostic=_append_panel_diagnostic,
@@ -907,11 +878,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
             pr_number=identity.pr,
             current_run_id=identity.run_id,
         )
-        if args.terminal_path:
-            try:
-                _write_terminal_history_cache(args.terminal_path, silo_terminal_history)
-            except OSError as exc:
-                print(f"GATE-CONVERGENCE-HISTORY-CACHE-UNAVAILABLE reason={type(exc).__name__}")
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token and scope is not None and not (is_draft and args.primary_result == "skipped"):
         disposition_scan = _fetch_disposition_receipts(
