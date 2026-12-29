@@ -145,7 +145,6 @@ def test_main_keeps_aggregate_monkeypatch_ports_live(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: calls.append("fetch") or [])
     monkeypatch.setattr(AGG, "_post_issue_comment", lambda **kwargs: calls.append("post"))
     monkeypatch.setattr(AGG, "_github_identity", lambda token: {"id": 1, "login": "bot"})
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad())
     monkeypatch.setattr(AGG, "scrub_for_publish", lambda text, **kwargs: calls.append("scrub") or text)
     monkeypatch.setattr(AGG, "_write_panel_delivery", lambda path, receipt: calls.append("write"))
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
@@ -183,23 +182,18 @@ def test_main_uses_aggregate_post_status_and_delivery_write_patches(
     assert {"publish", "scrub", "write"} <= set(calls)
 
 
-def test_main_panel_update_uses_history_retry_and_duplicate_cleanup_ports(
+def test_main_panel_update_uses_retry_and_duplicate_cleanup_ports(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ):
     calls: list[str] = []
     argv = _publish_only_argv(tmp_path) + ["--panel-delivery-path", str(tmp_path / "receipt.json")]
-    cache_path = tmp_path / "history.json"
-    cache_path.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(AGG, "_terminal_row", lambda *args, **kwargs: {
         "run_id": 701, "run_attempt": 1, "gate_result": "pass",
         "classification": "accepted", "reason_code": "primary_pass",
         "head_sha": "a" * 40, "repository": "owner/repo",
     })
-    monkeypatch.setattr(AGG, "_terminal_history_cache_path", lambda path: calls.append("cache_path") or cache_path)
-    monkeypatch.setattr(AGG, "_read_terminal_history_cache", lambda path: calls.append("cache_read") or AGG.HistoryLoad())
     monkeypatch.setattr(AGG, "_read_audit_file", lambda *args, **kwargs: (None, None, None))
     monkeypatch.setattr(AGG, "_github_identity", lambda token: {"id": 1, "login": "bot"})
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: calls.append("history") or AGG.HistoryLoad())
     panel_comments = [
         {"id": 10, "created_at": "2026-01-01T00:00:00Z", "body": AGG.PANEL_MARKER, "user": {"id": 1, "login": "bot"}},
         {"id": 11, "created_at": "2026-01-02T00:00:00Z", "body": AGG.PANEL_MARKER, "user": {"id": 1, "login": "bot"}},
@@ -221,7 +215,8 @@ def test_main_panel_update_uses_history_retry_and_duplicate_cleanup_ports(
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
 
     assert AGG.main(argv) == 0
-    assert {"cache_path", "cache_read", "history", "fetch", "patch", "sleep", "delete", "write"} <= set(calls)
+    assert {"fetch", "patch", "sleep", "delete", "write"} <= set(calls)
+    assert calls.count("patch") == 2
 
 
 def test_isolated_aggregate_and_rendering_emit_identical_summary_and_panel_bytes(tmp_path: Path):
@@ -255,8 +250,8 @@ verdict = {"v": 1, "gate_result": "pass", "classification": "integration_error",
 expected += ("AGENT-GATE-VERDICT-V1 " + json.dumps(verdict, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 row = {"run_id": 701, "run_attempt": 1, "gate_result": "fail", "classification": "code_fail",
        "reason_code": "primary_findings", "head_sha": "a" * 40, "repository": "owner/repo"}
-panel_aggregate = agg.render_status_panel([row]).encode("utf-8")
-panel_rendering = rendering.render_status_panel([row]).encode("utf-8")
+panel_aggregate = agg.render_status_panel(row).encode("utf-8")
+panel_rendering = rendering.render_status_panel(row).encode("utf-8")
 identity = agg.Identity(repository_id=123, head_sha="a" * 40, run_id=701, run_attempt=1, pr=42)
 receipt = agg._build_panel_delivery(body="panel", repository="owner/repo", pr_number=42,
                                     identity=identity, delivery="created", reason_code="posted")

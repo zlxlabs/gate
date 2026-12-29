@@ -74,10 +74,10 @@ def _module_edges(filename: str) -> set[str]:
     return _all_module_dependencies(filename) & (CARD3 | PURE)
 
 
-def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch, tmp_path):
+def test_call_time_ports_reach_io_previous_context_and_main(monkeypatch, tmp_path):
     aggregate = _load_aggregate()
     assert aggregate._GATE_IO._github_json.__module__ == "gate_aggregate_io"
-    assert aggregate._TERMINAL_HISTORY._load_pr_convergence_history.__module__ == "gate_terminal_history"
+    assert aggregate._TERMINAL_HISTORY._terminal_row.__module__ == "gate_terminal_history"
     assert aggregate._PREVIOUS_CONTEXT.load_previous_round_findings.__module__ == "gate_previous_context"
     github_calls = []
     monkeypatch.setattr(
@@ -93,8 +93,8 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
         silo_calls.append((argv, timeout_s))
         target = Path(argv[argv.index("--dest") + 1])
         target.write_text(
-            '{"pr_number":7,"run_id":1,"run_attempt":1,"head_sha":"abc",'
-            '"primary_identity":{"repository_id":12,"pr":7,"head_sha":"abc","run_id":1,"run_attempt":1},"review":{"verdict":"pass","result":{"findings":[]}}}\n',
+            '{"pr_number":7,"run_id":1,"run_attempt":1,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",'
+            '"primary_identity":{"repository_id":12,"pr":7,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","run_id":1,"run_attempt":1},"review":{"verdict":"pass","result":{"findings":[]}}}\n',
             encoding="utf-8",
         )
         return subprocess.CompletedProcess(argv, 0, "", "")
@@ -104,7 +104,7 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
     loaded = aggregate.load_previous_round_findings(
         path=None, repository_id=12, pr_number=7, run_id=8, run_attempt=1,
     )
-    assert loaded["available"] is True and loaded["head_sha"] == "abc"
+    assert loaded["available"] is True and loaded["head_sha"] == "a" * 40
     assert silo_calls
     argv, timeout_s = silo_calls[0]
     assert argv[:3] == [
@@ -122,7 +122,7 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
     assert aggregate._fetch_silo_disposition_receipts(repository_id=12, pr_number=7) == aggregate.DispositionScan()
     assert object_calls and object_calls[0][0].startswith("d30/12/")
 
-    # Exercise both split terminal-history and receipt ports through the real CLI.
+    # Exercise the live receipt port through the real CLI.
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir()
     audit = {
@@ -135,13 +135,7 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
         "reusable_workflow_sha": "w" * 40, "result": {"findings": []},
     }
     (audit_dir / "audit.json").write_text(__import__("json").dumps(audit), encoding="utf-8")
-    history_calls = []
     receipt_calls = []
-    monkeypatch.setattr(
-        aggregate,
-        "_load_pr_convergence_history",
-        lambda **kwargs: (history_calls.append(kwargs) or ("available", (), aggregate.HistoryLoad())),
-    )
     monkeypatch.setattr(
         aggregate,
         "_fetch_disposition_receipts",
@@ -156,7 +150,6 @@ def test_call_time_ports_reach_io_history_previous_context_and_main(monkeypatch,
         "--pr-author-json", '"fixture"', "--audit-dir", str(audit_dir),
     ])
     assert result in (0, 1)
-    assert history_calls == [{"repository": "owner/repo", "repository_id": 12, "pr_number": 7, "current_run_id": 8}]
     assert receipt_calls == [{"token": "fixture-token", "repository": "owner/repo", "repository_id": 12, "pr_number": 7}]
 
 
@@ -164,12 +157,10 @@ def test_card3_modules_form_downward_acyclic_dag_and_pure_modules_do_not_import_
     names = PURE | CARD3
     all_dependencies = {name: _all_module_dependencies(name) for name in names}
     assert all_dependencies["gate_io.py"] == {"aggregate_models.py", "convergence.py"}
-    assert all_dependencies["terminal_history.py"] == {
-        "aggregate_models.py", "decision.py", "convergence.py", "gate_action.py", "gate_io.py",
-    }
+    assert all_dependencies["terminal_history.py"] == {"aggregate_models.py"}
     assert all_dependencies["previous_context.py"] == {
         "aggregate_models.py", "finding_relations.py", "convergence.py", "gate_io.py",
-        "terminal_history.py", "carry_findings.py", "neighbor_evidence.py", "decision.py",
+        "carry_findings.py", "neighbor_evidence.py", "decision.py",
     }
     edges = {name: _module_edges(name) for name in names}
     assert edges["aggregate_models.py"] == set()
@@ -177,11 +168,9 @@ def test_card3_modules_form_downward_acyclic_dag_and_pure_modules_do_not_import_
     assert edges["finding_relations.py"] == {"aggregate_models.py"}
     assert edges["decision.py"] == {"aggregate_models.py", "disposition_projection.py"}
     assert edges["gate_io.py"] == {"aggregate_models.py"}
-    assert edges["terminal_history.py"] == {
-        "aggregate_models.py", "decision.py", "gate_io.py",
-    }
+    assert edges["terminal_history.py"] == {"aggregate_models.py"}
     assert edges["previous_context.py"] == {
-        "aggregate_models.py", "finding_relations.py", "gate_io.py", "terminal_history.py", "decision.py",
+        "aggregate_models.py", "finding_relations.py", "gate_io.py", "decision.py",
     }
     for pure in PURE:
         assert not edges[pure] & CARD3, f"card-2 pure module imports a card-3 module: {pure}"
@@ -233,7 +222,7 @@ object_calls = []
 def silo_cli(argv, timeout_s):
     silo_calls.append(argv)
     target = Path(argv[argv.index("--dest") + 1])
-    target.write_text('{"pr_number":5,"run_id":1,"run_attempt":1,"head_sha":"abc","primary_identity":{"repository_id":12,"pr":5,"head_sha":"abc","run_id":1,"run_attempt":1},"review":{"verdict":"pass","result":{"findings":[]}}}\n', encoding="utf-8")
+    target.write_text('{"pr_number":5,"run_id":1,"run_attempt":1,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","primary_identity":{"repository_id":12,"pr":5,"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","run_id":1,"run_attempt":1},"review":{"verdict":"pass","result":{"findings":[]}}}\n', encoding="utf-8")
     return subprocess.CompletedProcess(argv, 0, "", "")
 aggregate._silo_configured = lambda: True
 aggregate._silo_cli = silo_cli
@@ -242,18 +231,15 @@ assert aggregate.main(["--render-previous-context", "--repository-id", "12", "--
 assert silo_calls and silo_calls[0][0] == "get"
 assert object_calls and object_calls[0].startswith("d30/12/")
 
-# The ordinary aggregate CLI invokes the patched history and receipt ports, without
-# reaching either GitHub or Silo after these stubs are installed.
+# The ordinary aggregate CLI invokes the patched receipt port.
 audit_dir = Path.cwd() / "audit"
 audit_dir.mkdir()
 audit = {"kind":"primary_review","schema_version":1,"repository_id":12,"head_sha":"a"*40,"run_id":8,"run_attempt":1,"pr":7,"verdict":"pass","reviewer":"fixture","base_sha":"b"*40,"diff_digest":"d"*64,"policy_version":"policy-v1","policy_digest":"p"*64,"tier":"personal","caller_sha":"c"*40,"reusable_workflow_sha":"w"*40,"result":{"findings":[]}}
 (audit_dir / "audit.json").write_text(json.dumps(audit), encoding="utf-8")
 os.environ["GITHUB_TOKEN"] = "fixture-token"
-history_calls, receipt_calls = [], []
-aggregate._load_pr_convergence_history = lambda **kwargs: (history_calls.append(kwargs) or ("available", (), aggregate.HistoryLoad()))
+receipt_calls = []
 aggregate._fetch_disposition_receipts = lambda **kwargs: (receipt_calls.append(kwargs) or aggregate.DispositionScan())
 aggregate.main(["--quality-result","success","--primary-result","success","--runner","self","--is-draft","false","--is-fork","false","--classify-review-expected","true","--review-expected","true","--repository-id","12","--repository","owner/repo","--head-sha","a"*40,"--run-id","8","--run-attempt","1","--pr-number","7","--pr-author-json",'"fixture"',"--audit-dir",str(audit_dir)])
-assert history_calls == [{"repository":"owner/repo","repository_id":12,"pr_number":7,"current_run_id":8}]
 assert receipt_calls == [{"token":"fixture-token","repository":"owner/repo","repository_id":12,"pr_number":7}]
 '''
     completed = subprocess.run(

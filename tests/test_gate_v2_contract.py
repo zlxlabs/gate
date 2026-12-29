@@ -1130,14 +1130,6 @@ def _prior_terminal_artifacts():
     ]
 
 
-# ── gate#105 A (PR #119 r1): short-circuited quality has no input BY DESIGN ──
-# With quality needs primary + `if: != 'failure'`, a primary failure skips
-# quality, so the review-ledger-input artifact legitimately does not exist and
-# needs.quality.outputs.ledger_input_upload is empty. The ledger job (if:
-# always()) must still write its row — the resolver makes the input optional
-# ONLY for this exact combination; every other missing-input case stays fatal.
-
-
 # ── primary job: draft/fork/hosted skip + fail-closed upload ─────────────────
 
 

@@ -1,29 +1,5 @@
 """Domain-specific Required Gate v2 contract tests."""
-from test_gate_v2_contract import ABANDONED_FIXTURE, GATE_AGGREGATOR_JOB_NAMES, ISSUE_101_RUN_STARTED_AT, PRIMARY_RESULT_EXPR, PRIMARY_RESULT_RAW_EXPR, REVIEW_EXPECTED_IF, _assert_ledger_scheduling_contract, _evaluate_ledger_if, _evaluate_primary_result_expr, _issue_101_attempt2_jobs, _jobs, _ledger_resolver_python, _load_workflow, _prior_terminal_artifacts, _run_ledger_resolver, _silo_prefix, _write_ledger_gh_stub, ast, json, os, pytest, subprocess, time
-
-@pytest.mark.parametrize("raw_result", ["", "abandoned", "weird_future_value"])
-def test_ledger_resolver_records_out_of_domain_primary_as_cancelled(tmp_path, raw_result):
-    artifacts = [
-        {"name": "review-ledger-input-v2-1", "expired": False, "id": 101},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-    ]
-    result, output = _run_ledger_resolver(
-        tmp_path,
-        artifacts=artifacts,
-        current=1,
-        review_expected="true",
-        extra_env={
-            "QUALITY_RESULT": "success",
-            "PRIMARY_RESULT": _evaluate_primary_result_expr(PRIMARY_RESULT_EXPR, raw_result),
-            "PRIMARY_RESULT_RAW": raw_result,
-        },
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode == 0, combined
-    assert "audit_artifact_id=" not in output  # audit channel moved to job outputs (design A.3)
-    assert f"input_artifact_id={_silo_prefix('review-ledger-input-v2-1')}" in output
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-1')}" in output
-    assert f"::warning::PRIMARY_RESULT normalized from {raw_result!r} to 'cancelled'" in combined
+from test_gate_v2_contract import ABANDONED_FIXTURE, REVIEW_EXPECTED_IF, _assert_ledger_scheduling_contract, _evaluate_ledger_if, _load_workflow, _run_ledger_resolver, _silo_prefix, json, os, pytest, subprocess
 
 def test_ledger_resolver_allows_quality_skipped_by_current_preflight(tmp_path):
     artifacts = [{"name": "gate-terminal-v1-1", "expired": False, "id": 201}]
@@ -260,291 +236,34 @@ def test_ledger_steps_emit_start_progress_markers():
         else:
             assert step["run"].splitlines()[0] == marker
 
-def test_ledger_resolver_is_strict_about_current_run_artifact_attempts():
+def test_terminal_reader_requires_output_only_when_review_expected(tmp_path):
     raw, _ = _load_workflow()
-    resolver = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Resolve v2 ledger artifacts")
+    reader = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("id") == "read-gate-terminal-for-ledger")
+    output, terminal = tmp_path / "output", tmp_path / "gate-terminal.json"
+    for expected in ("true", "false"):
+        env = {**os.environ, "REVIEW_EXPECTED": expected, "TERMINAL_B64": "",
+               "TERMINAL_PATH": str(terminal), "GITHUB_OUTPUT": str(output)}
+        proc = subprocess.run(["bash", "-c", reader["run"]], env=env, capture_output=True, text=True, timeout=10)
+        assert proc.returncode == int(expected == "true"), proc.stderr
+        assert ("Required gate terminal job output missing" in proc.stderr) is (expected == "true")
+        assert not output.exists() and not terminal.exists()
+
+
+def test_resolver_quality_input_identity_uses_current_attempt(tmp_path):
+    raw, _ = _load_workflow()
+    resolver = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("id") == "resolve-ledger-artifacts")
     assert resolver["if"] == "always()"
     assert resolver["env"]["CURRENT_ATTEMPT"] == "${{ github.run_attempt }}"
     assert resolver["env"]["REVIEW_EXPECTED"] == REVIEW_EXPECTED_IF
-    run = resolver["run"]
-    for marker in (
-        "$SILO_EXEC", "resolve", "--attempt",
-        "input_artifact_id", "terminal_artifact_id",
-        "terminal_source_attempt",
-    ):
-        assert marker in run
-    # audit no longer resolves from Silo (design A.3) — it arrives via the
-    # primary job output in the following step.
-    assert "audit_artifact_id" not in run
-    assert "AUDIT_RESOLVE" not in run
-    assert "exact_attempt" not in run
-    assert resolver["env"].get("AUDIT_PREFIX") is None
-    assert resolver["env"]["TERMINAL_PREFIX"] == (
-        "gate-terminal-v1-${{ github.repository_id }}-${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-"
-    )
-    assert resolver["env"]["REPOSITORY"] == "${{ github.repository }}"
-    assert resolver["env"]["RUN_ID"] == "${{ github.run_id }}"
-    assert "No matching required ledger input artifact found" in run
-    assert "No matching canonical primary audit artifact found" not in run
-    assert "No matching required gate terminal artifact found" in run
-    assert "Aggregator ran on this attempt but did not produce a terminal artifact" in run
-    assert "Cannot attribute missing current-attempt terminal: run_started_at is missing or unparseable" in run
-    assert "/attempts/" in run and "/jobs" in run
-    assert "run_started_at" in run
-
-@pytest.mark.parametrize(
-    ("target", "timeout_message"),
-    [
-        ("jobs", "Resolve v2 ledger artifacts 超时：current-attempt jobs API 调用超过 30 秒"),
-        ("meta", "Resolve v2 ledger artifacts 超时：current-attempt metadata API 调用超过 30 秒"),
-    ],
-)
-def test_ledger_resolver_times_out_for_each_current_attempt_api_call(
-    tmp_path, target, timeout_message,
-):
-    gh = _write_ledger_gh_stub(tmp_path, target=target, mode="hang")
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 101},
-    ]
-    started = time.perf_counter()
-    result, _output = _run_ledger_resolver(
-        tmp_path,
-        artifacts=artifacts,
-        current=2,
-        extra_env={
-            "PATH": f"{gh.parent}:{os.environ['PATH']}",
-            "REPOSITORY": "owner/repo",
-            "RUN_ID": "123",
-        },
-        process_timeout=45,
-    )
-    elapsed = time.perf_counter() - started
-
-    combined = result.stdout + result.stderr
-    assert result.returncode != 0
-    assert timeout_message in combined
-    assert "Jobs API call failed while attributing a missing current-attempt terminal" not in combined
-    assert 20 <= elapsed < 40, f"dedicated 30-second timeout took {elapsed:.1f}s"
-
-@pytest.mark.parametrize("target", ["jobs", "meta"])
-def test_ledger_resolver_keeps_nonzero_api_failure_distinct_from_timeout(tmp_path, target):
-    gh = _write_ledger_gh_stub(tmp_path, target=target, mode="fail")
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 101},
-    ]
-    result, _output = _run_ledger_resolver(
-        tmp_path,
-        artifacts=artifacts,
-        current=2,
-        extra_env={
-            "PATH": f"{gh.parent}:{os.environ['PATH']}",
-            "REPOSITORY": "owner/repo",
-            "RUN_ID": "123",
-        },
-        process_timeout=45,
+    assert "AUDIT_PREFIX" not in resolver["env"] and "TERMINAL_PREFIX" not in resolver["env"]
+    assert "$SILO_EXEC" not in resolver["run"] and "/attempts/" not in resolver["run"]
+    result, output = _run_ledger_resolver(tmp_path, artifacts=[], current=2, review_expected="true")
+    assert result.returncode == 0, result.stderr
+    assert output == (
+        f"input_artifact_id={_silo_prefix('review-ledger-input-v2-2')}\n"
+        "input_source_attempt=2\ninput_short_circuited=false\nreview_expected=true\n"
     )
 
-    combined = result.stdout + result.stderr
-    assert result.returncode != 0
-    assert "Jobs API call failed while attributing a missing current-attempt terminal" in combined
-    assert "超时" not in combined
-
-def test_ledger_resolver_refuses_stale_terminal_when_current_attempt_is_missing(tmp_path):
-    artifacts = [
-        {"name": "review-ledger-input-v2-1", "expired": False, "id": 101},
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "primary-audit-v2-2", "expired": False, "id": 302},
-    ]
-    result, _output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=2, review_expected="true",
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode != 0
-    assert "No matching required gate terminal artifact found" in combined
-    assert "identity mismatch" not in combined
-
-def test_ledger_resolver_falls_back_to_prior_terminal_when_current_attempt_is_missing(tmp_path):
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-    ]
-    result, output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=2,
-        jobs=_jobs("gate / ledger", "gate / quality"),
-        attempt={"run_started_at": ISSUE_101_RUN_STARTED_AT},
-    )
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-1')}" in output
-    assert "terminal_source_attempt=1" in output
-
-def test_ledger_resolver_selects_current_attempt_terminal_not_an_older_one(tmp_path):
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-        {"name": "gate-terminal-v1-2", "expired": False, "id": 202},
-    ]
-    result, output = _run_ledger_resolver(tmp_path, artifacts=artifacts, current=2)
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-2')}" in output
-    assert "terminal_source_attempt=2" in output
-
-def test_ledger_resolver_refuses_future_terminal_artifact(tmp_path):
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "primary-audit-v2-2", "expired": False, "id": 302},
-        {"name": "gate-terminal-v1-3", "expired": False, "id": 203},
-    ]
-    result, _output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=2, review_expected="true",
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode != 0
-    assert "No matching required gate terminal artifact found" in combined
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-3')}" not in _output
-
-def test_ledger_resolver_ignores_future_terminal_when_an_eligible_one_exists(tmp_path):
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-        {"name": "gate-terminal-v1-3", "expired": False, "id": 203},
-    ]
-    result, output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=2, jobs=_jobs("gate / ledger"),
-        attempt={"run_started_at": ISSUE_101_RUN_STARTED_AT},
-    )
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-1')}" in output
-    assert "terminal_source_attempt=1" in output
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-3')}" not in output
-
-@pytest.mark.parametrize("gate_job_name", (*GATE_AGGREGATOR_JOB_NAMES, "ci / gate"))
-def test_ledger_resolver_hard_fails_when_aggregator_ran_without_terminal(tmp_path, gate_job_name):
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-    ]
-    result, _output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=2,
-        jobs=_jobs(gate_job_name, "gate / ledger", started_at="2026-09-01T02:57:51Z"),
-        attempt={"run_started_at": ISSUE_101_RUN_STARTED_AT},
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode != 0
-    assert "Aggregator ran on this attempt but did not produce a terminal artifact" in combined
-    assert "No matching required gate terminal artifact found" not in combined
-
-def test_ledger_resolver_records_not_applicable_when_review_not_expected_without_terminal(tmp_path):
-    """gate#185: attempt 1 也没有终态时，豁免路径记「不适用」而不是硬失败。"""
-    artifacts = [
-        {"name": "review-ledger-input-v2-1", "expired": False, "id": 101},
-    ]
-    result, output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=1, review_expected="false",
-        extra_env={"QUALITY_RESULT": "success", "PRIMARY_RESULT": "skipped"},
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode == 0, combined
-    assert "本轮未评审/豁免，无终态产物" in result.stdout
-    assert "terminal_artifact_id=\n" in output
-    assert "terminal_source_attempt=\n" in output
-    assert "No matching required gate terminal artifact found" not in combined
-
-def test_ledger_resolver_python_keeps_terminal_required_tied_to_review_expected():
-    """YAML 抽出的 resolver AST：终态 parse_resolve 不得再写死 Constant True。"""
-    tree = ast.parse(_ledger_resolver_python())
-    required_name = None
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Name) and target.id == "terminal_required"
-            for target in node.targets
-        ):
-            compare = node.value
-            assert isinstance(compare, ast.Compare)
-            assert isinstance(compare.left, ast.Name) and compare.left.id == "expected_text"
-            assert isinstance(compare.comparators[0], ast.Constant)
-            assert compare.comparators[0].value == "true"
-            required_name = "terminal_required"
-            break
-    assert required_name == "terminal_required"
-    terminal_calls = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id == "parse_resolve"
-            and len(node.args) >= 3
-            and isinstance(node.args[1], ast.Constant)
-            and node.args[1].value == "No matching required gate terminal artifact found"
-        ):
-            terminal_calls.append(node)
-    assert len(terminal_calls) == 1
-    third = terminal_calls[0].args[2]
-    assert isinstance(third, ast.Name) and third.id == "terminal_required"
-
-def test_ledger_resolver_skips_jobs_listing_when_current_terminal_exists(tmp_path):
-    artifacts = [
-        {"name": "review-ledger-input-v2-2", "expired": False, "id": 102},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-        {"name": "gate-terminal-v1-2", "expired": False, "id": 202},
-    ]
-    missing = tmp_path / "jobs-missing.json"
-    result, output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=2, jobs_path=missing,
-    )
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-2')}" in output
-    assert "terminal_source_attempt=2" in output
-    poison = tmp_path / "jobs-poison.json"
-    poison.write_text("{not json", encoding="utf-8")
-    attempt_poison = tmp_path / "attempt-poison.json"
-    attempt_poison.write_text("{not json", encoding="utf-8")
-    result, output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=2, jobs_path=poison, attempt_path=attempt_poison,
-    )
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert "terminal_source_attempt=2" in output
-
-def test_ledger_resolver_falls_back_when_copied_aggregator_job_predates_attempt(tmp_path):
-    result, output = _run_ledger_resolver(
-        tmp_path, artifacts=_prior_terminal_artifacts(), current=2,
-        jobs=_issue_101_attempt2_jobs(),
-        attempt={"run_started_at": ISSUE_101_RUN_STARTED_AT},
-    )
-    assert result.returncode == 0, result.stderr + result.stdout
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-1')}" in output
-    assert "terminal_source_attempt=1" in output
-
-def test_ledger_resolver_hard_fails_when_aggregator_started_at_or_after_attempt(tmp_path):
-    jobs = _issue_101_attempt2_jobs()
-    jobs["jobs"][0]["started_at"] = "2026-09-01T02:57:51Z"
-    result, _output = _run_ledger_resolver(
-        tmp_path, artifacts=_prior_terminal_artifacts(), current=2,
-        jobs=jobs, attempt={"run_started_at": ISSUE_101_RUN_STARTED_AT},
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode != 0
-    assert "Aggregator ran on this attempt but did not produce a terminal artifact" in combined
-    assert "No matching required gate terminal artifact found" not in combined
-    assert "run_started_at is missing or unparseable" not in combined
-
-@pytest.mark.parametrize("attempt", [
-    {},
-    {"run_started_at": None},
-    {"run_started_at": "not-a-timestamp"},
-    {"run_started_at": "2026-09-01 02:57:51"},
-])
-def test_ledger_resolver_fail_louds_when_run_started_at_is_unusable(tmp_path, attempt):
-    result, _output = _run_ledger_resolver(
-        tmp_path, artifacts=_prior_terminal_artifacts(), current=2,
-        jobs=_issue_101_attempt2_jobs(), attempt=attempt,
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode != 0
-    assert "Cannot attribute missing current-attempt terminal: run_started_at is missing or unparseable" in combined
-    assert "No matching required gate terminal artifact found" not in combined
-    assert "Aggregator ran on this attempt but did not produce a terminal artifact" not in combined
 
 @pytest.mark.parametrize("upload_env,expected_token", [
     ({"QUALITY_LEDGER_INPUT_UPLOAD": "failure"}, "quality upload outcome: failure"),
@@ -690,18 +409,6 @@ def test_ledger_audit_read_still_fail_louds_for_reviewed_success_or_failure(tmp_
     combined = proc.stderr + proc.stdout
     assert proc.returncode != 0
     assert "refusing to ledger a reviewed run without its audit record" in combined
-
-def test_ledger_resolver_cancelled_primary_still_requires_terminal(tmp_path):
-    result, _output = _run_ledger_resolver(
-        tmp_path,
-        artifacts=[{"name": "review-ledger-input-v2-1", "expired": False, "id": 101}],
-        current=1,
-        review_expected="true",
-        extra_env={"QUALITY_RESULT": "success", "PRIMARY_RESULT": "cancelled"},
-    )
-    combined = result.stderr + result.stdout
-    assert result.returncode != 0
-    assert "No matching required gate terminal artifact found" in combined
 
 def test_ledger_resolver_quality_success_still_requires_input_on_cancelled_primary(tmp_path):
     result, _output = _run_ledger_resolver(
