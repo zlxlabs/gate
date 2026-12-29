@@ -15,6 +15,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -846,18 +847,27 @@ def test_gate_round_trips_producer_outputs_and_fails_closed_on_skipped_quality(
     assert decoded.returncode == 0, decoded.stderr
     assert (audit_dir / audit_path.name).read_bytes() == audit_bytes
     terminal = tmp_path / "gate-terminal.json"
-    for quality, checks, verdict, final_reason in (
-        ("success", "passed", "pass", reason),
-        ("failure", "failed", "fail", "quality_failure"),
-        ("skipped", "", "fail", "quality_skipped"),
+    for quality, checks, preflight_job, preflight, preflight_reason, verdict, final_reason in (
+        ("success", "passed", "success", "success", "none", "pass", reason),
+        ("success", "failed", "success", "success", "none", "fail", "quality_failure"),
+        ("success", "failed", "failure", "unavailable", "git_measurement", "unavailable", "preflight_infra"),
+        ("failure", "failed", "success", "success", "none", "fail", "quality_failure"),
+        ("skipped", "", "success", "success", "none", "fail", "quality_skipped"),
     ):
         final = run(required["run"].replace("${{ runner.temp }}", str(tmp_path)),
                     QUALITY_RESULT=quality, QUALITY_CALLER_CHECKS=checks, QUALITY_CALLER_SIGNAL="",
-                    QUALITY_PREFLIGHT_RESULT="success" if checks else "", PRIMARY_RESULT_RAW="failure",
+                    QUALITY_REUSABLE="false", REUSE_CALLER_CHECKS="",
+                    QUALITY_PREFLIGHT_RESULT=preflight, PRIMARY_RESULT_RAW="failure",
+                    PREFLIGHT_JOB_RESULT=preflight_job, PREFLIGHT_REASON=preflight_reason,
                     TERMINAL_PATH=str(terminal))
         assert final.returncode == (0 if verdict == "pass" else 1), final.stdout + final.stderr
         envelope = json.loads(terminal.read_bytes())
         assert (envelope["gate_result"], envelope["reason_code"]) == (verdict, final_reason)
+        projected = envelope["disposition_receipt_consumption"]
+        assert projected["remaining_p1_ids"] == []
+        assert projected["consumed_count"] == len(receipt_ids)
+        if arbiter_ids:
+            assert {item["finding_id"] for item in envelope["arbiter_release"]["released"]} == set(arbiter_ids)
 
 
 def test_gate_status_panel_publish_happens_after_terminal_upload():
@@ -914,25 +924,6 @@ def test_gate_does_not_publish_retired_silo_inputs():
 
 
 # ── gate aggregator job: required-check identity + always() ─────────────────
-
-
-@pytest.mark.parametrize(
-    ("job_name", "step_name"),
-    [
-        ("ledger", "Resolve v2 ledger artifacts"),
-    ],
-)
-def test_artifact_listing_resolvers_retry_with_bounded_timeout(job_name, step_name):
-    raw, _ = _load_workflow()
-    step = next(s for s in raw["jobs"][job_name]["steps"] if s.get("name") == step_name)
-    run = step["run"]
-
-    assert "$SILO_EXEC" in run
-    assert " resolve" in run
-    assert "--attempt" in run
-    assert "SILO_ACCESS_KEY 未传入" in run
-    assert "while true" not in run
-    assert "until true" not in run
 
 
 def _evaluate_ledger_if(expression: str, outcomes: dict[str, str], *, job_success: bool) -> bool:

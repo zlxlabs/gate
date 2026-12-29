@@ -1321,11 +1321,9 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path, later_
         server.shutdown()
         server.server_close()
 
-    assert all(
-        artifact_name.endswith(f"-{audit_source_attempt}")
-        and not artifact_name.endswith(f"-{current_attempt}")
-        for _, _, _, artifact_name, _ in archive_cases
-    )
+    assert all(artifact_name.endswith(f"-{audit_source_attempt}") for _, _, _, artifact_name, _ in archive_cases)
+    if later_attempt:
+        assert all(not artifact_name.endswith(f"-{current_attempt}") for _, _, _, artifact_name, _ in archive_cases)
 
 
 def test_skipped_gate_archives_terminal_without_fabricating_audit(tmp_path):
