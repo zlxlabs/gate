@@ -321,14 +321,14 @@ def test_publish_only_status_panel_renders_nonblocking_pass_findings(monkeypatch
     assert "以下意见不阻断合并。" in body
     assert "| minor | quality.note-a | src/a.py:4 | first \\| note |" in body
     assert "| minor | quality.note-b | src/b.py:9 | second note |" in body
-    assert body == AGG.render_status_panel([{**row, "primary_audit": audit}])
-    assert "PRIMARY-FINDINGS" not in AGG.render_status_panel([row])
+    assert body == AGG.render_status_panel({**row, "primary_audit": audit})
+    assert "PRIMARY-FINDINGS" not in AGG.render_status_panel(row)
 
 
 def test_status_panel_omits_primary_findings_when_pass_has_no_notes():
     row = _panel_row(1, 1, "pass")
     row["primary_audit"] = _valid_primary_record(verdict="pass", result={"findings": []})
-    body = AGG.render_status_panel([row])
+    body = AGG.render_status_panel(row)
     assert AGG.PRIMARY_FINDINGS_PANEL_MARKER not in body
     assert "当前状态：**pass**" in body
     assert "**可合并**" in body
@@ -372,7 +372,7 @@ def test_publish_only_status_panel_without_audit_keeps_existing_body(monkeypatch
     )
 
     assert "PRIMARY-FINDINGS" not in body
-    assert body == AGG.render_status_panel([row])
+    assert body == AGG.render_status_panel(row)
 
 @pytest.mark.parametrize(
     "findings,error",
@@ -387,25 +387,25 @@ def test_status_panel_malformed_primary_findings_fail_loud(findings, error):
     row["primary_audit"] = {"verdict": "fail", "result": {"findings": findings}}
 
     with pytest.raises(ValueError, match=error):
-        AGG.render_status_panel([row])
+        AGG.render_status_panel(row)
 
 def test_panel_bucket_mapping_exhaustively_covers_current_gate_result_domain():
     assert set(AGG.PANEL_BUCKET_BY_GATE_RESULT) == set(AGG.GATE_RESULT_DOMAIN)
 
 @pytest.mark.parametrize("gate_result", AGG.GATE_RESULT_DOMAIN)
 def test_status_panel_renders_every_gate_result_and_action_bucket(gate_result):
-    body = AGG.render_status_panel([_panel_row(1, 1, gate_result)])
+    body = AGG.render_status_panel(_panel_row(1, 1, gate_result))
     assert AGG.PANEL_MARKER in body
     assert f"当前状态：**{gate_result}**" in body
     assert AGG.PANEL_BUCKET_BY_GATE_RESULT[gate_result] in body
 
-def test_status_panel_is_pure_and_history_is_sorted_by_durable_run_identity():
-    rows = [_panel_row(3, 1, "pass"), _panel_row(2, 2, "fail"), _panel_row(2, 1, "skipped")]
-    original = [dict(row) for row in rows]
-    body = AGG.render_status_panel(rows)
-    assert rows == original
-    identities = re.findall(r"^\| \[(\d+)\]\([^)]+\) \| (\d+) \|", body, re.MULTILINE)
-    assert [(int(run), int(attempt)) for run, attempt in identities] == [(2, 1), (2, 2), (3, 1)]
+def test_status_panel_is_pure_and_identifies_only_the_current_run():
+    row = _panel_row(2, 3, "skipped")
+    original = dict(row)
+    body = AGG.render_status_panel(row)
+    assert row == original
+    assert body.count("/actions/runs/") == 1
+    assert "[Run 2](https://github.com/zlxlabs/gate/actions/runs/2) · Attempt 3" in body
     assert "主审未跑，绿≠过审" in body
 
 @pytest.mark.parametrize(
@@ -476,7 +476,7 @@ def test_budget_exhaustion_panel_action_is_rendered_from_primary_audit(audit, ex
     row["classification"] = "review_unavailable"
     row["reason_code"] = "primary_unavailable"
     row["primary_audit"] = audit
-    body = AGG.render_status_panel([row])
+    body = AGG.render_status_panel(row)
     assert f"当前状态：**unavailable** · **{expected}**" in body
     assert "0 个审查分片" not in body
 
@@ -486,7 +486,7 @@ def test_budget_exhaustion_panel_action_rejects_non_unavailable_verdict():
     row["classification"] = "review_unavailable"
     row["reason_code"] = "primary_unavailable"
     row["primary_audit"] = audit
-    body = AGG.render_status_panel([row])
+    body = AGG.render_status_panel(row)
     assert "当前状态：**unavailable** · **修基础设施**" in body
 
 def test_budget_exhaustion_action_keeps_terminal_decision_fields_unchanged():

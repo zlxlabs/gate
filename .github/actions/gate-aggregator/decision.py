@@ -298,22 +298,22 @@ def evaluate(
     notes: list[str] = []
     problems: list[str] = []
     synthetic: Optional[dict[str, Any]] = None
-    # A deterministic preflight block takes precedence over review and over
-    # any disposition receipt.  A failed job without a block is infrastructure.
+    # Keep the preflight verdict independent of the validated review evidence.
     preflight_result = (preflight_result or "").strip()
+    preflight_failure = None
     if preflight_job_result:
         if preflight_result == "blocked" and preflight_job_result in ("success", "failure"):
-            return Outcome(ok=False, problems=["preflight blocked"], classification="ci_failure", reason_code="preflight_failed", gate_result="fail")
-        if preflight_job_result != "success" or preflight_result != "success" or preflight_reason != "none":
-            return Outcome(ok=False, problems=["preflight unavailable or inconsistent"], classification="review_unavailable", reason_code="preflight_infra", gate_result="unavailable")
+            preflight_failure = Outcome(ok=False, problems=["preflight blocked"], classification="ci_failure", reason_code="preflight_failed", gate_result="fail")
+        elif preflight_job_result != "success" or preflight_result != "success" or preflight_reason != "none":
+            preflight_failure = Outcome(ok=False, problems=["preflight unavailable or inconsistent"], classification="review_unavailable", reason_code="preflight_infra", gate_result="unavailable")
     elif preflight_result == "blocked":
-        return Outcome(ok=False, problems=["PR size preflight blocked (PR exceeds the single-review budget) — split the PR and retry"], classification="ci_failure", reason_code="quality_failure", gate_result="fail")
+        preflight_failure = Outcome(ok=False, problems=["PR size preflight blocked (PR exceeds the single-review budget) — split the PR and retry"], classification="ci_failure", reason_code="quality_failure", gate_result="fail")
     elif preflight_result == "unavailable":
-        return Outcome(ok=False, problems=["PR size preflight was unavailable (git measurement failed) — treated as an infrastructure problem, not a size decision"], classification="review_unavailable", reason_code="quality_infra", gate_result="unavailable")
+        preflight_failure = Outcome(ok=False, problems=["PR size preflight was unavailable (git measurement failed) — treated as an infrastructure problem, not a size decision"], classification="review_unavailable", reason_code="quality_infra", gate_result="unavailable")
     if not isinstance(pr_author, str) or not pr_author:
-        return Outcome(ok=False, problems=["PR author missing or is not a non-empty string — fail-closed"], classification="review_unavailable", reason_code="primary_unavailable", gate_result="unavailable")
+        return preflight_failure or Outcome(ok=False, problems=["PR author missing or is not a non-empty string — fail-closed"], classification="review_unavailable", reason_code="primary_unavailable", gate_result="unavailable")
     if pr_author == "dependabot[bot]" and not (is_draft is True and primary_result == "skipped"):
-        return Outcome(ok=False, problems=["Dependabot PR author has no trusted primary review — fail-closed"], classification="review_unavailable", reason_code="primary_unavailable", gate_result="unavailable")
+        return preflight_failure or Outcome(ok=False, problems=["Dependabot PR author has no trusted primary review — fail-closed"], classification="review_unavailable", reason_code="primary_unavailable", gate_result="unavailable")
     invalid_inputs = []
     if runner not in RUNNER_DOMAIN:
         invalid_inputs.append(f"runner input {runner!r} is not a recognized value (expected one of {RUNNER_DOMAIN!r}) — fail-closed")
@@ -338,7 +338,9 @@ def evaluate(
     if preflight_result not in PREFLIGHT_RESULT_DOMAIN:
         invalid_inputs.append(f"preflight_result input {preflight_result!r} is not a recognized value — fail-closed")
     if invalid_inputs:
-        return Outcome(ok=False, problems=invalid_inputs)
+        return preflight_failure or Outcome(ok=False, problems=invalid_inputs)
+    if preflight_failure:
+        problems.extend(preflight_failure.problems)
 
     primary_classification = primary_reason = None
     audit_available = False
@@ -498,7 +500,25 @@ def evaluate(
         primary_classification == "code_fail" and findings_cleared
     )
 
-    if primary_result == "cancelled":
+    quality_failure = None
+    if caller_checks == "failed":
+        problems.append("quality business checks reported failure (caller_checks=failed) — a code problem")
+        quality_failure = ("ci_failure", "quality_failure")
+    elif caller_checks == "signal_terminated":
+        sig = (caller_signal or "").strip() or "unknown"
+        problems.append(f"quality tests were terminated by signal {sig} — infrastructure (host memory/eviction), not a code problem")
+        quality_failure = ("review_unavailable", "quality_infra")
+    elif quality_result == "failure":
+        evidence = caller_checks or "missing (the evidence record step never ran)"
+        problems.append(f"quality job failed but the business checks show no failure (caller_checks={evidence}) — treated as an infrastructure problem, not a code problem")
+        quality_failure = ("review_unavailable", "quality_infra")
+    elif not quality_succeeded and quality_result != "cancelled":
+        problems.append(f"quality job result is {quality_result!r} (required: success)")
+        quality_failure = ("ci_failure", "quality_skipped")
+
+    if preflight_failure:
+        classification, reason_code = preflight_failure.classification, preflight_failure.reason_code
+    elif primary_result == "cancelled":
         classification, reason_code = "review_unavailable", "primary_cancelled"
     elif quality_result == "cancelled" or arbiter_enforce_result == "cancelled":
         source = "quality" if quality_result == "cancelled" else "reply_arbiter_enforce"
@@ -509,20 +529,8 @@ def evaluate(
     elif quality_succeeded and preflight_result != "success" and would_pass_primary:
         problems.append("PR size preflight evidence was missing or non-terminal — treated as an infrastructure problem, not a size decision")
         classification, reason_code = "review_unavailable", "quality_infra"
-    elif caller_checks == "failed":
-        problems.append("quality business checks reported failure (caller_checks=failed) — a code problem")
-        classification, reason_code = "ci_failure", "quality_failure"
-    elif caller_checks == "signal_terminated":
-        sig = (caller_signal or "").strip() or "unknown"
-        problems.append(f"quality tests were terminated by signal {sig} — infrastructure (host memory/eviction), not a code problem")
-        classification, reason_code = "review_unavailable", "quality_infra"
-    elif quality_result == "failure":
-        evidence = caller_checks or "missing (the evidence record step never ran)"
-        problems.append(f"quality job failed but the business checks show no failure (caller_checks={evidence}) — treated as an infrastructure problem, not a code problem")
-        classification, reason_code = "review_unavailable", "quality_infra"
-    elif not quality_succeeded:
-        problems.append(f"quality job result is {quality_result!r} (required: success)")
-        classification, reason_code = "ci_failure", "quality_skipped"
+    elif quality_failure:
+        classification, reason_code = quality_failure
     elif remaining and disposition_scan_issues and primary_classification in ("code_pass", "code_fail"):
         problems.append("disposition receipt scan incomplete; unresolved blocking findings cannot be adjudicated")
         classification, reason_code = "review_unavailable", "disposition_scan_incomplete"

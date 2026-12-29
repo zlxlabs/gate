@@ -45,9 +45,9 @@ def test_failed_caller_checks_do_not_mask_unavailable_preflight():
 @pytest.mark.parametrize("primary_result,expected", [
     ("cancelled", ("review_unavailable", "primary_cancelled", "unavailable")),
     ("success", ("integration_error", "audit_missing", "unavailable")),
-    ("failure", ("code_fail", "primary_findings", "fail")),
+    ("failure", ("ci_failure", "quality_failure", "fail")),
 ], ids=["cancelled-review", "missing-audit", "blocking-findings"])
-def test_failed_caller_checks_do_not_mask_primary_failure(primary_result, expected):
+def test_caller_checks_rank_below_primary_unavailability_but_above_findings(primary_result, expected):
     audit = _valid_primary_record(verdict="fail") if primary_result == "failure" else None
     outcome = AGG.evaluate(**_base_kwargs(
         quality_result="success", caller_checks="failed", primary_result=primary_result, audit=audit,
@@ -118,19 +118,20 @@ def _resolved_primary(resolver):
     return audit, scope, {"arbiter_release": release}
 
 
+@pytest.mark.parametrize("preflight_job_result,reason,problem", [
+    ("", "quality_infra", _PREFLIGHT_UNAVAILABLE_PROBLEM),
+    ("failure", "preflight_infra", "preflight unavailable or inconsistent"),
+])
 @pytest.mark.parametrize("caller_checks", ["passed", "failed"])
 @pytest.mark.parametrize("resolver", ["disposition", "release"])
-def test_resolved_primary_stays_closed_when_preflight_unavailable(caller_checks, resolver):
-    """Clearing findings must not publish pass while size measurement failed.
-
-    Goes red if the terminal recheck is removed or limited to
-    caller_checks=failed: the passed cases then return ok=True and
-    gate_result=pass.
-    """
+def test_resolved_primary_stays_closed_when_preflight_unavailable(
+    caller_checks, resolver, preflight_job_result, reason, problem,
+):
+    """A complete finding release is evidence, not authorization to bypass preflight."""
     audit, scope, extra = _resolved_primary(resolver)
     outcome = AGG.evaluate(**_base_kwargs(
         quality_result="success", caller_checks=caller_checks, primary_result="failure",
-        preflight_result="unavailable",
+        preflight_result="unavailable", preflight_job_result=preflight_job_result,
         audit=audit, scope=scope, audit_digest=_DIGEST_A, repository="zlxlabs/gate",
         **extra,
     ))
@@ -138,9 +139,9 @@ def test_resolved_primary_stays_closed_when_preflight_unavailable(caller_checks,
     assert outcome.disposition_audit.remaining_p1_ids == ()
     assert outcome.ok is False
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
-        "review_unavailable", "quality_infra", "unavailable",
+        "review_unavailable", reason, "unavailable",
     )
-    assert outcome.problems.count(_PREFLIGHT_UNAVAILABLE_PROBLEM) == 1
+    assert outcome.problems.count(problem) == 1
     assert any("caller_checks=failed" in problem for problem in outcome.problems) is (
         caller_checks == "failed"
     )

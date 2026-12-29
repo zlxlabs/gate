@@ -179,7 +179,7 @@ def _base_kwargs(**overrides):
     kwargs.update(overrides)
     return kwargs
 
-def test_cancelled_arbiter_run_is_unavailable_and_not_eligible():
+def test_cancelled_arbiter_run_is_unavailable():
     audit = _valid_scoped_primary_record(verdict="pass")
     outcome = AGG.evaluate(
         **_base_kwargs(
@@ -193,15 +193,14 @@ def test_cancelled_arbiter_run_is_unavailable_and_not_eligible():
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
         "review_unavailable", "quality_cancelled", "unavailable",
     )
-    assert outcome.convergence_shadow["eligible_this_round"] is False
-
     terminal = AGG.build_terminal_envelope(
         repository="zlxlabs/gate", identity=IDENTITY, quality_result="success",
         primary_result="success", review_expected=True, is_draft=False, runner="self",
         outcome=outcome,
     )
     row = AGG._terminal_row(terminal, repository="zlxlabs/gate", repository_id=123, pr_number=42)
-    assert row["_eligible_primary_round"] is False
+    assert row["gate_result"] == "unavailable"
+    assert "convergence_shadow" not in terminal
 
 
 def test_quality_failure_fails_the_gate_even_when_primary_passes():
@@ -737,7 +736,6 @@ def _publish_only_panel_body(
     comments = []
     monkeypatch.setattr(AGG, "_github_identity", lambda token: owner)
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: [])
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG, "_post_issue_comment", lambda **kwargs: comments.append(kwargs["body"]))
     publish_args = _cli_args(
         audit_dir, summary_path, primary_result=primary_result,
@@ -762,7 +760,6 @@ def test_status_panel_sends_scrubbed_body(monkeypatch):
     monkeypatch.setenv("RUNNER_NAME", "runner-secret")
     monkeypatch.setattr(AGG, "_github_identity", lambda token: {"id": 99, "login": "workflow-bot"})
     monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: [])
-    monkeypatch.setattr(AGG, "_fetch_terminal_history", lambda **kwargs: AGG.HistoryLoad(rows=[]))
     monkeypatch.setattr(AGG, "render_status_panel", lambda *args, **kwargs: "runner-secret 10.0.0.1")
     monkeypatch.setattr(
         urllib.request, "urlopen",
@@ -837,9 +834,7 @@ from test_gate_aggregator_caller_checks import (
     _terminal_for,
     _canary_terminal_bytes,
     _canary_terminal_zip,
-    _primary_convergence_row,
-    _primary_convergence_history,
-    _run_pr_convergence_cli,
+    _run_terminal_cli,
     _install_dual_read,
     _real_convergence_history_silo_objects,
     _canary_receipt,

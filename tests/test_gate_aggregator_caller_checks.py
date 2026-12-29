@@ -156,26 +156,11 @@ def test_primary_verdict_is_transported_from_validated_audit_to_terminal_history
     assert row["primary_verdict"] == verdict
 
 @pytest.mark.parametrize("verdict", ["not-a-primary-verdict", "not_expected", "waived"])
-def test_invalid_primary_verdict_marks_terminal_history_incomplete(monkeypatch, verdict):
+def test_invalid_primary_verdict_rejects_terminal_panel_input(verdict):
     record = json.loads(_canary_terminal_bytes())
     record["primary_verdict"] = verdict
-    archive = io.BytesIO()
-    with zipfile.ZipFile(archive, "w") as bundle:
-        bundle.writestr("gate-terminal.json", json.dumps(record))
-    monkeypatch.setattr(AGG, "_download_terminal_zip", lambda **kwargs: archive.getvalue())
-    history = AGG.HistoryLoad()
-
-    AGG._consume_terminal_artifact(
-        history,
-        artifact={"name": "gate-terminal-v1-1327629472-test", "expired": False,
-                  "archive_download_url": "https://api.github.com/artifacts/1/zip"},
-        token="test-token", repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID,
-        pr_number=42,
-    )
-
-    assert history.rows == []
-    assert len(history.skipped_records) == 1
-    assert "primary_verdict" in history.incomplete_reasons[0]
+    with pytest.raises(ValueError, match="primary_verdict"):
+        AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42)
 
 def _panel_row(run_id, run_attempt, gate_result, *, head_sha=None):
     return {
@@ -351,34 +336,12 @@ def _canary_terminal_zip(gate_result="pass", **kwargs):
         bundle.writestr("gate-terminal.json", _canary_terminal_bytes(gate_result, **kwargs))
     return buf.getvalue()
 
-def _primary_convergence_row(
-    run_id, attempt, verdict, *, primary_result=None, skip_reason=None, audit_available=None,
-    head_sha=IDENTITY.head_sha,
-):
-    record = json.loads(_canary_terminal_bytes(
-        "fail" if verdict == "fail" or primary_result == "failure" else "pass",
-        run_id=run_id, run_attempt=attempt, head_sha=head_sha,
-    ))
-    record.update({"primary_result": primary_result or ("failure" if verdict == "fail" else "success"),
-                   "skip_reason": skip_reason, "audit": {"available": verdict is not None if audit_available is None else audit_available}})
-    if verdict is not None:
-        record["primary_verdict"] = verdict
-    return AGG._terminal_row(record, repository="zlxlabs/gate", repository_id=_CANARY_REPO_ID, pr_number=42)
-
-def _primary_convergence_history(target_run_ids, rows):
-    history = AGG.HistoryLoad(rows=rows)
-    history.target_run_ids = target_run_ids
-    return history
-
-def _run_pr_convergence_cli(tmp_path, monkeypatch, *, audit_verdict, primary_result, quality_result="success", caller_checks="", history=None):
+def _run_terminal_cli(tmp_path, monkeypatch, *, audit_verdict, primary_result, quality_result="success", caller_checks=""):
     audit_dir = tmp_path / "audit"
-    if audit_verdict is not None:
-        audit_dir.mkdir()
-        (audit_dir / "primary-review-audit.json").write_text(
-            json.dumps(_valid_scoped_primary_record(verdict=audit_verdict, result={"findings": []})), encoding="utf-8",
-        )
-        if history is not None:
-            monkeypatch.setattr(AGG, "_load_pr_convergence_history", lambda **kwargs: ("available", (), history))
+    audit_dir.mkdir()
+    (audit_dir / "primary-review-audit.json").write_text(
+        json.dumps(_valid_scoped_primary_record(verdict=audit_verdict, result={"findings": []})), encoding="utf-8",
+    )
     monkeypatch.setattr(AGG, "_fetch_disposition_receipts", lambda **kwargs: AGG.DispositionScan())
     monkeypatch.setattr(AGG, "load_previous_round_findings", lambda **kwargs: {"available": False, "detail": "fixture", "findings": []})
     summary_path = tmp_path / "summary.md"
@@ -494,7 +457,7 @@ def test_issue199_quality_failure_with_failing_primary_stays_fail():
     assert outcome.gate_result == "fail"
 
 def test_issue199_unavailable_panel_renders_infra_action():
-    body = AGG.render_status_panel([{
+    body = AGG.render_status_panel({
         "schema_version": AGG.PANEL_HISTORY_ROW_SCHEMA_VERSION,
         "repository": "zlxlabs/gate",
         "run_id": 1,
@@ -503,7 +466,7 @@ def test_issue199_unavailable_panel_renders_infra_action():
         "gate_result": "unavailable",
         "classification": "review_unavailable",
         "reason_code": "primary_cancelled",
-    }])
+    })
     assert "修基础设施" in body
     assert "要修代码" not in body
 
@@ -609,7 +572,7 @@ def test_quality_cancelled_ignores_caller_checks_evidence():
     assert (outcome.classification, outcome.reason_code, outcome.gate_result) == ("review_unavailable", "quality_cancelled", "unavailable")
 
 def test_quality_infra_panel_renders_infra_action():
-    body = AGG.render_status_panel([{
+    body = AGG.render_status_panel({
         "schema_version": AGG.PANEL_HISTORY_ROW_SCHEMA_VERSION,
         "repository": "zlxlabs/gate",
         "run_id": 1,
@@ -618,7 +581,7 @@ def test_quality_infra_panel_renders_infra_action():
         "gate_result": "unavailable",
         "classification": "review_unavailable",
         "reason_code": "quality_infra",
-    }])
+    })
     assert "修基础设施" in body
     assert "要修代码" not in body
 

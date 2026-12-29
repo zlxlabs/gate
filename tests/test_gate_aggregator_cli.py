@@ -12,10 +12,8 @@ from test_gate_aggregator import (
     _base_kwargs,
     _failing_scoped_audit,
     _false_positive_receipt,
-    _primary_convergence_history,
-    _primary_convergence_row,
     _resolved_line,
-    _run_pr_convergence_cli,
+    _run_terminal_cli,
     _scope_for,
     _valid_primary_record,
     _valid_scoped_primary_record,
@@ -309,70 +307,17 @@ def test_main_fail_primary_plus_matching_receipt_resolves_p1(monkeypatch, tmp_pa
     terminal = json.loads(summary_path.with_name("gate-terminal.json").read_text())
     assert terminal["gate_result"] == "pass"
     assert terminal["reason_code"] == "disposition_resolved"
-@pytest.mark.parametrize(
-    "run_501_head,run_504_head",
-    [("c" * 40, "b" * 40), (IDENTITY.head_sha, IDENTITY.head_sha)],
-    ids=["three-distinct-pr-heads", "same-pr-head"],
-)
-def test_cli_convergence_counts_latest_actual_attempt_per_run_and_known_skips(
-    monkeypatch, tmp_path, run_501_head, run_504_head,
-):
-    history = _primary_convergence_history((501, 502, 503, 504, IDENTITY.run_id), [
-        _primary_convergence_row(501, 1, "fail", head_sha=run_501_head),
-        _primary_convergence_row(501, 2, "unavailable", head_sha=run_501_head),
-        _primary_convergence_row(502, 1, "fail"), _primary_convergence_row(502, 2, "pass"),
-        _primary_convergence_row(503, 1, None, primary_result="skipped", skip_reason="draft"),
-        _primary_convergence_row(504, 1, "fail", head_sha=run_504_head),
-    ])
-    exit_code, terminal = _run_pr_convergence_cli(
-        tmp_path, monkeypatch, history=history, audit_verdict="fail", primary_result="failure",
-    )
-    assert exit_code == 1
-    assert terminal.get("convergence") == {"fail_count": 3, "reconsider": True}
-@pytest.mark.parametrize(
-    "history,audit_verdict,primary_result,expected",
-    [
-        (_primary_convergence_history((501, IDENTITY.run_id), [
-            _primary_convergence_row(501, 1, None, primary_result="failure", audit_available=True),
-        ]), "fail", "failure", {"fail_count": None, "reconsider": None}),
-        (_primary_convergence_history((501, 502, 503, IDENTITY.run_id), [
-            _primary_convergence_row(501, 1, "fail"), _primary_convergence_row(502, 1, "fail"),
-        ]), "fail", "failure", {"fail_count": None, "reconsider": True}),
-        (None, None, "failure", {"fail_count": None, "reconsider": None}),
-    ],
-    ids=["legacy-reviewed-verdict-missing-never-use-gate-result", "target-gap-three-failure-lower-bound", "current-reviewed-verdict-missing"],
-)
-def test_cli_convergence_keeps_unknown_history_and_verified_lower_bound(
-    history, audit_verdict, primary_result, expected, monkeypatch, tmp_path,
-):
-    exit_code, terminal = _run_pr_convergence_cli(
-        tmp_path, monkeypatch, history=history, audit_verdict=audit_verdict, primary_result=primary_result,
-    )
-    assert exit_code == 1
-    assert terminal.get("convergence") == expected
-def test_main_terminal_convergence_reads_target_run_gap_and_quality_fail_primary_pass(monkeypatch, tmp_path):
-    monkeypatch.setattr(AGG, "_silo_configured", lambda: True)
-    monkeypatch.setenv("GITHUB_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_pr_target_run_ids", lambda **kwargs: [700, IDENTITY.run_id])
-    monkeypatch.setattr(AGG, "_fetch_silo_terminal_history", lambda **kwargs: AGG.HistoryLoad())
-    monkeypatch.setattr(AGG, "_fetch_github_terminal_history", lambda **kwargs: AGG.HistoryLoad(
-        incomplete_reasons=[f"no terminal artifact matched run {run_id}" for run_id in (700, IDENTITY.run_id)],
-    ))
-    observed = []
-    load_history = AGG._load_pr_convergence_history
-    def record_loaded_history(**kwargs):
-        result = load_history(**kwargs)
-        observed.append(getattr(result[2], "target_run_ids", None))
-        return result
-    monkeypatch.setattr(AGG, "_load_pr_convergence_history", record_loaded_history)
 
-    exit_code, terminal = _run_pr_convergence_cli(
+
+def test_main_terminal_retains_primary_pass_when_quality_fails(monkeypatch, tmp_path):
+    exit_code, terminal = _run_terminal_cli(
         tmp_path, monkeypatch, audit_verdict="pass", primary_result="success",
         quality_result="failure", caller_checks="failed",
     )
     assert (exit_code, terminal["gate_result"], terminal["primary_verdict"]) == (1, "fail", "pass")
-    assert observed == [(700, IDENTITY.run_id)]
-    assert terminal.get("convergence") == {"fail_count": None, "reconsider": False}
+    assert terminal["reason_code"] == "quality_failure"
+    assert "convergence" not in terminal and "convergence_shadow" not in terminal
+
 def test_cli_evidence_reaches_the_verdict(tmp_path):
     # E2E-Assertion 的消费侧一半：--caller-checks/--preflight-result 经 CLI
     # 到达判据（生产侧一半由契约测试锁 YAML→env→argv 接线）。
@@ -442,7 +387,7 @@ urllib.request.urlopen = urlopen
     else:
         assert "scan_complete" not in consumption
     if reason == "disposition_scan_incomplete":
-        assert terminal["convergence_shadow"]["eligible_this_round"] is False
+        assert terminal["primary_verdict"] == "fail"
         assert consumption["remaining_p1_ids"] == [receipt.finding_id]
         assert "Disposition receipts consumed:" not in summary.read_text()
     if case == "download-failed":

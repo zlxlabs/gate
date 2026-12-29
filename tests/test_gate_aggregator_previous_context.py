@@ -69,9 +69,9 @@ def test_opposite_same_location_requirement_is_conflict_and_not_pass(tmp_path):
     assert relation["counts"]["conflict"] == 1
     assert relation["items"][0]["relation_to_previous"] == "conflict"
     assert relation["items"][0]["previous_finding_id"] == "round-a"
-    body = AGG.render_status_panel([AGG._terminal_row(
+    body = AGG.render_status_panel(AGG._terminal_row(
         terminal, repository="zlxlabs/gate", repository_id=123, pr_number=42,
-    )])
+    ))
     assert "manual_required" in body and "round-a" in body
     same = dict(previous_finding, id="other", acceptance=current["acceptance"], issue=current["issue"])
     assert AGG.relate_findings([current], [same])[0]["relation_to_previous"] == "new"
@@ -653,7 +653,7 @@ def test_render_previous_context_keeps_missing_prior_head_unknown(tmp_path, monk
     assert "head_sha" in loaded
     assert loaded["head_sha"] is None
     assert loaded["available"] is False
-    assert loaded["detail"] == "silo-ledger-latest-unreviewed"
+    assert loaded["detail"] == "silo-ledger-latest-unreadable"
     assert loaded["findings"] == []
 
 def test_render_previous_context_drops_invalid_dispositions_and_reports_count(tmp_path, monkeypatch, capsys):

@@ -13,6 +13,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
+import re
 from unittest.mock import patch
 
 import pytest
@@ -166,7 +167,17 @@ def _golden_terminal(audit, consumed):
         primary_result="failure", review_expected=True, is_draft=False,
         runner="self", outcome=outcome,
     )
-    return json.dumps(terminal, ensure_ascii=False, indent=2) + "\n"
+    return (json.dumps(terminal, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def _current_golden_bytes():
+    # Remove only the retired top-level block; keep every other fixture byte.
+    expected, removed = re.subn(
+        rb',\n  "convergence_shadow": \{\n(?:    [^\n]+\n)+  \}(?=\n\}\n\Z)',
+        b"", GOLDEN.read_bytes(),
+    )
+    assert removed == 1
+    return expected
 
 
 @pytest.mark.parametrize("tier", ("personal", "internal", "saas"))
@@ -246,7 +257,7 @@ def test_switch_off_terminal_matches_the_pre_change_golden_byte_for_byte():
     ):
         consumed = _release(audit, record, switch=switch) if record is not None else None
         assert consumed is None
-        assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+        assert _golden_terminal(audit, consumed) == _current_golden_bytes()
 
 
 # Top-level turn_failure of arbiter-audit/v1, transcribed from the real review-arbiter
@@ -267,7 +278,7 @@ def test_top_level_turn_failure_releases_nothing_even_beside_a_qualified_overtur
     assert AGG._RELEASE._audit_unavailable(record) == "arbiter_turn_failure"
     consumed = _release(audit, record)
     assert consumed is None
-    assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+    assert _golden_terminal(audit, consumed) == _current_golden_bytes()
 
 
 def test_qualified_overturn_releases_one_must_respond_and_flips_green():
@@ -686,7 +697,7 @@ def test_malformed_payload_is_a_reject_not_a_crash(label):
         identity=IDENTITY, repository=REPO, audit_source_attempt=1,
     )
     assert consumed is None
-    assert _golden_terminal(audit, consumed) == GOLDEN.read_text(encoding="utf-8")
+    assert _golden_terminal(audit, consumed) == _current_golden_bytes()
 
 
 def test_high_ratio_payload_over_the_cap_is_a_reject_not_a_release():
