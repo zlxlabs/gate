@@ -1115,9 +1115,14 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path, later_
     assert read_terminal["if"] == "always()"
     assert archive_ledger["if"] == "always() && steps.build-review-ledger.outcome == 'success'"
     assert archive_audit["if"] == "always() && needs.primary.outputs.audit_key != ''"
-    assert archive_terminal["if"] == "always() && steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name != ''"
+    assert archive_terminal["if"] == (
+        "always() && (steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name != '' "
+        "|| needs.gate.outputs.terminal_key != '')"
+    )
     assert archive_audit["env"]["ARTIFACT_NAME"] == "${{ needs.primary.outputs.audit_key }}"
-    assert archive_terminal["env"]["ARTIFACT_NAME"] == "${{ steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name }}"
+    assert archive_terminal["env"]["ARTIFACT_NAME"] == (
+        "${{ steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name || needs.gate.outputs.terminal_key }}"
+    )
     # bookkeeping (design A.4): failures degrade to deferred rows
     assert archive_audit["continue-on-error"] is True
     assert archive_terminal["continue-on-error"] is True
@@ -1182,9 +1187,11 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path, later_
     encoded_path = tmp_path / "gate-output"
     subprocess.run(["bash", "-c", encode_terminal["run"]], check=True, capture_output=True, timeout=10, env={
         "PATH": os.environ["PATH"], "TERMINAL_PATH": str(gate_terminal_path), "GITHUB_OUTPUT": str(encoded_path),
+        "TERMINAL_KEY": terminal_name,
     })
-    key, payload = encoded_path.read_text().rstrip("\n").split("=", 1)
-    assert key == "terminal_json_gz_b64"
+    outputs = dict(line.split("=", 1) for line in encoded_path.read_text().splitlines())
+    assert outputs["terminal_key"] == terminal_name
+    payload = outputs["terminal_json_gz_b64"]
     decoded_path = tmp_path / "ledger-output"
     subprocess.run(["bash", "-c", read_terminal["run"]], check=True, capture_output=True, timeout=10, env={
         "PATH": os.environ["PATH"], "TERMINAL_B64": payload, "REVIEW_EXPECTED": "true",
@@ -1278,6 +1285,7 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path, later_
             assert "reason=readback_mismatch" in mismatched_get.stdout
 
             server.corrupt_get = False
+            request_count = len(server.received)
             missing_source = _run_gate_silo_step(
                 step,
                 tmp_path=tmp_path,
@@ -1287,15 +1295,12 @@ def test_gate_workflow_archives_audit_and_terminal_source_bytes(tmp_path, later_
                 source_env_name=source_env_name,
                 source_path=tmp_path / f"missing-{source_env_name}.json",
             )
-            assert missing_source.returncode != 0
-            assert f"GATE-ARCHIVE-DEFERRED kind={deferred_kind} " in missing_source.stdout
-            # audit archive checks its own source file; terminal archive relies
-            # on silo_store's fail-loud put (producer precheck -> source_file_missing)
-            if source_env_name == "AUDIT_PATH":
-                assert "reason=source_file_missing" in missing_source.stdout
-            else:
-                assert "reason=source_file_missing" in missing_source.stdout
-                assert "put source is not a file" in missing_source.stderr
+            assert missing_source.returncode == 1
+            assert (
+                f"::warning::GATE-ARCHIVE-DEFERRED kind={deferred_kind} "
+                f"key=archive/{audit['repository_id']}/{artifact_name}/{source_path.name} reason=source_file_missing"
+            ) in missing_source.stdout.splitlines()
+            assert len(server.received) == request_count
 
         server.get_status = 403
         failed_audit_archive = _run_gate_silo_step(

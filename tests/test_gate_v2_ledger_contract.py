@@ -418,8 +418,10 @@ def test_terminal_consumer_rejects_wrong_identity_and_attempt(tmp_path, patch, d
     output = tmp_path / "gate-output"
     subprocess.run(["bash", "-c", encoder["run"]], check=True, timeout=10, env={
         "PATH": os.environ["PATH"], "TERMINAL_PATH": str(source), "GITHUB_OUTPUT": str(output),
+        "TERMINAL_KEY": f"gate-terminal-v1-1-{'a' * 40}-3-1",
     })
-    payload = output.read_text().rstrip("\n").split("=", 1)[1]
+    encoded = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    payload = encoded["terminal_json_gz_b64"]
     target = tmp_path / "ledger-terminal.json"
     ledger_output = tmp_path / "ledger-output"
     result = subprocess.run(["bash", "-c", reader["run"]], capture_output=True, text=True, timeout=10, env={
@@ -431,18 +433,53 @@ def test_terminal_consumer_rejects_wrong_identity_and_attempt(tmp_path, patch, d
     assert not target.exists() and not ledger_output.exists()
 
 
-def test_terminal_encoder_does_not_emit_oversized_output(tmp_path):
-    steps = _load_workflow()[0]["jobs"]["gate"]["steps"]
-    encoder = next(s for s in steps if s.get("id") == "encode-gate-terminal")
+@pytest.mark.parametrize("state,error", [
+    ("oversized", "exceeds the single environment variable budget"),
+    ("missing", "gate terminal missing or empty"),
+    ("empty", "gate terminal missing or empty"),
+])
+def test_terminal_encode_failure_keeps_the_key_for_deferred_archive(tmp_path, state, error):
+    jobs = _load_workflow()[0]["jobs"]
+    gate = jobs["gate"]
+    encoder = next(s for s in gate["steps"] if s.get("id") == "encode-gate-terminal")
+    assert gate["outputs"]["terminal_key"] == "${{ steps.encode-gate-terminal.outputs.terminal_key }}"
+    terminal_key = encoder["env"]["TERMINAL_KEY"]
+    for context, value in {
+        "github.repository_id": "1", "github.event.pull_request.head.sha": "a" * 40,
+        "github.run_id": "3", "github.run_attempt": "2",
+    }.items():
+        terminal_key = terminal_key.replace("${{ " + context + " }}", value)
+    assert terminal_key == f"gate-terminal-v1-1-{'a' * 40}-3-2"
     source = tmp_path / "gate-terminal.json"
-    source.write_text(json.dumps({"evidence": random.Random(634).randbytes(150_000).hex()}))
+    if state == "oversized":
+        source.write_text(json.dumps({"evidence": random.Random(634).randbytes(150_000).hex()}))
+    elif state == "empty":
+        source.touch()
     output = tmp_path / "output"
     result = subprocess.run(["bash", "-c", encoder["run"]], capture_output=True, text=True, timeout=10, env={
         "PATH": os.environ["PATH"], "TERMINAL_PATH": str(source), "GITHUB_OUTPUT": str(output),
+        "TERMINAL_KEY": terminal_key,
     })
-    assert result.returncode != 0
-    assert "exceeds the single environment variable budget" in result.stderr
-    assert not output.exists()
+    assert result.returncode != 0 and error in result.stderr
+    emitted = dict(line.split("=", 1) for line in output.read_text().splitlines())
+    assert emitted == {"terminal_key": terminal_key}
+
+    archive = next(s for s in jobs["ledger"]["steps"] if s.get("name") == "Archive gate terminal envelope permanently")
+    decoded_name = "steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name"
+    published_key = "needs.gate.outputs.terminal_key"
+    assert archive["if"] == f"always() && ({decoded_name} != '' || {published_key} != '')"
+    assert archive["env"]["ARTIFACT_NAME"] == f"${{{{ {decoded_name} || {published_key} }}}}"
+    assert archive["continue-on-error"] is True
+    # There is no payload to decode. Pass the only available key to the real archive step.
+    archive_result = subprocess.run(["bash", "-c", archive["run"]], capture_output=True, text=True, timeout=10, env={
+        "PATH": os.environ["PATH"], "TERMINAL_PATH": str(tmp_path / "ledger" / "gate-terminal.json"),
+        "REPO_ID": "1", "ARTIFACT_NAME": emitted["terminal_key"],
+    })
+    assert archive_result.returncode == 1, archive_result.stderr
+    assert (
+        f"::warning::GATE-ARCHIVE-DEFERRED kind=gate-terminal-archive "
+        f"key=archive/1/{terminal_key}/gate-terminal.json reason=source_file_missing"
+    ) in archive_result.stdout.splitlines()
 
 
 def test_ledger_resolver_quality_success_still_requires_input_on_cancelled_primary(tmp_path):
