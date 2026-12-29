@@ -114,6 +114,8 @@ def test_verified_reuse_writes_current_ledger_bytes(ledger_replay, tmp_path, pri
 
     gate_steps = {step.get("id"): step for step in jobs["gate"]["steps"]}
     (tmp_path / "_gate-aggregator-src").symlink_to(ROOT, target_is_directory=True)
+    # No token: receipts still come from Silo alone, and this PR has none.
+    server.body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
     aggregated = _bash(gate_steps["aggregate-required-verdict"], env | {
         "GITHUB_STEP_SUMMARY": str(tmp_path / "gate-summary.md"),
     }, values | {
@@ -153,7 +155,9 @@ def test_verified_reuse_writes_current_ledger_bytes(ledger_replay, tmp_path, pri
     assert received.returncode == 0, received.stderr
     assert (tmp_path / "gate-terminal/gate-terminal.json").read_bytes() == terminal_bytes
     assert read_output.read_text() == f"terminal_artifact_name=gate-terminal-v1-{REPO_ID}-{HEAD}-{RUN}-{ATTEMPT}\n"
-    assert server.received == []
+    assert [(item["method"], item["path"].split("?")[0], item["path"].split("prefix=")[1]) for item in server.received] == [
+        ("GET", "/ci-artifacts/", f"d30%2F{REPO_ID}%2Fgate-disposition-receipt-v3-"),
+    ]
 
     build = steps["build-review-ledger"]
     assert _evaluate_ledger_if(build["if"], {

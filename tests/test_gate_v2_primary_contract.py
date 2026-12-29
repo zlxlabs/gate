@@ -421,7 +421,11 @@ def test_gate_job_enables_the_sticky_status_panel_without_a_per_run_switch():
     assert "--pr-comment" not in publish_step["run"]
     script = AGGREGATOR_SCRIPT.read_text(encoding="utf-8")
     assert '"--pr-comment"' not in script
-    assert 'os.environ.get("GITHUB_TOKEN")' in script
+    # The panel publisher reads the token itself; no per-run switch is involved.
+    # (The aggregator no longer reads it: the GitHub receipt scan it served is retired.)
+    assert 'os.environ.get("GITHUB_TOKEN")' not in script
+    panel_publisher = AGGREGATOR_SCRIPT.with_name("panel_publish.py").read_text(encoding="utf-8")
+    assert 'os.environ.get("GITHUB_TOKEN")' in panel_publisher
 def test_gate_job_records_local_panel_delivery_diagnostic_and_warns_if_terminal_upload_fails():
     raw, _ = _load_workflow()
     gate_steps = raw["jobs"]["gate"]["steps"]
