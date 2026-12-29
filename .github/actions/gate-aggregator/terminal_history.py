@@ -9,7 +9,7 @@ import tempfile
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from gate_aggregate_models import (
     GATE_RESULT_DOMAIN, HistoryLoad, Identity,
@@ -302,7 +302,10 @@ def _same_repo_pr_numbers(run: dict[str, Any], repo_id: int | None) -> frozenset
     return frozenset(numbers)
 
 
-def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_run_id: int | None, _ports: Any = None) -> Optional[list[int]]:
+def _pr_target_run_ids(
+    *, token: str, repository: str, pr_number: int, current_run_id: int | None, _ports: Any = None,
+    run_attempts: Optional[dict[int, int]] = None,
+) -> Optional[list[int]]:
     """Use the current run in the bounded PR-branch listing to identify its
     caller workflow. Only runs of that workflow can be terminal producers.
 
@@ -311,6 +314,10 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_r
     (total_count, or a full page when total_count is absent), or the list
     exceeds MAX_TARGETED_HISTORY_RUNS. INV-A4: a history that cannot be fully
     listed must degrade to history_unavailable, never to a smaller count.
+    `run_attempts` (optional out-map) receives the latest attempt number of
+    every listed run of the caller workflow, so the history loader can require
+    a Silo terminal for each earlier attempt without a second request.
+
     `event=pull_request` matches the only trigger the Required Gate caller
     template declares (terminal records exist for pull_request runs only) and
     keeps unrelated branch runs from triggering the truncation path.
@@ -340,6 +347,7 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_r
     repo_id = _repo_id(base.get("repo")) if isinstance(base, dict) else None
     workflow_by_run: dict[int, int] = {}
     owners_by_run: dict[int, set[frozenset[int] | None]] = {}
+    attempts_by_run: dict[int, int] = {}
     for run in workflow_runs:
         if not isinstance(run, dict) or not _is_strict_int(run.get("id")) or run["id"] <= 0:
             raise ValueError("Actions run has an invalid id")
@@ -348,6 +356,11 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_r
             raise ValueError("Actions run has an invalid workflow_id")
         if workflow_by_run.setdefault(run["id"], workflow_id) != workflow_id:
             raise ValueError("Actions run has conflicting workflow identities")
+        run_attempt = run.get("run_attempt", 1)
+        if not _is_strict_int(run_attempt) or run_attempt <= 0:
+            raise ValueError("Actions run has an invalid run_attempt")
+        if attempts_by_run.setdefault(run["id"], run_attempt) != run_attempt:
+            raise ValueError("Actions run has conflicting run_attempt values")
         owners_by_run.setdefault(run["id"], set()).add(_same_repo_pr_numbers(run, repo_id))
     caller_id = workflow_by_run.get(current_run_id)
     if caller_id is None:
@@ -355,6 +368,8 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_r
     unique_run_ids = [run_id for run_id, workflow_id in workflow_by_run.items() if workflow_id == caller_id]
     if len(unique_run_ids) > MAX_TARGETED_HISTORY_RUNS:
         return None
+    if run_attempts is not None:
+        run_attempts.update({run_id: attempts_by_run[run_id] for run_id in unique_run_ids})
     # Apply the existing cap before removing non-producers. Duplicate list
     # entries must agree on ownership; unknown ownership is not a vote to drop.
     return [
@@ -364,7 +379,9 @@ def _pr_target_run_ids(*, token: str, repository: str, pr_number: int, current_r
     ]
 
 
-def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports: Any) -> bool:
+def _gate_skipped_for_draft(
+    *, token: str, repository: str, run_id: int, _ports: Any, attempts: Optional[Iterable[int]] = None,
+) -> bool:
     url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
     run = _ports._github_json(token=token, url=url)
     if (
@@ -373,9 +390,12 @@ def _gate_skipped_for_draft(*, token: str, repository: str, run_id: int, _ports:
         or not _is_strict_int(run.get("run_attempt")) or run["run_attempt"] <= 0
     ):
         return False
+    # Every attempt the run metadata reports must be proven, plus any earlier
+    # attempt the caller already knows is missing from Silo.
+    required = set(range(1, run["run_attempt"] + 1)) | set(attempts or ())
     return all(
         _attempt_skipped_for_draft(token=token, run_url=url, run_id=run_id, attempt=attempt, _ports=_ports)
-        for attempt in range(1, run["run_attempt"] + 1)
+        for attempt in sorted(required)
     )
 
 
@@ -445,11 +465,13 @@ def _load_pr_convergence_history(
         history.incomplete_reasons.append(f"invalid history budget configuration: {exc}")
         return "history_unavailable", (), history
     budget_context = _ACTIVE_PUBLISH_BUDGET.set(budget)
+    run_attempts: dict[int, int] = {}
     try:
         budget.begin("HISTORY_RECONSTRUCTION")
         try:
             target_run_ids = _ports._pr_target_run_ids(
                 token=token, repository=repository, pr_number=pr_number, current_run_id=current_run_id,
+                run_attempts=run_attempts,
             )
         except _PublishBudgetExhausted:
             raise
@@ -480,17 +502,19 @@ def _load_pr_convergence_history(
         if history.incomplete_reasons:
             print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=incomplete_terminal_history")
             return "history_unavailable", (), history
-        silo_run_ids = {row["run_id"] for row in history.rows}
         non_producers: set[int] = set()
         try:
             for run_id in target_run_ids:
+                silo_attempts = {row["run_attempt"] for row in history.rows if row["run_id"] == run_id}
                 if run_id == current_run_id:
                     # Only the live attempt is exempt from terminal publication.
-                    if current_run_attempt is None or current_run_attempt <= 1:
+                    # The run listing reports the latest attempt, so a rerun is
+                    # recognised even when the caller did not pass its number.
+                    live_attempt = max(current_run_attempt or 0, run_attempts.get(run_id, 1))
+                    if live_attempt <= 1:
                         continue
-                    silo_attempts = {row["run_attempt"] for row in history.rows if row["run_id"] == run_id}
                     run_url = f"https://api.github.com/repos/{repository}/actions/runs/{run_id}"
-                    for attempt in range(1, current_run_attempt):
+                    for attempt in range(1, live_attempt):
                         if attempt in silo_attempts or _attempt_skipped_for_draft(
                             token=token, run_url=run_url, run_id=run_id, attempt=attempt, _ports=_ports,
                         ):
@@ -499,13 +523,22 @@ def _load_pr_convergence_history(
                         history.incomplete_reasons.append(f"Silo terminal missing for run {run_id} attempt {attempt}")
                         return "history_unavailable", (), history
                     continue
-                if run_id in silo_run_ids:
+                # A finished run owes a terminal for every attempt it ran; one
+                # Silo row must not hide a missing earlier attempt. Only a run
+                # without any Silo row can be a non-producer.
+                missing = [
+                    attempt for attempt in range(1, run_attempts.get(run_id, 1) + 1) if attempt not in silo_attempts
+                ]
+                if not missing:
                     continue
-                if not _gate_skipped_for_draft(token=token, repository=repository, run_id=run_id, _ports=_ports):
+                if not _gate_skipped_for_draft(
+                    token=token, repository=repository, run_id=run_id, _ports=_ports, attempts=missing,
+                ):
                     print("GATE-CONVERGENCE-HISTORY-UNAVAILABLE reason=missing_silo_terminal")
-                    history.incomplete_reasons.append(f"Silo terminal missing for run {run_id}")
+                    history.incomplete_reasons.append(f"Silo terminal missing for run {run_id} attempt {missing[0]}")
                     return "history_unavailable", (), history
-                non_producers.add(run_id)
+                if not silo_attempts:
+                    non_producers.add(run_id)
         except _PublishBudgetExhausted:
             raise
         except Exception as exc:
