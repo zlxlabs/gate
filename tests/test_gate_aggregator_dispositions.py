@@ -708,7 +708,7 @@ def test_mixed_legacy_and_new_terminal_history_prefers_explicit_eligibility(monk
     )
     assert (status, run_ids) == ("available", (35424466527, 35423752741))
 
-def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_reuses_cache(monkeypatch, tmp_path):
+def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_does_not_reload(monkeypatch, tmp_path):
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir()
     audit = _valid_scoped_primary_record()
@@ -741,27 +741,16 @@ def test_one_gate_run_lists_terminal_silo_prefix_once_and_panel_reuses_cache(mon
 
     monkeypatch.setattr(AGG, "_silo_cli", fake_silo_cli)
     assert AGG.main(_cli_args(audit_dir, summary_path, terminal_path=str(terminal_path))) == 0
-    cache_path = AGG._terminal_history_cache_path(terminal_path)
-    cache_bytes = cache_path.read_bytes()
-    assert cache_bytes.endswith(b"\n")
-    assert json.loads(cache_bytes) == {
-        "schema_version": AGG.TERMINAL_HISTORY_CACHE_SCHEMA_VERSION,
-        "rows": [],
-        "skipped_records": [],
-        "incomplete_reasons": [],
-    }
+    assert not terminal_path.with_name(terminal_path.name + ".history.json").exists()
 
-    received = {}
-
-    def fake_panel_publish(**kwargs):
-        received["history"] = kwargs["silo_history"]
-        return "", {"delivery": "not_created", "reason_code": "test", "history_error": None}
-
-    monkeypatch.setattr(AGG, "_post_status_panel_fail_open", fake_panel_publish)
+    posted = []
+    monkeypatch.setattr(AGG, "_github_identity", lambda token: {"id": 99, "login": "workflow-bot"})
+    monkeypatch.setattr(AGG, "_fetch_panel_comments", lambda **kwargs: [])
+    monkeypatch.setattr(AGG, "_post_issue_comment", lambda **kwargs: posted.append(kwargs["body"]))
     publish_args = _cli_args(audit_dir, summary_path, terminal_path=str(terminal_path)) + ["--publish-only"]
     assert AGG.main(publish_args) == 0
-    assert isinstance(received["history"], AGG.HistoryLoad)
-    assert received["history"].rows == []
+    [body] = posted
+    assert body.startswith(AGG.PANEL_MARKER)
     assert terminal_prefix_calls == ["d30/123/gate-terminal-v1-123-"]
 
 @pytest.mark.parametrize(

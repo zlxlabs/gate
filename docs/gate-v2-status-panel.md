@@ -27,36 +27,13 @@ an older pending run may be canceled. A canceled intermediate run reaches no
 panel publish step, and the surviving run's idempotent find/PATCH/POST and
 POST self-healing still enforce the one-comment invariant.
 
-The body is a pure projection and is never used as the history database. The
-marker is `gate-v2-status-panel:v1`; it is not an ownership credential.
-
-History authority is the union of the repository's `gate-terminal-v1-*`
-GitHub Actions artifacts and the same names under Silo bucket `ci-artifacts`
-(`d30/<repo_id>/gate-terminal-v1-<repo_id>-…/gate-terminal.json`). The two
-listings are merged by `run_id + run_attempt`; when both sides have the same
-run, Silo wins. GitHub-only rows cover the migration window (retention ≤ 30
-days). A Silo listing failure is a documented degradation: the panel may miss
-new runs, and the job log emits `::warning::Silo terminal history unavailable`
-rather than swallowing the error.
-When an existing own panel has parseable history rows, the aggregator validates
-those rows through the per-run Actions endpoint
-`actions/runs/{run_id}/artifacts` plus a Silo prefix listing filtered to those
-run ids; it does not scan the repository-wide GitHub artifact
-list. Targeted validation is capped at 50 cached run ids. Each malformed,
-mismatched, or expired record is skipped independently and counted in the
-receipt/Step Summary. This includes prior head SHAs, so a new push adds a row.
-The cached rows are unioned with artifact rows by `run_id + run_attempt`; this
-is a cache/retention fallback, not a replacement for the artifact authority.
-If the panel is missing or its marker has no parseable history rows, the next
-run rebuilds from the repository-wide GitHub artifact list, bounded to five pages,
-unioned with the Silo prefix listing.
-Exceeding either bound marks history as incomplete with a `bounded_scan` reason.
-If either source is incomplete, the public panel states `历史可能不完整（原因）`
-and the receipt carries the per-record diagnostic. The panel groups repeated
-incompleteness reasons by category (including HTTP status), renders one line
-per category with a count, and caps the warning blockquote at 500 characters;
-when truncated it points to the delivery diagnostic artifact. The receipt
-retains every original reason unchanged.
+The panel shows the current verdict and recipient action, the current Run,
+Attempt and Head, and applicable primary findings from the matching audit.
+The input is the current `gate-terminal.json`; an old comment supplies only
+its marker and author for lookup, never content for the new body. Publication
+does not list or download Actions artifacts or Silo objects. Current-round
+evidence already in the terminal record, such as disposition and convergence
+annotations, can still be displayed. The marker is not an ownership credential.
 
 The aggregate step writes `gate-terminal.json` first. The terminal artifact is
 uploaded before the independent `--publish-only` step can PATCH/POST the
@@ -64,20 +41,11 @@ panel; an upload failure therefore suppresses the panel update for that run.
 
 Every aggregate GitHub API request has a 15-second per-call timeout. The
 `--publish-only` phase has a wall-clock budget controlled by
-`GATE_PUBLISH_BUDGET_SECONDS`, defaulting to 120 seconds. History
-reconstruction has a child budget controlled by
-`GATE_HISTORY_RECONSTRUCTION_BUDGET_SECONDS`, defaulting to 45 seconds and
-never exceeding that default. When the history share is exhausted, rows already
-obtained are rendered, history is marked incomplete, and `COMMENT_PUBLISH`
-still gets the remaining total budget. When the total budget is exhausted, no
-later request is started and the phase remains fail-open with
-`reason_code=publish_budget_exhausted`; the durable receipt records
-`completed_operations` and `pending_operations`.
-
-Each rendered history row has schema version `1` and these fields:
-
-`schema_version`, `repository`, `run_id`, `run_attempt`, `head_sha`,
-`gate_result`, `classification`, `reason_code`.
+`GATE_PUBLISH_BUDGET_SECONDS`, defaulting to 120 seconds. When the total
+budget is exhausted, no later request is started and the phase remains
+fail-open with `reason_code=publish_budget_exhausted`. The durable receipt
+`gate-status-panel-delivery.json` records `completed_operations` and
+`pending_operations`.
 
 `gate_result` is the aggregate's existing finite domain: `pass`, `fail`,
 `skipped`, and `unavailable`. The explicit recipient buckets are respectively
@@ -100,8 +68,8 @@ share a 120-second publish budget.
 
 ## 发布失败与陈旧面板
 
-面板查找 GET 和更新评论 PATCH 对网络错误、超时及 HTTP 5xx 最多尝试三次，间隔固定两秒；HTTP 4xx 不重试。PATCH 结果不明时先 GET 原评论，按 `run_id` + `run_attempt` 解析历史行；行已存在即视为成功，回读失败会占用尝试次数。创建评论 POST 不重试。
+面板查找 GET 和更新评论 PATCH 对网络错误、超时及 HTTP 5xx 最多尝试三次，间隔固定两秒；HTTP 4xx 不重试。PATCH 结果不明时先 GET 原评论，只有回读正文与待发布的脱敏正文完全一致时才视为成功；回读失败会占用尝试次数。创建评论 POST 不重试。
 
-日志可用 `PANEL_PUBLISH_FAILED` 检索，包含 `operation`、`attempts`、`exc_type` 和脱敏的 `reason`。delivery 回执新增 `operation`（`comment_lookup`、`comment_patch`、`comment_create`、`history_load`）、`attempts` 与 `exception_type`；结果不明时 `delivery=unknown` 表示服务端写入状态未知，HTTP 4xx 沿用 `not_created`。面板发布失败不会改变 gate 裁决或 `--publish-only` 退出码。
+日志可用 `PANEL_PUBLISH_FAILED` 检索，包含 `operation`、`attempts`、`exc_type` 和脱敏的 `reason`。delivery 回执记录 `operation`（例如 `comment_lookup`、`comment_patch`、`comment_create`）、`attempts` 与 `exception_type`；结果不明时 `delivery=unknown` 表示服务端写入状态未知，HTTP 4xx 沿用 `not_created`。面板发布失败不会改变 gate 裁决或 `--publish-only` 退出码。
 
 尝试耗尽、不可重试错误或之后再无 gate 事件时，面板仍可能显示旧状态。人工处置：重跑该 run 的 gate job。

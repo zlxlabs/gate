@@ -4,35 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 from typing import Any, Optional
 
 from scripts.scrub_outbound import runtime_values_from_environment, scrub_for_publish
 
-from gate_aggregate_models import (  # noqa: E402
-    ACTIONS_BOT_ID, ACTIONS_BOT_LOGIN, CALLER_CHECKS_DOMAIN,
-    CONVERGENCE_ENVELOPE_KIND, CONVERGENCE_ENVELOPE_SCHEMA_VERSION,
-    DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS, DEFAULT_PUBLISH_BUDGET_SECONDS,
-    DISPOSITION_ARTIFACT_PREFIX, FINDING_SUMMARY_MAX_FINDINGS,
-    FINDING_SUMMARY_MAX_TITLE_CHARS, FINDING_SUMMARY_UNAVAILABLE,
-    GATE_RESULT_DOMAIN, GITHUB_API_TIMEOUT_SECONDS,
-    HISTORY_RECONSTRUCTION_BUDGET_ENV, IDENTITY_QUINTUPLE,
-    MAX_HISTORY_WARNING_CHARS, MAX_REPO_WIDE_HISTORY_PAGES, MAX_TARGETED_HISTORY_RUNS,
-    PANEL_BUCKET_BY_GATE_RESULT, PANEL_DELIVERY_KIND, PANEL_DELIVERY_SCHEMA_VERSION,
-    PANEL_HISTORY_ROW_SCHEMA_VERSION, PANEL_MARKER, PREFLIGHT_RESULT_DOMAIN,
+from gate_aggregate_models import (
+    FINDING_SUMMARY_MAX_FINDINGS, FINDING_SUMMARY_MAX_TITLE_CHARS,
+    FINDING_SUMMARY_UNAVAILABLE, PANEL_BUCKET_BY_GATE_RESULT, PANEL_MARKER,
     PRIMARY_BUDGET_EXHAUSTED_EXIT_CODE, PRIMARY_BUDGET_EXHAUSTED_REASON,
-    PRIMARY_FINDINGS_PANEL_MARKER, PRIMARY_RESULT_DOMAIN,
-    PRIMARY_SKIP_REASON_DOMAIN, PRIMARY_VERDICT_DOMAIN,
-    PUBLISH_BUDGET_ENV, PUBLISH_OPERATION_ORDER, QUALITY_RESULT_DOMAIN,
-    RUNNER_DOMAIN, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_DISPOSITION_TIER,
-    SILO_TERMINAL_TIER, SYNTHETIC_STATUS_ARTIFACT_MISSING,
-    SYNTHETIC_STATUS_TIMED_OUT, TERMINAL_CLASSIFICATION_DOMAIN,
-    TERMINAL_HISTORY_CACHE_SCHEMA_VERSION, TERMINAL_PRIMARY_VERDICT_DOMAIN,
-    TERMINAL_REASON_DOMAIN, _ACTIVE_PUBLISH_BUDGET, _COLON_RUN,
-    _FINDING_SUMMARY_COLUMNS, _IDENTITY_INT_FIELDS, BoolParseError, HistoryLoad,
-    Identity, Outcome, _PublishBudget, _PublishBudgetExhausted, as_bool,
-    _is_strict_int,
+    PRIMARY_FINDINGS_PANEL_MARKER, PRIMARY_VERDICT_DOMAIN, _COLON_RUN,
+    _FINDING_SUMMARY_COLUMNS,
+    Identity, Outcome, _is_strict_int,
 )
 
 REASON_CODE_EXPLANATIONS = {
@@ -488,61 +471,9 @@ def _panel_action(row: dict[str, Any]) -> str:
         return f"{action}（主审未跑，绿≠过审）"
     return action
 
-def _history_reason_category(reason: str) -> str:
-    http_match = re.search(r"\bHTTP\s+Error\s+(\d{3})\b", reason)
-    if http_match:
-        return f"制品下载失败：HTTP {http_match.group(1)}"
-    if reason.startswith("expired artifact "):
-        return "过期制品"
-    if reason.startswith("artifact ") and " has no archive URL" in reason:
-        return "制品缺少 archive URL"
-    if reason.startswith("artifact history does not contain cached rows:"):
-        return "制品历史缺少面板缓存行"
-    if reason.startswith("artifact ") and ": " in reason:
-        detail = reason.split(": ", 1)[1]
-        return f"制品处理失败：{detail.split(':', 1)[0]}"
-    if reason.startswith("bounded_scan:"):
-        return "有界历史扫描达到上限"
-    if reason.startswith("history budget exhausted"):
-        return "历史重建预算耗尽"
-    if reason.startswith("no terminal artifact matched"):
-        return "未找到终态制品"
-    return reason
-
-def _summarize_history_reasons(reasons: list[str]) -> str:
-    counts: dict[str, int] = {}
-    for reason in reasons:
-        category = _history_reason_category(reason)
-        counts[category] = counts.get(category, 0) + 1
-    return "；".join(f"{count} 个{category}" for category, count in counts.items())
-
-def _bounded_history_warning(*, history_warning: Optional[str], history_reasons: Optional[list[str]]) -> Optional[str]:
-    warning = _summarize_history_reasons(history_reasons) if history_reasons is not None else history_warning
-    if not warning:
-        return None
-    prefix = "> 历史可能不完整："
-    suffix = "…完整明细见 delivery 诊断制品"
-    line = prefix + warning
-    if len(line) <= MAX_HISTORY_WARNING_CHARS:
-        return line
-    available = MAX_HISTORY_WARNING_CHARS - len(prefix) - len(suffix)
-    return prefix + warning[:available].rstrip("；") + suffix
-
-def render_status_panel(
-    rows: list[dict[str, Any]], *, history_warning: Optional[str] = None,
-    history_reasons: Optional[list[str]] = None,
-) -> str:
-    """Render the public sticky panel from rows only.
-
-    The renderer is deliberately a pure projection: it does not read a prior
-    comment, infer history from rendered Markdown, or mutate its input. Rows
-    are sorted by their durable run identity so a rerun produces the same
-    body for the same input set.
-    """
-    ordered = sorted(rows, key=lambda row: (row["run_id"], row["run_attempt"]))
-    if not ordered:
-        raise ValueError("status panel requires at least one terminal row")
-    current = ordered[-1]
+def render_status_panel(rows: list[dict[str, Any]]) -> str:
+    """Render exactly one terminal record and its optional primary audit."""
+    current, = rows
     current_result = current["gate_result"]
     lines = [
         PANEL_MARKER,
@@ -580,9 +511,6 @@ def render_status_panel(
                 f"{current_shadow['terminal_decision']}"
             )
         lines.extend(["", f"PR 累计主审轮（影子）：`{shadow_text}`"])
-    warning_line = _bounded_history_warning(history_warning=history_warning, history_reasons=history_reasons)
-    if warning_line:
-        lines.extend(["", warning_line])
     recorded_claims = [
         line for line in (current.get("recorded_disposition_claims") or [])
         if isinstance(line, str) and line
@@ -615,30 +543,13 @@ def render_status_panel(
             )
     if show_findings:
         lines.extend(_carried_findings_lines(relation))
+    repo_url = f"https://github.com/{current['repository']}"
+    run_id, attempt, head = current["run_id"], current["run_attempt"], current["head_sha"]
+    run_url = f"{repo_url}/actions/runs/{run_id}"
     lines.extend([
         "",
-        "#### Gate 历史（v1；来源为持久化 `gate_terminal` 制品）",
-        "",
-        "| Run | Attempt | Head | 状态 | PR 累计主审轮（影子） | 收件人动作 |",
-        "| ---: | ---: | :--- | :--- | :--- | :--- |",
-    ])
-    for row in ordered:
-        short_sha = row["head_sha"][:7]
-        run_link = f"[{row['run_id']}](https://github.com/{row['repository']}/actions/runs/{row['run_id']})"
-        shadow = row.get("convergence_shadow")
-        if not isinstance(shadow, dict):
-            shadow_text = "—"
-        elif shadow["history_status"] == "history_unavailable":
-            shadow_text = "history_unavailable"
-        else:
-            shadow_text = f"{shadow['eligible_rounds']}/{shadow['limit']} · {shadow['terminal_decision']}"
-        lines.append(
-            f"| {run_link} | {row['run_attempt']} | `{short_sha}` | "
-            f"`{row['gate_result']}` | `{shadow_text}` | {_panel_action(row)} |"
-        )
-    lines.extend([
-        "",
-        "历史行按 `run_id` + `run_attempt` 去重并只增不删；删除本评论后可由 `gate_terminal` 制品重建。",
+        f"Run [{run_id}]({run_url}) · Attempt [{attempt}]({run_url}/attempts/{attempt}) · "
+        f"Head [`{head[:7]}`]({repo_url}/commit/{head})",
         "",
     ])
     return "\n".join(lines)
