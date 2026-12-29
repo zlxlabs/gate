@@ -38,64 +38,8 @@ def test_split_modules_share_single_dataclass_identity():
     assert convergence.DispositionReceipt is contract.DispositionReceipt
     assert receipts.DispositionReceipt is contract.DispositionReceipt
     assert dispositions.DispositionReceipt is contract.DispositionReceipt
-    assert convergence.ConvergenceState is contract.ConvergenceState
-
-
-def test_evaluate_round_uses_patchable_compatibility_export(monkeypatch):
-    convergence = _load_convergence("gate_convergence_split_monkeypatch_test")
-    dispositions = sys.modules["gate_dispositions"]
+    assert convergence.CanonicalPrimary is contract.CanonicalPrimary
     assert convergence.record_dispositions is dispositions.record_dispositions
-
-    scope = convergence.Scope(
-        repository_id=123,
-        pr_number=42,
-        base_sha="b" * 40,
-        head_sha="a" * 40,
-        diff_digest="c" * 64,
-        policy_version="v1",
-        policy_digest="d" * 64,
-        tier="personal",
-        caller_sha="e" * 40,
-        reusable_workflow_sha="f" * 40,
-    )
-    primary = convergence.CanonicalPrimary(
-        schema_version=convergence.SCHEMA_VERSION,
-        repository_id=scope.repository_id,
-        pr_number=scope.pr_number,
-        head_sha=scope.head_sha,
-        run_id=900,
-        run_attempt=1,
-        verdict="pass",
-    )
-    state = convergence.initial_state(scope)
-    processing_key = convergence.ProcessingKey(
-        repository_id=scope.repository_id,
-        pr_number=scope.pr_number,
-        run_id=primary.run_id,
-        run_attempt=primary.run_attempt,
-    )
-    calls = []
-
-    def fake_record_dispositions(p1_ids, receipts, **kwargs):
-        calls.append((p1_ids, receipts, kwargs))
-        return convergence.DispositionAudit(
-            primary_p1_ids=(),
-            recorded_receipts=(),
-            rejected_receipts=(),
-            remaining_p1_ids=(),
-        )
-
-    monkeypatch.setattr(convergence, "record_dispositions", fake_record_dispositions)
-    decision = convergence.evaluate_round(
-        state=state,
-        scope=scope,
-        primary=primary,
-        audit_digest="a" * 64,
-        processing_key=processing_key,
-    )
-
-    assert len(calls) == 1
-    assert decision.state.terminal_decision == "converged"
 
 
 def test_disposition_sparse_manifest_materializes_importable_receipt_stack(tmp_path):

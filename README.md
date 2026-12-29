@@ -79,23 +79,15 @@ workspace 写入 `MISE_TRUSTED_CONFIG_PATHS`（项目 mise 配置仍被上游自
 默认缓存仍可能被读取（`install: false` 下不写缓存）。`mise trust`/`mise install`
 与项目依赖检查的显式执行仍由业务入口负责，gate 不代跑。
 
-## Required Gate v2 + Shadow Calibration v2
+## Required Gate v2
 
-当前 Required Gate caller 使用 `gate-v2.yml@v2`。`shadow-review-independence` 计划
-（2026-07-24 定稿，私有 `zlxlabs/gate-hub` 仓
-`ceo-plans/2026-07-24-shadow-review-independence.md`）将 Required Gate 与 Shadow
-Calibration 拆成两个独立 reusable workflow；旧版 `gate.yml` 已删除。
+Required Gate 的入口是 [`.github/workflows/gate-v2.yml`](.github/workflows/gate-v2.yml)，
+caller 使用 `gate-v2.yml@v2`。预检通过后，符合条件的 `quality` 与 `primary` 并行；
+`gate` 汇总必需裁决，`ledger` 独立记账。具体 job 依赖与条件以 workflow 为准。
 
-### 两个 reusable workflow
-
-| workflow(`name:`) | job 拓扑 | 说明 |
-|---|---|---|
-| `.github/workflows/gate-v2.yml`(`gate`) | `quality` ∥ `primary` → `gate`(`needs: [quality, primary]`,`if: always()`) | Required Gate。draft 事件产生 `gate / gate (draft)`；`gate / gate` 只由非 draft 事件产生，代表完整裁决。 |
-| `.github/workflows/gate-shadow-v2.yml`(`gate-shadow`) | `resolve` → `shadow`(matrix，每 reviewer 一个 job)→ `summary` | Shadow Calibration。**不产生任何 required status check**，只用于校准；失败/取消/超时不影响 Required Gate。 |
-
-PR1 的 `REVIEW_RUN_MODE` 由两个 reusable 的实际 review entry step 显式固定为
-`PAYLOAD_ONLY`，不是 `workflow_call` input；这是当前唯一合法模式，待真正启用
-`FULL_SOURCE` 时再引入 caller-level 契约。
+[`.github/workflows/gate-shadow-v2.yml`](.github/workflows/gate-shadow-v2.yml) 已退役；
+仅保留 `workflow_call` 兼容空壳，不调度 runner、不产生必需检查。钉在旧版本 SHA 的 caller
+仍执行旧版本，建议迁到 `@v2` 或移除 shadow caller。
 
 ### `gate-v2.yml` inputs(`workflow_call`)
 
@@ -110,37 +102,12 @@ PR1 的 `REVIEW_RUN_MODE` 由两个 reusable 的实际 review entry step 显式�
 | `pr_size_warn_lines` | `8000` | 强警告线 |
 | `timeout_minutes` | `45` | 仅 `quality` job 的硬超时 |
 | `primary_timeout_minutes` | `25` | `primary` job 自己的超时预算，与 `timeout_minutes` 解耦——需要给 `review-primary` 留出「GitHub 硬 SIGKILL 前写完并上传 canonical audit」的收尾余量 |
-| `control_runner` | `""` | `gate` 聚合器与 `notify` 的 runner 池：留空（默认）跟随 `runner` 走自建（gate#27 起，取整税修复）；`github-hosted` 把控制面钉回 hosted，是单仓回滚逃生舱；遗留值 `self-hosted-control` 等价于留空 |
+| `control_runner` | `""` | `classify_pr_paths`、`gate` 和 `ledger` 的 runner 池：留空时跟随 `runner`，`github-hosted` 强制使用 GitHub-hosted。PR 来自 fork、Dependabot 或作者信息缺失/类型非法时，这三项也使用 GitHub-hosted。 |
 | `quality_prepare_mise` | `false` | 仅质量 job：`true` 且仓库存在可执行的 `scripts/gate-quality` 入口时，用 `jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db`（`v3.6.3`）准备 mise 管理器本身供入口使用（`install: false` 不跑 `mise install`；`env`/`add_shims_to_path: false` 不导出项目 env/shims；cwd 在项目外）；不装项目工具/依赖；上游 auto-trust 与缓存读取仍可能发生（详见质量入口段）；legacy 路径与不传该 input 的 caller 行为不变 |
-
-### `gate-shadow-v2.yml` inputs(`workflow_call`)
-
-| input | 默认值 | 说明 |
-|---|---|---|
-| `tier` | `personal` | 应与 `gate-v2.yml` caller 保持一致 |
-| `runner` | `self` | `hosted` 时整个 workflow 不跑任何 shadow job |
-| `design_doc` | `""` | 应与 `gate-v2.yml` caller 保持一致 |
-| `max_diff_lines` | `4000` | 应与 `gate-v2.yml` caller 保持一致，让 primary/shadow 评审同一份 diff/覆盖预算 |
-| `max_review_shards` | `8` | 同上 |
-| `shadow_timeout_minutes` | `15` | shadow matrix job 的硬超时；默认内部预算为 `780s`，caller 可调高以覆盖较慢的 detached shadow |
-
-刻意**不**镜像 `has_ui`/`timeout_minutes`/`pr_size_warn_lines`/`primary_timeout_minutes`/
-`control_runner`：这个 workflow 没有 `quality` job，也没有 required 聚合器，这些字段没有
-对应语义。`shadow_timeout_minutes` 只作用于 shadow matrix，不影响 Required Gate 的
-primary。它必须是无前导零的整数，最终有效范围为 4–60；其中 2 分钟固定留给 checkout、
-Jobs API 查 job id 和 artifact 上传，内部预算按 `(shadow_timeout_minutes - 2) × 60` 秒计算。
-下游 gate-hub `scripts/review/job_budget.py:61-70` 还会保留 30 秒 kill grace 与 60 秒
-finalize reserve；本 workflow 要求扣除这 90 秒后仍至少剩 30 秒 hop budget，所以 4 分钟
-是可接受的最小值（120 - 90 = 30）。非法、前导零、科学计数法文本或超过 60 的值会在
-`resolve` job fail-fast，即使仓库没有 shadow 腿也不会静默接受。未传入参时仍是 15 分钟
-job 上限与 780 秒内部预算。也没有 `secrets:` 声明——`gate-shadow-v2.yml` 从不调用外部
-webhook，也从不发 PR 评论（发校准收据是计划 T6 的范围，尚未实现）。
 
 ### caller 模板位置
 
-`templates/caller-gate-v2.yml` / `templates/caller-gate-shadow-v2.yml` 是两份独立的
-caller 模板，分别调用 Required Gate 与 Shadow Calibration。两个 workflow 分开接入；
-只配置 Required Gate 不会自动启用 Shadow Calibration。
+新接入只需参考 [`templates/caller-gate-v2.yml`](templates/caller-gate-v2.yml)。
 
 ### 调用版本
 
@@ -150,22 +117,20 @@ caller 模板，分别调用 Required Gate 与 Shadow Calibration。两个 workf
 
 ### Silo 产物存储（gate-v2.yml）
 
-`gate-v2.yml` 的八类 run 内产物（review-ledger-input / primary-audit / diagnostics /
-advisory-event / convergence-receipt / gate-terminal / status-panel-delivery /
-codex-review-ledger）改走 Silo bucket `ci-artifacts`，不再上传 GitHub Actions
-artifact。Caller 必须透传两个 org 级 secret（`workflow_call.secrets` 声明为
-`required: false`）：
+主审 canonical audit 通过 gzip+base64 job output 传给裁决与账本；质量账本输入也
+通过 job output 传递。Silo bucket `ci-artifacts` 继续保存 canonical audit 副本、
+终态、诊断和账本等产物。Caller 必须透传两个 org 级 secret（`workflow_call.secrets`
+声明为 `required: false`）：
 
 - `SILO_ACCESS_KEY`
 - `SILO_SECRET_KEY`
 
 下游 caller 不传时，S3 步骤明确报错（文案含「SILO_ACCESS_KEY 未传入」），禁止静默跳过。
-fleet 正常拓扑是全 self-hosted；`runner: hosted` 或控制面落到 GitHub-hosted 时，
-fleet 正常拓扑是全 self-hosted；Silo hostname 解析依赖 tailnet DNS。直接运行 `scripts/gate_bounded_retry.py magicdns` 时，必须从环境变量 `SILO_NAMESERVER` 提供 nameserver；缺失时命令 fail-loud。当前 reusable workflows 通过显式参数传入 resolver；若要移除共享 workflow 中的内嵌值，应由主脑统一决定使用 org 级 Variable 还是 caller input。GitHub-hosted 没有 tailnet DNS，Silo 步骤会失败，不做 artifact fallback。
+Silo hostname 解析依赖 tailnet DNS。直接运行 `scripts/gate_bounded_retry.py magicdns` 时,必须从环境变量 `SILO_NAMESERVER` 提供 nameserver;缺失时命令 fail-loud。当前 reusable workflows 通过显式参数传入 resolver;若要移除共享 workflow 中的内嵌值,应由主脑统一决定使用 org 级 Variable 还是 caller input。GitHub-hosted 没有 tailnet DNS,Silo 步骤会失败,不做 artifact fallback。
 
 每轮 `codex-review-ledger-v2` 的原始 `ledger.jsonl` 同时写入 `d30/<repo_id>/<artifact_name>/ledger.jsonl`
 和永久前缀 `archive/<repo_id>/<artifact_name>/ledger.jsonl`；`artifact_name` 带仓库 ID、head SHA、run ID
-和 attempt。`archive` tier 仅接受这种单文件 raw ledger，按每轮独立 key 写入，不覆盖其他 run；归档写入失败会在
+和 attempt。账本永久归档按每轮独立 key 写入，不覆盖其他 run；归档写入失败会在
 ledger job 标成失败步骤并输出 error 注解。过渡期间保留 d30 副本，按 PR 更新的 `codex-review-ledger-latest-v1`
 仍只写 d30，行为不变。archive step 会用同一 CI 身份读取刚写入的精确 key 并逐字节比对；读取失败或字节不一致都会显式报错。永久前缀没有自动到期规则。它与一次性历史副本
 `archive/review-ledger/v1/<repo_id>/...` 是两个独立 key 空间；两者都必须永久保留。
@@ -221,11 +186,7 @@ checkout 后、lint/test/Codex 前会先按与 Codex 相同的完整 binary diff
 每次 run（包括测试失败、体积拦截、review waiver 和 review unavailable）都会尽力生成
 `codex-review-ledger` artifact，保留 90 天。最新 artifact 的 `ledger.jsonl` 会累计近期历史，
 并记录每轮耗时、覆盖、finding 数量和 ID，以及同一 PR 相邻两轮的持续/消失/新增项。
-当 primary audit 的 `expected_shadows` 为空时，`review.shadows` 保持 `{}` 表示未配置
-shadow；当它非空且 `shadow_mode` 为 `detached` 时，账本会保留完整的
-`expected_shadows`，并写入 `shadow_mode: detached`、`status: detached_unavailable`、
-`outcomes: null`，明确表示结果由独立的 Shadow workflow 另行采集，本 ledger job 不会
-伪造或跨 workflow 聚合 shadow 结果。
+账本仍兼容历史主审审计中的 detached shadow 元数据，不会伪造或跨 workflow 聚合 shadow 结果。
 账本还写入 **adopted `review.reviewer`**、**`review.failover`**，以及精简
 **`review.attempts[]`**（`exit_code` / `reason` / `duration_s` / `cost_usd` /
 `diag_snippet`），用于跨仓统计 chain failover（例如 claude-glm HTTP 529 过载 vs 429 额度）。
@@ -253,18 +214,18 @@ Codex finding disposition: correctness.example-id = false-positive — 说明证
 
 - `false-positive` 仅针对当前审计中的 inferred P1，必须提供 JSON 反证对象，包含非空 `command`、
   `output`、`pointer`，且 `result` 必须为 `refuted`。
-- `deferred` 必须提供同仓跟踪 issue：`#<正整数>` 或本仓 GitHub `/issues/<正整数>` URL；只校验格式与仓库，
-  不查询 issue 是否存在或仍为 open。所有 tier 均拒绝（保留入参仅为兼容；低于红线的 major
-  由 producer 归一化降为 minor，不再需要 deferred）。
-- 两种回执都绑定 `head_sha`、`audit_digest`、`epoch` 和唯一 finding。每张回执只覆盖指向的一条 P1；
-  全部 P1 都被有效回执覆盖时，本轮按无 P1 进入 clean-streak 计算；部分覆盖时，未覆盖 P1 仍阻断。
+- `deferred` 仅适用于 `blocking_matrix` v1 审计中允许处置的 `must_respond` finding；旧版审计、
+  `block` 与 `comment` finding 不接受 `deferred`。必须提供同仓跟踪 issue：`#<正整数>` 或本仓
+  GitHub `/issues/<正整数>` URL；只校验格式与仓库，不查询 issue 是否存在或仍为 open。
+- 每张回执绑定签发时的 `head_sha`、`audit_digest`、`epoch` 和唯一 finding。有效回执只解除
+  对应的阻断；本轮仍有未覆盖的阻断 finding 时不能放行。
 - 同一稳定键（同 `file`/`line`/`category`/`severity`，典型是同文件 `line: null`）命中多条当前 P1 时，
   以回执的精确 `finding_id` 消歧：恰好命中其中一条即可签发、可消费，两张回执产物名也不同；
   `finding_id` 命中 0 条仍按 `finding_key_ambiguous` 拒绝。稳定键只命中一条时行为不变——
   rerun 漂移导致回执 `finding_id` 与当前 id 不等，该条 P1 仍可正常处置。
 
-`docs/design/clean-streak-convergence.md` 和 `docs/sessions/260925-disposition-exit/design.md` 记录了
-当前契约。gate-hub#810 的身份顾虑仍成立：回执不证明人工审批，但 owner 已裁决接受身份不可证，改用证据约束和留痕；
+签发入口见 [`gate-v2-disposition.yml`](.github/workflows/gate-v2-disposition.yml)。
+gate-hub#810 的身份顾虑仍成立：回执不证明人工审批，但 owner 已裁决接受身份不可证，改用证据约束和留痕；
 不会恢复标签豁免，也不要求管理员绕过。
 
 ## UI 证据评论 action（public uses）

@@ -50,12 +50,11 @@ def test_evaluate_records_dispositions_once_for_active_p1():
         ))
 
     assert record_dispositions.call_count == 1
-    assert outcome.convergence_envelope is not None
     assert outcome.disposition_audit.primary_p1_ids == ("p1",)
     assert outcome.disposition_audit.remaining_p1_ids == ()
-    assert outcome.convergence_envelope["state"]["clean_streak"] == 1
+    assert outcome.gate_result == "pass"
 
-def test_evaluate_round_reuses_disposition_audit_with_legacy_digest():
+def test_disposition_audit_matches_legacy_digest_only_when_supplied():
     audit = _failing_scoped_audit()
     scope = _scope_for(audit)
     p1_findings = AGG._canonical_p1_findings(audit)
@@ -89,23 +88,8 @@ def test_evaluate_round_reuses_disposition_audit_with_legacy_digest():
         repository="zlxlabs/gate",
     )
 
-    decision = CONV.evaluate_round(
-        state=CONV.initial_state(scope),
-        scope=scope,
-        primary=primary,
-        audit_digest=_DIGEST_B,
-        waiver_receipts=(receipt,),
-        disposition_audit=disposition_audit,
-        processing_key=CONV.ProcessingKey(
-            IDENTITY.repository_id, IDENTITY.pr, IDENTITY.run_id, IDENTITY.run_attempt,
-        ),
-        repository="zlxlabs/gate",
-    )
-
     assert disposition_audit.remaining_p1_ids == ()
     assert without_legacy_digest.remaining_p1_ids == primary.p1_ids
-    assert decision.remaining_p1_ids == disposition_audit.remaining_p1_ids
-    assert decision.state.clean_streak == 1
 
 @pytest.mark.parametrize("tier", ["personal", "internal", "unrecognized"])
 def test_deferred_receipt_rejected_for_every_tier_or_defaulted_tier_at_consumption(tier):
@@ -324,13 +308,10 @@ def test_unavailable_primary_does_not_increment_cross_head_shadow_count():
     scope = AGG._convergence_scope_from_audit(audit := json.loads(payload), IDENTITY)[0]
     assert scope is not None and AGG.validate_audit_identity(audit, IDENTITY) == [] and audit["verdict"] == "unavailable" and audit["result"] is None
     outcome = AGG.evaluate(**_base_kwargs(primary_result="failure", audit=audit, scope=scope, audit_digest=audit_digest, prior_eligible_run_ids=(101, 102), convergence_history_status="available"))
-    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == ("review_unavailable", "primary_unavailable", "unavailable") and outcome.convergence_envelope is not None and outcome.convergence_envelope["state"]["unavailable_streak"] == 1 and not any("canonical finding severity" in p for p in outcome.problems)
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == ("review_unavailable", "primary_unavailable", "unavailable")
+    assert not any("canonical finding severity" in p for p in outcome.problems)
     assert outcome.convergence_shadow["eligible_rounds"] == 2 and outcome.convergence_shadow["eligible_this_round"] is False
     assert AGG.evaluate(**_base_kwargs(primary_result="failure", audit={**audit, "result": {"findings": [{"severity": "unknown"}]}}, scope=scope, audit_digest=audit_digest)).reason_code == "audit_invalid"
-    state = CONV.initial_state(scope)
-    for run_id in range(1000, 1000 + CONV.policy_for(scope).unavailable_budget):
-        state = CONV.evaluate_round(state=state, scope=scope, primary=CONV.CanonicalPrimary(1, IDENTITY.repository_id, IDENTITY.pr, IDENTITY.head_sha, run_id, 1, "unavailable"), audit_digest=audit_digest, processing_key=CONV.ProcessingKey(IDENTITY.repository_id, IDENTITY.pr, run_id, 1)).state
-    assert (state.terminal_decision, state.reason) == ("manual_required", "unavailable budget exhausted")
 
 def test_unavailable_cross_head_history_has_no_zero_count():
     audit = _valid_scoped_primary_record(
@@ -407,7 +388,6 @@ def test_valid_disposition_receipt_releases_the_matching_required_gate_finding(s
     assert outcome.classification == "code_pass"
     assert outcome.reason_code == "disposition_resolved"
     assert outcome.recorded_disposition_claims == [resolved]
-    assert "resolved_findings" not in outcome.convergence_envelope
     summary = AGG.render_summary(outcome)
     assert resolved in summary
     assert "**Result: pass**" in summary
@@ -460,7 +440,6 @@ def test_digest_mismatch_keeps_finding_active_and_gate_fail():
     assert outcome.gate_result == "fail"
     assert outcome.reason_code == "primary_findings"
     assert outcome.recorded_disposition_claims == []
-    assert "resolved_findings" not in (outcome.convergence_envelope or {})
     assert _terminal_for(outcome)["disposition_receipt_consumption"]["rejected_reasons"] == {
         "audit_digest_mismatch": 1,
     }
@@ -529,8 +508,7 @@ def test_no_receipts_keeps_required_fail_byte_identical_to_baseline():
     assert without.gate_result == "fail"
     assert without.recorded_disposition_claims == []
     assert AGG.render_summary(without) == AGG.render_summary(explicit_empty)
-    assert without.convergence_envelope == explicit_empty.convergence_envelope
-    assert "resolved_findings" not in without.convergence_envelope
+    assert _terminal_for(without) == _terminal_for(explicit_empty)
 
 def test_measured_p1_receipt_cannot_resolve_required_gate():
     audit = _failing_scoped_audit()
@@ -664,7 +642,7 @@ def test_disposition_receipt_read_error_only_changes_gate_with_blockers(monkeypa
     assert not receipts.complete and receipts.receipts == ()
     assert receipts.issues == ("github:list_failed",)
     assert outcome.gate_result == ("unavailable" if has_p1 else "pass")
-    assert outcome.convergence_envelope["state"]["clean_streak"] == (0 if has_p1 else 1)
+    assert bool(outcome.disposition_audit.remaining_p1_ids) is has_p1
     warning = capsys.readouterr().out
     assert "Disposition receipt scan incomplete" in warning
     assert "RuntimeError" in warning

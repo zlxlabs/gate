@@ -1,4 +1,4 @@
-"""Shared immutable contracts and canonicalization for gate convergence."""
+"""Shared immutable disposition contracts and audit canonicalization."""
 from __future__ import annotations
 
 import hashlib
@@ -29,8 +29,6 @@ _COUNTEREVIDENCE_ARGV = _load_sibling(
     "gate_counterevidence_argv_contract", "counterevidence_argv.py"
 )
 
-SCHEMA_VERSION = 1
-RECEIPT_SCHEMA_VERSION = 1
 P1_SEVERITIES = _GATE_ACTION.P1_SEVERITIES
 KNOWN_SEVERITIES = _GATE_ACTION.KNOWN_SEVERITIES
 # Replay anchors (design §4.2): 187↔190 / 116↔118 / 37↔40. |Δline|<=4 covers
@@ -49,11 +47,6 @@ NEIGHBOR_POLICY_SCOPE_FIELDS = (
     "tier",
 )
 SUPPORTED_TIERS = _GATE_ACTION.SUPPORTED_TIERS
-PRIMARY_VERDICTS = frozenset({"pass", "fail", "unavailable"})
-TERMINAL_DECISIONS = frozenset(
-    {"collecting", "converged", "manual_required", "fail_closed"}
-)
-RECEIPT_KIND = "canonical_primary"
 DISPOSITION_KINDS = frozenset({"false-positive", "deferred", "rejected"})  # + "rejected" per gate-hub design 261122 §8.9: sol_verify origin only, owner-protected categories refused at issuance
 DISPOSITION_RECEIPT_SCHEMA_VERSION = 3
 DISPOSITION_RECEIPT_KIND = f"gate-disposition-receipt-v{DISPOSITION_RECEIPT_SCHEMA_VERSION}"
@@ -106,10 +99,6 @@ class ReceiptValidationError(ConvergenceError):
     """Raised when a receipt is not bound to its producer guards."""
 
 
-class ReceiptConflictError(ConvergenceError):
-    """Raised when one idempotency key is claimed by different payloads."""
-
-
 @dataclass(frozen=True)
 class Scope:
     repository_id: int
@@ -139,39 +128,8 @@ class Scope:
 
 
 @dataclass(frozen=True)
-class Policy:
-    tier: str
-    clean_rounds: int
-    max_rounds: int
-    unavailable_budget: int
-
-    @property
-    def required_clean_rounds(self) -> int:
-        return self.clean_rounds
-
-    @property
-    def n(self) -> int:
-        return self.clean_rounds
-@dataclass(frozen=True)
-class ProcessingKey:
-    repository_id: int
-    pr_number: int
-    run_id: int
-    run_attempt: int
-
-    def as_tuple(self) -> tuple[int, int, int, int]:
-        return (self.repository_id, self.pr_number, self.run_id, self.run_attempt)
-@dataclass(frozen=True)
-class RoundKey:
-    epoch: str
-    run_id: int
-    audit_digest: str
-
-    def as_tuple(self) -> tuple[str, int, str]:
-        return (self.epoch, self.run_id, self.audit_digest)
-@dataclass(frozen=True)
 class CanonicalPrimary:
-    """The minimal canonical primary projection consumed by the reducer.
+    """The canonical primary projection used for disposition matching.
 
     ``p1_findings`` carries either the legacy v2
     ``(id, severity, trigger_kind)`` tuple or the stable-key projection
@@ -301,152 +259,8 @@ class DispositionAudit:
     statuses: tuple[DispositionStatus, ...] = ()
     recorded_finding_ids: tuple[str, ...] = ()
     remaining_p1_ids: tuple[str, ...] = ()
-@dataclass(frozen=True)
-class Receipt:
-    """Immutable producer receipt used as replay input.
 
-    ``reported_*`` members are audit-only fields.  Replay intentionally never
-    uses them to derive counters.
-    """
 
-    schema_version: int
-    scope: Scope
-    epoch: str
-    processing_key: ProcessingKey
-    round_key: RoundKey
-    event_id: str
-    run_id: int
-    run_attempt: int
-    audit_digest: str
-    verdict: str
-    p1_ids: tuple[str, ...] = ()
-    p1_findings: tuple[tuple[Any, ...], ...] = ()
-    source_attempt: int | None = None
-    artifact_id: str | None = None
-    artifact_name: str | None = None
-    receipt_kind: str = RECEIPT_KIND
-    reported_decision: str | None = None
-    reported_clean_streak: int | None = None
-    reported_eligible_rounds: int | None = None
-    # Missing field on older receipts means unknown, not an audit that omitted coverage.
-    coverage_status: str | None = "unknown"
-
-    def as_dict(self, *, include_reported: bool = True) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "schema_version": self.schema_version,
-            "scope": self.scope.as_dict(),
-            "epoch": self.epoch,
-            "processing_key": list(self.processing_key.as_tuple()),
-            "round_key": list(self.round_key.as_tuple()),
-            "event_id": self.event_id,
-            "run_id": self.run_id,
-            "run_attempt": self.run_attempt,
-            "audit_digest": self.audit_digest,
-            "verdict": self.verdict,
-            "coverage_status": self.coverage_status,
-            "p1_ids": list(self.p1_ids),
-            "p1_findings": [list(item) for item in self.p1_findings],
-            "source_attempt": self.source_attempt,
-            "artifact_id": self.artifact_id,
-            "artifact_name": self.artifact_name,
-            "receipt_kind": self.receipt_kind,
-        }
-        if include_reported:
-            payload.update(
-                {
-                    "decision": self.reported_decision,
-                    "clean_streak": self.reported_clean_streak,
-                    "eligible_rounds": self.reported_eligible_rounds,
-                }
-            )
-        return payload
-@dataclass(frozen=True)
-class ConvergenceState:
-    """Derived reducer state.
-
-    The key tuples and event records are retained as replay indexes.  Their
-    digests are the compact contract fields that can be published in a
-    versioned envelope; the tuples themselves never come from a comment or a
-    mutable external cursor.
-    """
-
-    schema_version: int
-    epoch: str
-    clean_streak: int
-    eligible_rounds: int
-    unavailable_streak: int
-    processing_keys_digest: str
-    round_keys_digest: str
-    terminal_decision: str
-    processing_keys: tuple[tuple[int, int, int, int], ...] = ()
-    round_keys: tuple[tuple[str, int, str], ...] = ()
-    event_records: tuple[tuple[tuple[Any, ...], str, tuple[Any, ...]], ...] = ()
-    reason: str = ""
-    # (run_id, run_attempt, archived_decision); diagnostic only, not reducer input.
-    coverage_evidence_gaps: tuple[tuple[int, int, str | None], ...] = ()
-
-    @property
-    def decision(self) -> str:
-        if self.coverage_evidence_gaps and self.terminal_decision != "fail_closed":
-            return "coverage_evidence_incomplete"
-        return self.terminal_decision
-
-    @property
-    def consumed_processing_keys_digest(self) -> str:
-        return self.processing_keys_digest
-
-    @property
-    def consumed_round_keys_digest(self) -> str:
-        return self.round_keys_digest
-
-    def as_dict(self) -> dict[str, Any]:
-        payload = {
-            "schema_version": self.schema_version,
-            "epoch": self.epoch,
-            "clean_streak": self.clean_streak,
-            "eligible_rounds": self.eligible_rounds,
-            "unavailable_streak": self.unavailable_streak,
-            "processing_keys_digest": self.processing_keys_digest,
-            "round_keys_digest": self.round_keys_digest,
-            "terminal_decision": self.decision,
-            "reason": self.reason,
-        }
-        if self.coverage_evidence_gaps:
-            payload["recomputed_decision"] = self.terminal_decision
-            payload["coverage_evidence_gaps"] = [
-                {"run_id": run, "run_attempt": attempt, "archived_decision": decision}
-                for run, attempt, decision in self.coverage_evidence_gaps
-            ]
-        return payload
-@dataclass(frozen=True)
-class RoundDecision:
-    """Result of consuming one canonical round, including derived state."""
-
-    state: ConvergenceState
-    decision: str
-    reason: str
-    accepted: bool
-    no_op: bool
-    processing_key: ProcessingKey
-    round_key: RoundKey
-    event_id: str
-    remaining_p1_ids: tuple[str, ...] = ()
-
-    @property
-    def clean_streak(self) -> int:
-        return self.state.clean_streak
-
-    @property
-    def eligible_rounds(self) -> int:
-        return self.state.eligible_rounds
-
-    @property
-    def unavailable_streak(self) -> int:
-        return self.state.unavailable_streak
-
-    @property
-    def terminal_decision(self) -> str:
-        return self.state.terminal_decision
 def _sha256(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value)).hexdigest()
 def neighbor_finding_key(finding: Any) -> tuple[str, int] | None:

@@ -51,8 +51,6 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     steps = ledger["steps"]
     input_publish = next(step for step in quality_steps if step.get("name") == "Publish v2 review ledger inputs")
     input_download = next(step for step in steps if step.get("name") == "Download v2 review ledger inputs")
-    persist = next(step for step in steps if step.get("name") == "Upload v2 review ledger inputs")
-    persist_retry = next(step for step in steps if step.get("name") == "Retry upload v2 review ledger inputs")
     build_index = next(i for i, step in enumerate(steps) if step.get("name") == "Build v2 review effectiveness ledger")
     upload_index = next(i for i, step in enumerate(steps) if step.get("name") == "Upload v2 review effectiveness ledger")
 
@@ -66,12 +64,6 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     assert "uses" not in input_publish
     assert "pr-size-preflight.json" in input_publish["env"]["PREFLIGHT"]
     assert "install-result.json" in input_publish["env"]["INSTALL"]
-    assert persist["continue-on-error"] is True
-    assert persist_retry["continue-on-error"] is True
-    assert persist_retry["if"] == "always() && steps.persist-ledger-input.outcome == 'failure'"
-    assert persist["env"]["ARTIFACT_NAME"] == persist_retry["env"]["ARTIFACT_NAME"]
-    assert "--tier d1" in persist["run"] and "--tier d1" in persist_retry["run"]
-    assert persist["env"]["PREFLIGHT"] == "${{ runner.temp }}/review-ledger-input/pr-size-preflight.json"
     assert "needs.quality.outputs.ledger_input_bundle" in input_download["env"]["LEDGER_INPUT_BUNDLE"]
     assert input_download["env"]["DEST"] == "${{ runner.temp }}/review-ledger-input"
     assert "ARTIFACT_PREFIX" not in input_download.get("env", {})

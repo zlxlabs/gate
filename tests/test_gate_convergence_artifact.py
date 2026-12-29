@@ -1,4 +1,4 @@
-"""Cross-process producer/consumer contract tests for convergence receipts."""
+"""Cross-process disposition receipt and terminal envelope contract tests."""
 
 import argparse
 import hashlib
@@ -102,31 +102,6 @@ def _producer_env(**extra):
     return env
 
 
-def _receipt(scope=SCOPE, *, run_id=1, run_attempt=1, digest="a", verdict="pass", p1_ids=(), artifact=None, source_attempt=None, reported=None):
-    digest = digest * 64 if len(digest) == 1 else digest
-    epoch = CONV.derive_epoch(scope)
-    processing = CONV.ProcessingKey(scope.repository_id, scope.pr_number, run_id, run_attempt)
-    artifact = artifact or f"primary-audit-{run_id}-{run_attempt}"
-    return CONV.Receipt(
-        schema_version=1,
-        scope=scope,
-        epoch=epoch,
-        processing_key=processing,
-        round_key=CONV.RoundKey(epoch, run_id, digest),
-        event_id=CONV._event_id(epoch=epoch, run_id=run_id, run_attempt=run_attempt, audit_digest=digest),
-        run_id=run_id,
-        run_attempt=run_attempt,
-        audit_digest=digest,
-        verdict=verdict,
-        coverage_status="complete",
-        p1_ids=tuple(p1_ids),
-        p1_findings=tuple((finding_id, "major", "inferred") for finding_id in p1_ids),
-        source_attempt=run_attempt if source_attempt is None else source_attempt,
-        artifact_id=artifact,
-        reported_decision=reported,
-    )
-
-
 def _scoped_audit(scope=SCOPE, *, run_id=77, run_attempt=1, verdict="pass"):
     return {
         "kind": "primary_review", "schema_version": 1,
@@ -141,166 +116,32 @@ def _scoped_audit(scope=SCOPE, *, run_id=77, run_attempt=1, verdict="pass"):
     }
 
 
-def _receipt_from_payload(payload):
-    scope = CONV.Scope(**payload["scope"])
-    return CONV.Receipt(
-        schema_version=payload["schema_version"],
-        scope=scope,
-        epoch=payload["epoch"],
-        processing_key=CONV.ProcessingKey(*payload["processing_key"]),
-        round_key=CONV.RoundKey(*payload["round_key"]),
-        event_id=payload["event_id"],
-        run_id=payload["run_id"],
-        run_attempt=payload["run_attempt"],
-        audit_digest=payload["audit_digest"],
-        verdict=payload["verdict"],
-        coverage_status=payload.get("coverage_status", "unknown"),
-        p1_ids=tuple(payload["p1_ids"]),
-        p1_findings=tuple(tuple(item) for item in payload.get("p1_findings", ())),
-        source_attempt=payload["source_attempt"],
-        artifact_id=payload["artifact_id"],
-        artifact_name=payload["artifact_name"],
-        receipt_kind=payload["receipt_kind"],
-        reported_decision=payload["decision"],
-        reported_clean_streak=payload["clean_streak"],
-        reported_eligible_rounds=payload["eligible_rounds"],
-    )
-
-
-def test_aggregate_cli_receipt_bytes_validate_and_replay(capfd, tmp_path):
+def test_aggregate_cli_terminal_bytes_preserve_review_attempt(tmp_path):
     audit = _scoped_audit()
-    audit_bytes = json.dumps(audit, indent=2, ensure_ascii=False).encode("utf-8") + b"\n"
-    audit_dir = tmp_path / "primary-audit"
-    audit_dir.mkdir()
-    (audit_dir / "primary-review-audit.json").write_bytes(audit_bytes)
-    summary_path = tmp_path / "summary.md"
-    terminal_path = tmp_path / "gate-terminal.json"
-    receipt_path = tmp_path / "convergence-receipt" / "convergence-receipt.json"
-    artifact_name = f"primary-audit-v2-{SCOPE.repository_id}-{SCOPE.head_sha}-77-1"
-    argv = [
-        sys.executable, str(AGGREGATE_PATH),
-        "--quality-result", "success", "--primary-result", "success",
-        "--preflight-result", "success",
-        "--runner", "self", "--is-draft", "false", "--review-expected", "true",
-        "--pr-author-json", json.dumps("zj1123581321"),
-        "--repository-id", str(SCOPE.repository_id), "--repository", "zlxlabs/gate",
-        "--head-sha", SCOPE.head_sha, "--run-id", "77", "--run-attempt", "1",
-        "--pr-number", str(SCOPE.pr_number), "--audit-source-attempt", "1",
-        "--audit-artifact-name", artifact_name, "--audit-dir", str(audit_dir),
-        "--summary-path", str(summary_path), "--terminal-path", str(terminal_path),
-        "--convergence-receipt-path", str(receipt_path),
-    ]
-
-    completed = subprocess.run(argv, check=True, env=os.environ.copy())
-    stdout, stderr = capfd.readouterr()
-    assert completed.args == argv
-    assert "Convergence receipt: produced" in stdout
-    assert stderr == ""
-
-    payload_bytes = receipt_path.read_bytes()
-    payload = json.loads(payload_bytes)
-    expected_digest = CONV.canonical_audit_digest(audit)
-    assert payload["audit_digest"] == expected_digest
-    assert payload_bytes == json.dumps(
-        payload, sort_keys=True, separators=(",", ":")
-    ).encode("utf-8")
-    receipt = _receipt_from_payload(payload)
-    CONV.validate_receipt(receipt, SCOPE)
-
-    audit_digest = expected_digest
-    primary = CONV.CanonicalPrimary(
-        schema_version=1, repository_id=SCOPE.repository_id,
-        pr_number=SCOPE.pr_number, head_sha=SCOPE.head_sha,
-        run_id=77, run_attempt=1, verdict="pass", p1_ids=(),
-    )
-    decision = CONV.evaluate_round(
-        state=CONV.initial_state(SCOPE), scope=SCOPE, primary=primary,
-        audit_digest=audit_digest, waiver_receipts=(),
-        processing_key=CONV.ProcessingKey(SCOPE.repository_id, SCOPE.pr_number, 77, 1),
-    )
-    replayed = CONV.replay_receipts(scope=SCOPE, receipts=(receipt,))
-    assert (replayed.clean_streak, replayed.eligible_rounds, replayed.unavailable_streak) == (
-        decision.state.clean_streak,
-        decision.state.eligible_rounds,
-        decision.state.unavailable_streak,
-    )
-
-
-def test_aggregate_cli_p1_receipt_bytes_validate_and_replay(tmp_path):
-    audit = _scoped_audit(verdict="fail")
-    audit["result"]["findings"] = [{
-        "id": "p1", "severity": "major", "trigger_kind": "inferred",
-        "file": "src/lock.py", "line": 12, "category": "correctness",
-    }]
     audit_dir = tmp_path / "primary-audit"
     audit_dir.mkdir()
     (audit_dir / "primary-review-audit.json").write_bytes(json.dumps(audit, indent=2).encode() + b"\n")
-    receipt_path = tmp_path / "convergence-receipt" / "convergence-receipt.json"
-    completed = subprocess.run(
-        [
-            sys.executable, str(AGGREGATE_PATH), "--quality-result", "success",
-            "--primary-result", "failure", "--runner", "self", "--is-draft", "false",
-            "--pr-author-json", json.dumps("zj1123581321"),
-            "--review-expected", "true", "--repository-id", "123", "--repository", "zlxlabs/gate",
-            "--head-sha", SCOPE.head_sha, "--run-id", "77", "--run-attempt", "1",
-            "--pr-number", "42", "--audit-source-attempt", "1",
-            "--audit-artifact-name", "primary-audit-v2-123-h-77-1", "--audit-dir", str(audit_dir),
-            "--convergence-receipt-path", str(receipt_path),
-        ],
-        check=False, capture_output=True, text=True,
+    terminal_path = tmp_path / "gate-terminal.json"
+    artifact_name = f"primary-audit-v2-{SCOPE.repository_id}-{SCOPE.head_sha}-77-1"
+    subprocess.run([
+        sys.executable, str(AGGREGATE_PATH),
+        "--quality-result", "success", "--primary-result", "success",
+        "--preflight-result", "success", "--runner", "self", "--is-draft", "false",
+        "--review-expected", "true", "--pr-author-json", '"zj1123581321"',
+        "--repository-id", str(SCOPE.repository_id), "--repository", "zlxlabs/gate",
+        "--head-sha", SCOPE.head_sha, "--run-id", "77", "--run-attempt", "2",
+        "--pr-number", str(SCOPE.pr_number), "--audit-source-attempt", "1",
+        "--audit-artifact-name", artifact_name, "--audit-dir", str(audit_dir),
+        "--terminal-path", str(terminal_path),
+    ], check=True, capture_output=True, env=_producer_env())
+    terminal = json.loads(terminal_path.read_bytes())
+    assert terminal["kind"] == "gate_terminal"
+    assert terminal["gate_result"] == "pass"
+    assert (terminal["repository_id"], terminal["pr_number"], terminal["head_sha"]) == (
+        SCOPE.repository_id, SCOPE.pr_number, SCOPE.head_sha,
     )
-    assert completed.returncode == 1
-    payload_bytes = receipt_path.read_bytes()
-    payload = json.loads(payload_bytes)
-    assert payload["p1_findings"] == [["p1", "major", "inferred", "src/lock.py", 12, "correctness"]]
-    assert payload_bytes == json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-    receipt = _receipt_from_payload(payload)
-    CONV.validate_receipt(receipt, SCOPE)
-    replayed = CONV.replay_receipts(scope=SCOPE, receipts=(receipt,))
-    assert (replayed.clean_streak, replayed.eligible_rounds) == (0, 1)
-
-
-def test_producer_payload_preserves_all_attempt_guards(tmp_path):
-    audit = {
-        "kind": "primary_review", "schema_version": 1,
-        "repository_id": 123, "head_sha": SCOPE.head_sha, "run_id": 77,
-        "run_attempt": 1, "pr": 42, "verdict": "pass", "reviewer": "codex",
-        "result": {"findings": [{
-            "id": "p1", "severity": "major", "trigger_kind": "inferred",
-            "file": "src/lock.py", "line": 12, "category": "correctness",
-        }]},
-    }
-    audit_bytes = json.dumps(audit, sort_keys=True, separators=(",", ":")).encode() + b"\n"
-    audit_path = tmp_path / "primary-audit.json"
-    output_path = tmp_path / "receipt.json"
-    audit_path.write_bytes(audit_bytes)
-    epoch = CONV.derive_epoch(SCOPE)
-    runner = (
-        "import hashlib, importlib.util, json, os, sys\n"
-        "from pathlib import Path\n"
-        "spec=importlib.util.spec_from_file_location('gate_aggregate_subprocess', sys.argv[1])\n"
-        "mod=importlib.util.module_from_spec(spec); sys.modules[spec.name]=mod; spec.loader.exec_module(mod)\n"
-        "assert os.environ['GATE_TIER']=='internal' and os.environ['GATE_ARTIFACT']=='primary-audit-v1-1'\n"
-        "raw=Path(sys.argv[2]).read_bytes(); audit=json.loads(raw)\n"
-        "scope=mod._CONVERGENCE.Scope(**json.loads(os.environ['GATE_SCOPE']))\n"
-        "identity=mod.Identity(123, scope.head_sha, 77, 2, 42)\n"
-        "out=mod.evaluate(quality_result='success', primary_result='success', runner='self', is_draft=False, review_expected=True, audit=audit, audit_error=None, identity=identity, pr_author='zj1123581321', audit_source_attempt=1, audit_artifact_name=os.environ['GATE_ARTIFACT'], scope=scope, audit_digest=hashlib.sha256(raw).hexdigest())\n"
-        "Path(sys.argv[3]).write_bytes(json.dumps(out.convergence_envelope, sort_keys=True, separators=(',', ':')).encode() + b'\\n')\n"
-    )
-    argv = [
-        sys.executable,
-        "-c", runner, str(AGGREGATE_PATH), str(audit_path), str(output_path),
-    ]
-    env = {"PATH": os.environ["PATH"], "GATE_TIER": "internal", "GATE_ARTIFACT": "primary-audit-v1-1", "GATE_SCOPE": json.dumps(SCOPE.as_dict(), sort_keys=True)}
-    completed = subprocess.run(argv, check=True, capture_output=True, text=True, env=env)
-    assert completed.args == argv
-    payload_bytes = output_path.read_bytes()
-    payload = json.loads(payload_bytes)
-    assert payload_bytes.endswith(b"\n") and payload["scope"] == SCOPE.as_dict()
-    assert (payload["epoch"], payload["source_attempt"], payload["artifact_name"]) == (epoch, 1, "primary-audit-v1-1")
-    assert payload["audit_digest"] == hashlib.sha256(audit_bytes).hexdigest()
-    assert env["GATE_TIER"] == "internal" and env["GATE_ARTIFACT"] == "primary-audit-v1-1"
-    CONV.validate_scope(CONV.Scope(**payload["scope"]))
+    assert (terminal["run_id"], terminal["run_attempt"]) == (77, 2)
+    assert terminal["audit"] == {"available": True, "source_attempt": 1, "artifact_name": artifact_name}
 
 
 def test_audit_digest_is_canonical_not_raw_bytes():
@@ -766,27 +607,6 @@ def test_disposition_producer_rejects_non_inferred_trigger_kind(tmp_path, trigge
     assert "finding_id must identify an inferred P1 finding" in failed.stderr
 
 
-def test_convergence_receipt_bytes_preserve_trigger_kind_for_replay():
-    audit = _scoped_audit(verdict="fail")
-    audit["result"]["findings"] = [{
-        "id": "p1", "severity": "major", "trigger_kind": "inferred",
-        "file": "src/lock.py", "line": 12, "category": "correctness",
-    }]
-    identity = AGG.Identity(123, SCOPE.head_sha, 77, 1, 42)
-    digest = CONV.canonical_audit_digest(audit)
-    outcome = AGG.evaluate(
-        quality_result="success", primary_result="failure", runner="self",
-        is_draft=False, review_expected=True, audit=audit, audit_error=None,
-        identity=identity, pr_author="zj1123581321", audit_source_attempt=1,
-        audit_artifact_name="primary-audit-v2-1",
-        scope=SCOPE, audit_digest=digest,
-    )
-    payload = outcome.convergence_receipt.as_dict()
-    assert payload["p1_findings"] == [["p1", "major", "inferred", "src/lock.py", 12, "correctness"]]
-    replayed = CONV.replay_receipts(scope=SCOPE, receipts=(_receipt_from_payload(payload),))
-    assert (replayed.clean_streak, replayed.eligible_rounds) == (0, 1)
-
-
 def _failing_runtime_audit(*, duration_ms, run_attempt, findings=None):
     findings = findings or [{
         "id": "p1", "severity": "major", "trigger_kind": "inferred",
@@ -917,34 +737,6 @@ def test_legacy_raw_bytes_receipt_can_resolve_with_counterevidence():
     }
 
 
-def test_aggregate_envelope_preserves_scope_attempt_artifact_and_digest():
-    identity = AGG.Identity(repository_id=123, head_sha=SCOPE.head_sha, run_id=77, run_attempt=2, pr=42)
-    audit = {
-        "kind": "primary_review", "schema_version": 1,
-        "repository_id": 123, "head_sha": SCOPE.head_sha, "run_id": 77,
-        "run_attempt": 1, "pr": 42, "verdict": "pass", "reviewer": "codex",
-        "result": {"findings": [{
-            "id": "p1", "severity": "major", "trigger_kind": "inferred",
-            "file": "src/lock.py", "line": 12, "category": "correctness",
-        }, {"id": "p2", "severity": "minor"}]},
-    }
-    raw = json.dumps(audit, indent=2).encode("utf-8")
-    digest = hashlib.sha256(raw).hexdigest()
-    outcome = AGG.evaluate(
-        quality_result="success", primary_result="success", runner="self",
-        is_draft=False, review_expected=True, audit=audit, audit_error=None,
-        identity=identity, pr_author="zj1123581321", audit_source_attempt=1,
-        audit_artifact_name="primary-audit-v1-1", scope=SCOPE, audit_digest=digest,
-    )
-    envelope = outcome.convergence_envelope
-    assert envelope["schema_version"] == 1
-    assert envelope["kind"] == "gate_convergence_round"
-    assert envelope["scope"] == SCOPE.as_dict()
-    assert envelope["audit_digest"] == digest
-    assert (envelope["source_attempt"], envelope["artifact_name"]) == (1, "primary-audit-v1-1")
-    assert envelope["state"]["clean_streak"] == 0
-
-
 def _aggregate_case(audit, *, primary_result="success", identity=None):
     identity = identity or AGG.Identity(repository_id=123, head_sha=SCOPE.head_sha, run_id=77, run_attempt=2, pr=42)
     raw = json.dumps(audit, sort_keys=True, separators=(",", ":")).encode() + b"\n"
@@ -966,9 +758,10 @@ def test_handoff_requires_known_finding_severity_and_verified_identity(finding):
     }
     outcome = _aggregate_case(audit)
     if finding.get("severity") in ("minor", "nit"):
-        assert outcome.convergence_envelope is not None
+        assert outcome.disposition_audit is not None
+        assert outcome.disposition_audit.primary_p1_ids == ()
     else:
-        assert outcome.convergence_envelope is None and outcome.reason_code == "audit_invalid"
+        assert outcome.disposition_audit is None and outcome.reason_code == "audit_invalid"
 
 
 def test_handoff_rejects_identity_and_job_verdict_mismatch():
@@ -978,58 +771,11 @@ def test_handoff_rejects_identity_and_job_verdict_mismatch():
         "verdict": "pass", "reviewer": "codex", "result": {"findings": []},
     }
     bad_identity = dict(audit, repository_id=999)
-    assert _aggregate_case(bad_identity).convergence_envelope is None
-    assert _aggregate_case(dict(audit, verdict="fail"), primary_result="success").convergence_envelope is None
-
-
-def test_multiple_runs_same_head_replay_in_run_id_order():
-    later = _receipt(run_id=2, digest="2")
-    earlier = _receipt(run_id=1, digest="1")
-    forward = CONV.replay_receipts(scope=SCOPE, receipts=[later, earlier])
-    reverse = CONV.replay_receipts(scope=SCOPE, receipts=[earlier, later])
-    assert forward.as_dict() == reverse.as_dict()
-    assert forward.decision == "converged"
-
-
-def test_rerun_failed_reuses_audit_without_double_counting():
-    first = _receipt(run_id=3, run_attempt=1, digest="3", source_attempt=1, artifact="primary-audit-3-1")
-    rerun = _receipt(run_id=3, run_attempt=2, digest="3", source_attempt=1, artifact="primary-audit-3-1")
-    state = CONV.replay_receipts(scope=SCOPE, receipts=[rerun, first])
-    assert (state.clean_streak, state.eligible_rounds) == (1, 1)
-
-
-def test_parallel_receipts_are_order_independent_and_conflicts_fail_closed():
-    one = _receipt(run_id=4, digest="4")
-    two = _receipt(run_id=5, digest="5")
-    assert CONV.replay_receipts(scope=SCOPE, receipts=[one, two]).as_dict() == CONV.replay_receipts(scope=SCOPE, receipts=[two, one]).as_dict()
-    conflict = _receipt(run_id=4, digest="4", artifact="other-artifact")
-    assert CONV.replay_receipts(scope=SCOPE, receipts=[one, conflict]).decision == "fail_closed"
-
-
-def test_replay_uses_receipt_bytes_not_reported_counters():
-    receipt = _receipt(run_id=6, digest="6", reported="manual_required")
-    receipt = CONV.Receipt(**{**receipt.__dict__, "reported_clean_streak": 999, "reported_eligible_rounds": 999})
-    state = CONV.replay_receipts(scope=SCOPE, receipts=[receipt])
-    assert (state.clean_streak, state.eligible_rounds) == (1, 1)
-
-
-def test_scope_change_excludes_old_epoch_receipts_from_replay():
-    changed = _scope(head_sha="n" * 40)
-    old = _receipt(SCOPE, run_id=7, digest="7")
-    current = _receipt(changed, run_id=8, digest="8")
-    state = CONV.replay_receipts(scope=changed, receipts=[old, current])
-    assert state.epoch == CONV.derive_epoch(changed)
-    assert (state.clean_streak, state.eligible_rounds) == (1, 1)
-
-
-def test_receipt_source_attempt_artifact_and_epoch_guards_fail_closed_together():
-    receipt = _receipt(run_id=9, digest="9", source_attempt=1)
-    with pytest.raises(CONV.ReceiptValidationError):
-        CONV.validate_receipt(replace(receipt, source_attempt=2), SCOPE)
-    with pytest.raises(CONV.ReceiptValidationError):
-        CONV.validate_receipt(replace(receipt, artifact_name=receipt.artifact_id, artifact_id="other"), SCOPE)
-    with pytest.raises(CONV.ReceiptValidationError):
-        CONV.validate_receipt(replace(receipt, epoch="0" * 64), SCOPE)
+    wrong_identity = _aggregate_case(bad_identity)
+    wrong_verdict = _aggregate_case(dict(audit, verdict="fail"), primary_result="success")
+    for outcome in (wrong_identity, wrong_verdict):
+        assert outcome.disposition_audit is None
+        assert outcome.gate_result == "unavailable"
 
 
 def _terminal_record(run_id):

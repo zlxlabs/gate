@@ -403,7 +403,6 @@ def _fake_silo(tmp_path: Path) -> Path:
     [
         ("primary", "Upload canonical primary audit", "primary-audit"),
         ("primary", "Upload primary review diagnostics", "primary-diagnostics"),
-        ("gate", "Upload convergence receipt", "convergence-receipt"),
         ("gate", "Upload gate terminal envelope", "gate-terminal"),
         ("ledger", "Upload v2 review effectiveness ledger", "review-ledger"),
     ],
@@ -424,7 +423,6 @@ def test_silo_down_produces_deferred_rows_and_fails_the_step_only(tmp_path, job,
         "REPO_ID": "123",
         "AUDIT_PATH": str(source),
         "DIAGNOSTICS_DIR": str(tmp_path / "diag"),
-        "RECEIPT_DIR": str(tmp_path / "receipt"),
         "TERMINAL_PATH": str(source),
         "LEDGER_PATH": str(source),
     }

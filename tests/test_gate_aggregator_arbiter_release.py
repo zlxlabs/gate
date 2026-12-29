@@ -18,7 +18,6 @@ import pytest
 
 from test_gate_aggregator import (
     AGG,
-    CONV,
     IDENTITY,
     _DIGEST_A,
     _base_kwargs,
@@ -734,22 +733,18 @@ def test_receipt_rows_stay_byte_identical_when_a_release_is_also_applied():
     assert with_release.reason_code == "arbiter_release_resolved"
 
 
-def test_effective_remaining_is_what_convergence_counts():
+def test_effective_remaining_is_what_the_gate_adjudicates():
     audit = _audit()
-    scope = _scope_for(audit)
-    state = CONV.initial_state(scope)
     blocked = _evaluate(audit, None)
     released = _evaluate(audit, _release(audit, _bound_record(audit, _overturn())))
-    assert blocked.convergence_envelope["state"]["clean_streak"] == 0
-    assert released.convergence_envelope["state"]["clean_streak"] == 1
-    # The envelope state has no remaining field; the round decision carries the
-    # effective remaining that the streak was computed from.
-    assert "remaining_p1_ids" not in released.convergence_envelope["state"]
-    # A second uncovered finding keeps the streak at 0.
+    assert blocked.disposition_audit.remaining_p1_ids == ("p1",)
+    assert blocked.gate_result == "fail"
+    assert released.disposition_audit.remaining_p1_ids == ()
+    assert released.gate_result == "pass"
     two = _audit(_finding("p1"), _finding("p2", line=20))
     partial = _evaluate(two, _release(two, _bound_record(two, _overturn("p1"))))
-    assert partial.convergence_envelope["state"]["clean_streak"] == 0
-    assert state.clean_streak == 0
+    assert partial.disposition_audit.remaining_p1_ids == ("p2",)
+    assert partial.gate_result == "fail"
 
 
 def test_release_stays_bound_to_audit_digest():

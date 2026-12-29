@@ -281,7 +281,7 @@ if _RELEASE is None:
 
 from gate_aggregate_decision import (  # noqa: E402
     _CONVERGENCE_SCOPE_FIELDS, _canonical_p1_findings,
-    _convergence_scope_from_audit, build_convergence_envelope,
+    _convergence_scope_from_audit,
     build_synthetic_audit, build_terminal_envelope, evaluate,
     validate_audit_identity,
 )
@@ -300,7 +300,6 @@ def _gate_io_ports() -> SimpleNamespace:
         _patch_issue_comment=_patch_issue_comment,
         _delete_issue_comment=_delete_issue_comment,
         _read_audit_file=_read_audit_file,
-        _write_convergence_receipt=_write_convergence_receipt,
         _read_disposition_zip=_read_disposition_zip,
         _fetch_github_disposition_receipts=_fetch_github_disposition_receipts,
         _silo_configured=_silo_configured,
@@ -337,7 +336,6 @@ def _terminal_history_ports() -> SimpleNamespace:
         _patch_issue_comment=_patch_issue_comment,
         _delete_issue_comment=_delete_issue_comment,
         _read_audit_file=_read_audit_file,
-        _write_convergence_receipt=_write_convergence_receipt,
         _read_disposition_zip=_read_disposition_zip,
         _fetch_github_disposition_receipts=_fetch_github_disposition_receipts,
         _silo_configured=_silo_configured,
@@ -424,10 +422,6 @@ def _rendering_ports() -> SimpleNamespace:
 
 def _read_audit_file(audit_dir: Optional[Path]) -> tuple[Any, Optional[str], Optional[bytes]]:
     return _GATE_IO._read_audit_file(audit_dir=audit_dir, _ports=_gate_io_ports())
-
-
-def _write_convergence_receipt(path: str, receipt: Any) -> None:
-    return _GATE_IO._write_convergence_receipt(path=path, receipt=receipt, _ports=_gate_io_ports())
 
 
 # The status panel is the only aggregate PR comment. It is a marker-located
@@ -706,26 +700,10 @@ def _finish(
     review_expected: Optional[bool] = None, is_draft: Optional[bool] = None, runner: Optional[str] = None,
     primary_audit: Any = None,
     pr_number: Optional[int] = None, panel_delivery_path: Optional[str] = None,
-    convergence_receipt_path: Optional[str] = None,
-    convergence_missing_scope_fields: tuple[str, ...] = (),
 ) -> int:
     """Shared tail for both the normal and the malformed-input paths through
     `main()`: render + print + (optionally) persist the Step Summary, emit
     ::notice::/::error:: annotations, and map ok -> exit code."""
-    convergence_note = ""
-    if convergence_receipt_path:
-        if outcome.convergence_receipt is not None:
-            _write_convergence_receipt(convergence_receipt_path, outcome.convergence_receipt)
-            convergence_note = "\nConvergence receipt: produced (`convergence-receipt.json`).\n"
-        elif convergence_missing_scope_fields:
-            fields = ", ".join(convergence_missing_scope_fields)
-            convergence_note = (
-                "\nConvergence receipt: not produced (reason: canonical primary audit is missing "
-                f"scope field(s): `{fields}`).\n"
-            )
-        else:
-            reason = outcome.reason_code or outcome.classification or "canonical primary round was unavailable"
-            convergence_note = f"\nConvergence receipt: not produced (reason: `{reason}`).\n"
     summary = scrub_for_publish(
         render_summary(
             outcome, repository=repository, identity=identity, is_draft=is_draft,
@@ -733,7 +711,6 @@ def _finish(
         ),
         runtime_values=runtime_values_from_environment(),
     )
-    summary += convergence_note
     classification = outcome.classification if outcome.classification in TERMINAL_CLASSIFICATION_DOMAIN else "integration_error"
     reason_code = outcome.reason_code if outcome.reason_code in TERMINAL_REASON_DOMAIN else "audit_invalid"
     gate_result = outcome.gate_result if outcome.gate_result in GATE_RESULT_DOMAIN else ("pass" if outcome.ok else "fail")
@@ -818,11 +795,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
     parser.add_argument("--audit-dir", type=Path, default=None)
     parser.add_argument("--audit-artifact-name", default=None)
     parser.add_argument("--terminal-path", default=None, help="gate-terminal.json output path")
-    parser.add_argument(
-        "--convergence-receipt-path",
-        default=None,
-        help="immutable convergence-receipt.json output path",
-    )
     parser.add_argument("--panel-delivery-path", default=None, help="durable status-panel delivery diagnostic JSON output path")
     parser.add_argument("--summary-path", default=None, help="$GITHUB_STEP_SUMMARY")
     parser.add_argument("--publish-only", action="store_true", help="publish the panel after terminal artifact upload")
@@ -915,7 +887,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         pr_author = json.loads(args.pr_author_json) if args.pr_author_json is not None else None
     except json.JSONDecodeError:
         pr_author = None
-    scope, missing_scope_fields = _convergence_scope_from_audit(audit, identity)
+    scope, _ = _convergence_scope_from_audit(audit, identity)
     legacy_raw_audit_digest = hashlib.sha256(audit_bytes).hexdigest() if audit_bytes is not None else None
     if isinstance(audit, dict):
         audit_digest = _CONVERGENCE.canonical_audit_digest(audit)
@@ -981,6 +953,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         identity=identity,
         repository=args.repository,
         audit_source_attempt=audit_source_attempt,
+        tier=scope.tier if scope is not None else None,
     )
     outcome = evaluate(
         quality_result=args.quality_result,
@@ -1066,8 +1039,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         primary_audit=audit,
         pr_number=identity.pr,
         panel_delivery_path=args.panel_delivery_path,
-        convergence_receipt_path=args.convergence_receipt_path,
-        convergence_missing_scope_fields=missing_scope_fields,
     )
 
 

@@ -29,8 +29,8 @@ CI_JOBS = ("quality", "preflight")
 REVIEW_JOBS = ("primary", "ledger", "advisor", "reply_arbiter_enforce")
 TARGET_JOBS = CI_JOBS + REVIEW_JOBS
 
-# The pre-#1724 runs-on parts, verbatim (base commit ea62830).
-_GUARD_CONTROL = """(inputs.runner == 'self' && inputs.control_runner != 'github-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository))"""
+# The pre-#1724 runner slots, with the current PR author guards.
+_GUARD_CONTROL = """(inputs.runner == 'self' && inputs.control_runner != 'github-hosted' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"')))"""
 _GUARD_AUTHOR = """(inputs.runner == 'self' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"')"""
 _GUARD_CI = """(inputs.runner == 'self' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(toJSON(github.event.pull_request.user.login), '"') && endsWith(toJSON(github.event.pull_request.user.login), '"') && toJSON(github.event.pull_request.user.login) != '""' && toJSON(github.event.pull_request.user.login) != '"dependabot[bot]"')))"""
 PRE_CHANGE = {
@@ -116,7 +116,7 @@ def test_runs_on_parts_match_the_pre_change_baseline():
     raw, _ = _workflow()
     for job, (old_guard, old_labels) in PRE_CHANGE.items():
         guard, slot, hosted = _split(str(raw["jobs"][job]["runs-on"]))
-        # Same guard => same branch everywhere; same slot => empty input is a no-op.
+        # Preserve the routing guard and the runner labels with empty inputs.
         assert guard == old_guard, job
         assert _render_slot(hosted, "") == ["ubuntu-latest"], job
         assert _render_slot(slot, "") == old_labels, job

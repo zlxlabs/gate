@@ -281,7 +281,7 @@ def test_manifest_producer_emits_absent_empty_and_populated_payloads(tmp_path):
         }
 
 
-def test_archive_workflow_shell_preserves_d3_outputs_at_silo_boundary(tmp_path):
+def test_archive_workflow_shell_preserves_diagnostics_at_silo_boundary(tmp_path):
     repo_id, head, run_id, attempt = "1326603956", "a" * 40, "32446501755", "1"
     state, wrapper = tmp_path / "silo.json", tmp_path / "silo_store_fake.py"
     wrapper.write_text('''import base64, io, json, os, sys
@@ -303,25 +303,18 @@ try: rc = store.main()
 finally: path.write_text(json.dumps(state))
 sys.exit(rc)
 ''', encoding="utf-8")
-    base = tmp_path / "artifacts"
-    primary, convergence = (base / name for name in ("primary", "convergence"))
+    primary = tmp_path / "artifacts" / "primary"
     primary.mkdir(parents=True)
     raw = primary / "attempt-1-codex-sub-raw-output.txt"
     raw.write_bytes(b"provider raw\n\xff")
     (primary / "unexpected-provider.stderr").write_bytes(b"opaque\x00diagnostic")
     _run_manifest(_manifest_program(), primary, 1)
-    convergence.mkdir()
-    (convergence / "convergence-receipt.json").write_bytes(b'{"receipt":"producer bytes"}\n')
-    panel = base / "gate-status-panel-delivery.json"
-    panel.write_bytes(b'{"delivery":"producer bytes"}\n')
 
     jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
-    steps = jobs["primary"]["steps"] + jobs["gate"]["steps"]
+    steps = jobs["primary"]["steps"]
 
     sources = [
         ("Archive primary review diagnostics permanently", primary, "DIAGNOSTICS_DIR", f"primary-review-diagnostics-v2-{repo_id}-{head}-{run_id}-{attempt}"),
-        ("Archive convergence receipt permanently", convergence, "RECEIPT_DIR", f"gate-convergence-receipt-v1-{repo_id}-{head}-{run_id}-{attempt}"),
-        ("Archive gate status panel delivery diagnostic permanently", panel, "PANEL_PATH", f"gate-status-panel-delivery-v1-{repo_id}-{head}-{run_id}-{attempt}"),
     ]
     expected = {}
     for label, source, variable, name in sources:
@@ -346,7 +339,7 @@ sys.exit(rc)
     puts = {key for method, key in saved["calls"] if method == "PUT"}
     gets = {key for method, key in saved["calls"] if method == "GET"}
     assert puts == gets == set(expected)
-    assert [args[0] for args in saved["argv"]] == ["put-dir", "put-dir", "put"]
+    assert [args[0] for args in saved["argv"]] == ["put-dir"]
     assert saved["argv"][0][-2:] == ["--empty", "skip"]
     for key, payload in expected.items():
         if payload is None:
