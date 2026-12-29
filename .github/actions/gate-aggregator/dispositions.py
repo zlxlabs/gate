@@ -279,11 +279,9 @@ def _consume_neighbor_disposition(
             ),
         )
     match_id, finding = matches[0]
-    if finding.get("trigger_kind") != "inferred":
-        return _disposition_status(
-            receipt, valid=False, active=False,
-            reason="finding_trigger_not_inferred",
-        )
+    # The neighbor key omits category, so an ordinary finding may now be security or test_integrity.
+    if (rejection := _GATE_ACTION.disposition_release_rejection(finding, receipt.disposition)) is not None:
+        return _disposition_status(receipt, valid=False, active=False, reason=rejection)
     return _disposition_status(
         receipt, valid=True, active=True,
         reason=f"active_{receipt.disposition.replace('-', '_')}",
@@ -492,30 +490,26 @@ def validate_disposition_receipt(
             if ambiguous is not None:
                 return ambiguous
 
-    if isinstance(finding, dict):
-        finding_severity = finding.get("severity")
-        finding_trigger_kind = finding.get("trigger_kind")
-        resolved_id = finding.get("id")
-    else:
-        finding_severity = finding[1] if isinstance(finding, tuple) and len(finding) >= 2 else None
-        finding_trigger_kind = finding[2] if isinstance(finding, tuple) and len(finding) >= 3 else None
-        resolved_id = finding[0] if isinstance(finding, tuple) and finding else None
+    # Legacy three-field tuples remain readable, but cannot authorize release
+    # without a category. Check the bound finding, not the receipt's fields.
+    if isinstance(finding, tuple):
+        finding = _primary_finding_record(finding)
     if finding is None or (
-        finding_severity not in P1_SEVERITIES
+        finding.get("severity") not in P1_SEVERITIES
         and not (
             _GATE_ACTION.gate_covered(receipt.finding_id, gate_actions)
-            or _GATE_ACTION.gate_covered(resolved_id, gate_actions)
+            or _GATE_ACTION.gate_covered(finding.get("id"), gate_actions)
         )
     ):
         return _disposition_status(
             receipt, valid=False, active=False,
             reason="finding_not_current_p1",
         )
-    if receipt.disposition == "false-positive" and finding_trigger_kind != "inferred":
-        return _disposition_status(
-            receipt, valid=False, active=False,
-            reason="finding_trigger_not_inferred",
-        )
+    # Retain historical rejected receipts as context only; they cannot cover a finding.
+    if receipt.disposition in ("false-positive", "deferred"):
+        rejection = _GATE_ACTION.disposition_release_rejection(finding, receipt.disposition)
+        if rejection is not None:
+            return _disposition_status(receipt, valid=False, active=False, reason=rejection)
     return _disposition_status(
         receipt, valid=True, active=True,
         reason=f"active_{receipt.disposition.replace('-', '_')}",

@@ -17,9 +17,8 @@ from typing import Any, Mapping
 P1_SEVERITIES = frozenset({"major", "blocker"})
 KNOWN_SEVERITIES = frozenset({"major", "blocker", "minor", "nit"})
 SUPPORTED_TIERS = ("personal", "internal", "saas")
-# gate_action values a receipt may release. "comment" findings never need a
-# receipt; "block" accepts only false-positive; "must_respond" accepts
-# false-positive or deferred (with a same-repo tracking issue).
+# Matrix eligibility only: a "block" action can accept false-positive, not
+# deferred. A finding with "blocker" severity cannot accept either receipt.
 COVERING_GATE_ACTIONS = frozenset({"block", "must_respond"})
 GATE_ACTION_VALUES = frozenset({"block", "must_respond", "comment"})
 GATE_ACTION_ISSUANCE_ERROR = (
@@ -129,13 +128,30 @@ def gate_covered(finding_id: Any, gate_actions: Mapping[str, str] | None) -> boo
     return bool(gate_actions) and gate_actions.get(finding_id) in COVERING_GATE_ACTIONS
 
 
+def disposition_release_rejection(finding: Mapping[str, Any], disposition: str) -> str | None:
+    """Check the target after binding it, independently of matrix eligibility."""
+    category = finding.get("category")
+    if not isinstance(category, str) or not category.strip():
+        return "finding_category_invalid"
+    if category in ("security", "test_integrity"):
+        return "protected_category_not_disposable"
+    if finding.get("severity") == "blocker":
+        return "blocker_not_releasable"
+    trigger_kind = finding.get("trigger_kind")
+    if disposition == "false-positive" and trigger_kind != "inferred":
+        return "finding_trigger_not_inferred"
+    if trigger_kind == "measured":
+        return "measured_finding_not_disposable"
+    return None
+
+
 def deferred_release_allowed(
     receipt: Any,
     *,
     primary: Any,
     gate_actions: Mapping[str, str] | None,
 ) -> bool:
-    """v1 blocking matrix: deferred releases only a must_respond finding.
+    """Check matrix eligibility for deferred, not the target's release policy.
 
     A v3 receipt carries ``finding_key`` as the binding target and a human
     ``finding_id`` that may drift across same-head reruns. Resolve the

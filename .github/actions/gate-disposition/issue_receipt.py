@@ -524,8 +524,12 @@ def _receipt_fields(args: argparse.Namespace, envelope: dict[str, Any]) -> dict[
         )
     if (coverage_error := _CONVERGENCE.gate_coverable_error(audit, matching)) is not None:
         raise ValueError(coverage_error)
-    if disposition == "false-positive" and matching.get("trigger_kind") != "inferred":
-        raise ValueError("finding_id must identify an inferred P1 finding")
+    # Reject owner-protected findings (security and test_integrity) before any evidence rerun.
+    rejection = _CONVERGENCE._GATE_ACTION.disposition_release_rejection(matching, disposition)
+    if rejection == "finding_trigger_not_inferred":
+        raise ValueError(f"{rejection.upper()}: finding_id must identify an inferred P1 finding")
+    if rejection is not None:
+        raise ValueError(f"{rejection.upper()}: finding {matching['id']!r} cannot be {disposition}")
     counterevidence = None
     if disposition == "false-positive":
         if counterevidence_raw is None or counterevidence_raw == "":
