@@ -201,14 +201,11 @@ def test_workflow_wires_signal_terminated_outputs():
     assert record["env"]["RUN_QUALITY_TERMINATION"] == "${{ steps.run-quality.outputs.termination }}"
     assert "caller_checks=signal_terminated" in record["run"]
     assert "other_failed" in record["run"]
-    consumers = [
-        s for s in raw["jobs"]["gate"]["steps"]
-        if "aggregate.py" in str(s.get("run", "")) and "QUALITY_RESULT" in str(s.get("env", ""))
-    ]
-    assert len(consumers) == 2
-    for step in consumers:
-        assert '--caller-signal "$QUALITY_CALLER_SIGNAL"' in step["run"]
-        assert step["env"]["QUALITY_CALLER_SIGNAL"] == "${{ needs.quality.outputs.caller_signal }}"
+    steps = {s.get("name"): s for s in raw["jobs"]["gate"]["steps"]}
+    aggregate = steps["Aggregate required verdict"]
+    assert '--caller-signal "$QUALITY_CALLER_SIGNAL"' in aggregate["run"]
+    assert aggregate["env"]["QUALITY_CALLER_SIGNAL"] == "${{ needs.quality.outputs.caller_signal }}"
+    assert "--caller-signal" not in steps["Publish gate status panel"]["run"]
 
 
 # ── producer: the helper runs the real run: blocks under `bash -e` ────────

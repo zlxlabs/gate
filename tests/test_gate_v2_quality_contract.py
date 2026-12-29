@@ -521,19 +521,15 @@ def test_quality_exposes_caller_checks_evidence_outputs():
     assert quality["outputs"]["preflight_result"] == (
         "${{ steps.caller-checks-outcome.outputs.preflight_result }}"
     )
-def test_gate_forwards_caller_checks_at_both_call_sites():
+def test_gate_forwards_raw_caller_checks_only_to_the_verdict():
     raw, _ = _load_workflow()
-    gate_steps = raw["jobs"]["gate"]["steps"]
-    consumers = [
-        s for s in gate_steps
-        if "aggregate.py" in str(s.get("run", "")) and "QUALITY_RESULT" in str(s.get("env", ""))
-    ]
-    assert len(consumers) == 2, "aggregate + publish-only call sites must both forward the evidence"
-    for step in consumers:
-        assert step["env"]["QUALITY_CALLER_CHECKS"] == "${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && needs.classify_pr_paths.outputs.reuse_caller_checks || needs.quality.outputs.caller_checks }}"
-        assert step["env"]["QUALITY_PREFLIGHT_RESULT"] == "${{ needs.preflight.outputs.preflight_result }}"
-        assert '--caller-checks "$QUALITY_CALLER_CHECKS"' in step["run"]
-        assert '--preflight-result "$QUALITY_PREFLIGHT_RESULT"' in step["run"]
+    steps = {s.get("name"): s for s in raw["jobs"]["gate"]["steps"]}
+    aggregate = steps["Aggregate required verdict"]
+    assert aggregate["env"]["QUALITY_CALLER_CHECKS"] == "${{ needs.quality.outputs.caller_checks }}"
+    assert aggregate["env"]["QUALITY_PREFLIGHT_RESULT"] == "${{ needs.preflight.outputs.preflight_result }}"
+    for flag, var in (("--caller-checks", "QUALITY_CALLER_CHECKS"), ("--preflight-result", "QUALITY_PREFLIGHT_RESULT")):
+        assert f'{flag} "${var}"' in aggregate["run"]
+        assert flag not in steps["Publish gate status panel"]["run"]
 def test_caller_checks_evidence_path_uses_no_log_keyword_matching():
     raw, _ = _load_workflow()
     record = next(s for s in _quality_steps(raw) if s.get("id") == "caller-checks-outcome")

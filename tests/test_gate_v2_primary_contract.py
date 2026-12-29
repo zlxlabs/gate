@@ -111,8 +111,7 @@ def test_observed_abandoned_primary_is_normalized_and_raw_value_is_preserved():
     raw, _ = _load_workflow()
     aggregate = next(s for s in raw["jobs"]["gate"]["steps"] if s.get("name") == "Aggregate required verdict")
     publish = next(s for s in raw["jobs"]["gate"]["steps"] if s.get("name") == "Publish gate status panel")
-    resolver = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Resolve v2 ledger artifacts")
-    for step in (aggregate, publish, resolver):
+    for step in (aggregate, publish):
         assert step["env"]["PRIMARY_RESULT"] == PRIMARY_RESULT_EXPR
         assert step["env"]["PRIMARY_RESULT_RAW"] == PRIMARY_RESULT_RAW_EXPR
         assert "::warning::PRIMARY_RESULT normalized from" in step["run"]
@@ -437,7 +436,7 @@ def test_gate_job_records_local_panel_delivery_diagnostic_and_warns_if_terminal_
         "steps.retry-upload-gate-terminal.outcome == 'failure'"
     )
     assert "::warning::" in warning["run"]
-    assert "Gate terminal envelope upload failed after retry" in warning["run"]
+    assert "Gate terminal envelope d30 upload failed after retry" in warning["run"]
 def test_gate_job_timeout_matches_aggregate_publish_budget():
     raw, _ = _load_workflow()
     assert raw["jobs"]["gate"]["timeout-minutes"] == 15

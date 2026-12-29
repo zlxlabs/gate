@@ -768,7 +768,7 @@ def test_status_panel_sends_scrubbed_body(monkeypatch):
 
     AGG._post_status_panel_fail_open(
         current=_panel_terminal_row(1, 1, "pass", "a" * 40),
-        repository="org/repo", repository_id=123, pr_number=7, identity=IDENTITY,
+        repository="org/repo", pr_number=7, identity=IDENTITY,
     )
 
     assert len(operations) == 1

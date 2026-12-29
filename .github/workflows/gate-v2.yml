@@ -3324,6 +3324,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           CURRENT_ATTEMPT: ${{ github.run_attempt }}
         run: |
+          echo "::notice::step-start: Read gate terminal from gate job output"
           set -euo pipefail
           python3 - <<'PY'
           import base64

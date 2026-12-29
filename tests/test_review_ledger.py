@@ -561,7 +561,6 @@ def _live_record_terminal(*, skip_reason=None, run_attempt=1, unexpected_primary
         audit=None if skipped else _live_record_audit(), audit_error=None,
         identity=identity, pr_author="owner",
     )
-    outcome.convergence = {"fail_count": None, "reconsider": None} if skipped else {"fail_count": 3, "reconsider": True}
     return agg.build_terminal_envelope(
         repository="zlxlabs/gate", identity=identity, quality_result="success",
         primary_result="skipped" if skipped else "failure", review_expected=not skipped,
@@ -716,6 +715,12 @@ def test_live_record_cli_writes_contract_fixture_and_keeps_legacy_row(tmp_path, 
         "status": "fail", "result": {"verdict": "fail", "findings": None},
     }
     terminal = _live_record_terminal() if not legacy_null_findings else None
+    fixture_path = ROOT / "tests" / "fixtures" / "review-record-v1-live.json"
+    fixture = json.loads(fixture_path.read_bytes())
+    if terminal is not None:
+        assert "convergence" not in terminal
+        # The consumer retains support for already archived terminals.
+        terminal["convergence"] = fixture["convergence"]
     completed, ledger_path, record_path = _run_live_record_cli(
         tmp_path / "with-record", audit=audit, terminal=terminal,
     )
@@ -739,8 +744,6 @@ def test_live_record_cli_writes_contract_fixture_and_keeps_legacy_row(tmp_path, 
     assert record["provenance"]["origin"] == "gate-live-review-ledger-v2"
     assert json.loads(completed.stdout) == json.loads(ledger_path.read_bytes())
 
-    fixture_path = ROOT / "tests" / "fixtures" / "review-record-v1-live.json"
-    fixture = json.loads(fixture_path.read_bytes())
     assert legacy_null_findings or {key: value for key, value in record.items() if key != "recorded_at"} == {
         key: value for key, value in fixture.items() if key != "recorded_at"
     }
@@ -1708,9 +1711,6 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
     monkeypatch.setattr(agg, "_silo_configured", lambda: True)
     monkeypatch.setattr(agg, "_silo_cli", fake_silo_cli)
     monkeypatch.setattr(agg, "_silo_objects_under", lambda prefix, timeout_s: [])
-    monkeypatch.setattr(agg, "_load_pr_convergence_history", lambda **kwargs: (
-        "history_unavailable", (), agg.HistoryLoad(incomplete_reasons=["missing history"]),
-    ))
     monkeypatch.setattr(agg, "_fetch_disposition_receipts", lambda **kwargs: agg.DispositionScan((receipt,)))
     rerun_argv = producer_receipt.counterevidence["gate_rerun"]["argv"]
     monkeypatch.setattr(agg._NEIGHBOR_EVIDENCE, "collect_neighbor_evidence", lambda **kwargs: {
@@ -1739,8 +1739,8 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
     def aggregate(run_id, attempt):
         return agg.main([
             "--quality-result", "success", "--primary-result", "failure", "--runner", "self",
-            "--is-draft", "false", "--review-expected", "true", "--pr-author-json",
-            json.dumps("zj1123581321"), "--repository-id", "123",
+            "--is-draft", "false", "--review-expected", "true", "--preflight-result", "success",
+            "--pr-author-json", json.dumps("zj1123581321"), "--repository-id", "123",
             "--repository", "zlxlabs/gate", "--head-sha", sha, "--run-id", str(run_id),
             "--run-attempt", str(attempt), "--pr-number", "42", "--audit-source-attempt", "1",
             "--audit-artifact-name", "primary-audit-v2-1", "--audit-dir", str(audit_dir),

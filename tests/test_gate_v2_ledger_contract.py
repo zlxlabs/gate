@@ -68,12 +68,11 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     assert input_download["env"]["DEST"] == "${{ runner.temp }}/review-ledger-input"
     assert "ARTIFACT_PREFIX" not in input_download.get("env", {})
     assert "$SILO_EXEC" not in input_download["run"]
-    terminal_download = next(step for step in steps if step.get("name") == "Download gate terminal envelope for ledger")
-    assert terminal_download["id"] == "download-gate-terminal-for-ledger"
-    assert terminal_download["env"]["ARTIFACT_PREFIX"] == "${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id }}"
-    assert terminal_download["env"]["DEST"] == "${{ runner.temp }}/gate-terminal"
-    assert terminal_download["if"] == "always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''"
-    assert terminal_download["continue-on-error"] is True
+    terminal_read = next(step for step in steps if step.get("id") == "read-gate-terminal-for-ledger")
+    assert terminal_read["env"]["TERMINAL_B64"] == "${{ needs.gate.outputs.terminal_json_gz_b64 }}"
+    assert terminal_read["env"]["TERMINAL_PATH"] == "${{ runner.temp }}/gate-terminal/gate-terminal.json"
+    assert terminal_read["if"] == "always()"
+    assert terminal_read["continue-on-error"] is True
     # audit channel (design A.3): the ledger reads needs.primary.outputs instead
     # of resolving/downloading the audit from Silo.
     audit_read = next(step for step in steps if step.get("name") == "Read canonical primary audit from primary job output for ledger")
@@ -107,7 +106,7 @@ def test_ledger_job_builds_and_uploads_v2_review_ledger_without_gating():
     assert build["with"]["expected-caller-sha"] == "${{ github.workflow_sha }}"
     assert build["with"]["expected-reusable-workflow-sha"] == "${{ job.workflow_sha }}"
     assert build["with"]["terminal-path"] == (
-        "${{ steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != '' && "
+        "${{ steps.read-gate-terminal-for-ledger.outputs.terminal_artifact_name != '' && "
         "format('{0}/gate-terminal/gate-terminal.json', runner.temp) || '' }}"
     )
     assert "token" not in build["with"]
@@ -181,7 +180,7 @@ def test_ledger_resolve_failure_skips_build_and_both_uploads():
     outcomes = {
         "resolve-ledger-artifacts": "failure",
         "read-primary-audit-for-ledger": "success",
-        "download-gate-terminal-for-ledger": "skipped",
+        "read-gate-terminal-for-ledger": "success",
     }
     build = named["Build v2 review effectiveness ledger"]
     assert not _evaluate_ledger_if(build["if"], outcomes, job_success=True)
@@ -192,8 +191,7 @@ def test_ledger_resolve_failure_skips_build_and_both_uploads():
     ):
         assert not _evaluate_ledger_if(named[name]["if"], outcomes, job_success=True)
 
-    # Known-success control: optional terminal download may be skipped, but the
-    # resolved inputs and audit are present, so build and uploads can proceed.
+    # Known-success control: resolve and both job-output reads ran successfully.
     outcomes.update(
         {
             "resolve-ledger-artifacts": "success",
@@ -244,7 +242,7 @@ def test_ledger_steps_emit_start_progress_markers():
         "Resolve v2 ledger artifacts",
         "Download v2 review ledger inputs",
         "Read canonical primary audit from primary job output for ledger",
-        "Download gate terminal envelope for ledger",
+        "Read gate terminal from gate job output",
         "Build v2 review effectiveness ledger",
         "Upload v2 review effectiveness ledger",
         "Upload v2 review effectiveness ledger latest pointer",
@@ -601,13 +599,14 @@ def test_ledger_resolver_step_env_and_download_guard_literals():
     raw, _ = _load_workflow()
     ledger_steps = raw["jobs"]["ledger"]["steps"]
     resolve = next(s for s in ledger_steps if s.get("name") == "Resolve v2 ledger artifacts")
-    assert resolve["env"]["QUALITY_RESULT"] == "${{ needs.classify_pr_paths.outputs.quality_reusable == 'true' && needs.quality.result == 'skipped' && 'success' || needs.quality.result }}"
-    assert resolve["env"]["PRIMARY_RESULT"] == PRIMARY_RESULT_EXPR
-    assert resolve["env"]["PRIMARY_RESULT_RAW"] == PRIMARY_RESULT_RAW_EXPR
+    assert resolve["env"]["QUALITY_RESULT"] == "${{ needs.quality.result }}"
+    assert "PRIMARY_RESULT" not in resolve["env"]
+    assert "PRIMARY_RESULT_RAW" not in resolve["env"]
     download = next(s for s in ledger_steps if s.get("name") == "Download v2 review ledger inputs")
     assert download["if"] == "steps.resolve-ledger-artifacts.outputs.input_artifact_id != ''"
-    terminal_download = next(s for s in ledger_steps if s.get("name") == "Download gate terminal envelope for ledger")
-    assert terminal_download["if"] == "always() && steps.resolve-ledger-artifacts.outputs.terminal_artifact_id != ''"
+    terminal_read = next(s for s in ledger_steps if s.get("id") == "read-gate-terminal-for-ledger")
+    assert terminal_read["if"] == "always()"
+    assert terminal_read["env"]["REVIEW_EXPECTED"] == "${{ steps.resolve-ledger-artifacts.outputs.review_expected }}"
 
 def test_ledger_build_step_forwards_input_short_circuited():
     """W5: Build 步 with: 必须把解析器的 input_short_circuited 原样传进 action。"""
@@ -623,51 +622,22 @@ def test_ledger_build_step_forwards_input_short_circuited():
         "${{ steps.resolve-ledger-artifacts.outputs.input_short_circuited }}"
     )
 
-@pytest.mark.parametrize(
-    "env_key,bad",
-    [
-        ("QUALITY_RESULT", "bogus"),
-        ("PRIMARY_RESULT", "timeout"),
-        ("QUALITY_RESULT", ""),
-        ("PRIMARY_RESULT", "SUCCESS"),
-        ("QUALITY_RESULT", "true"),
-        ("PRIMARY_RESULT", "0"),
-    ],
-)
-def test_ledger_resolver_result_domain_rejects_illegal_values(tmp_path, env_key, bad):
-    """W6: RESULT_DOMAIN 四值域；非法 QUALITY_RESULT / PRIMARY_RESULT 必须 fail-loud。"""
-    artifacts = [
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-    ]
-    extra = {"QUALITY_RESULT": "success", "PRIMARY_RESULT": "success"}
-    extra[env_key] = bad
-    result, _output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=1, extra_env=extra,
-    )
-    combined = result.stderr + result.stdout
+@pytest.mark.parametrize("bad", ["bogus", "", "true"])
+def test_ledger_resolver_result_domain_rejects_illegal_values(tmp_path, bad):
+    result, output = _run_ledger_resolver(tmp_path, artifacts=[], current=1, extra_env={"QUALITY_RESULT": bad})
     assert result.returncode != 0
-    assert "must be one of" in combined
-    assert env_key in combined
+    assert "QUALITY_RESULT must be one of" in result.stderr + result.stdout
+    assert not output
 
 @pytest.mark.parametrize("quality_result", ["success", "failure", "cancelled", "skipped"])
-@pytest.mark.parametrize("primary_result", ["success", "failure", "cancelled", "skipped"])
-def test_ledger_resolver_result_domain_accepts_legal_values(
-    tmp_path, quality_result, primary_result,
-):
-    """W6 positive: every RESULT_DOMAIN value is accepted; domain check must not exit."""
-    artifacts = [
-        {"name": "review-ledger-input-v2-1", "expired": False, "id": 101},
-        {"name": "gate-terminal-v1-1", "expired": False, "id": 201},
-    ]
+def test_ledger_resolver_result_domain_accepts_legal_values(tmp_path, quality_result):
     result, output = _run_ledger_resolver(
-        tmp_path, artifacts=artifacts, current=1,
-        extra_env={"QUALITY_RESULT": quality_result, "PRIMARY_RESULT": primary_result},
+        tmp_path, artifacts=[], current=1, extra_env={"QUALITY_RESULT": quality_result},
     )
-    combined = result.stderr + result.stdout
-    assert result.returncode == 0, combined
-    assert "must be one of" not in combined
+    assert result.returncode == 0, result.stderr + result.stdout
     assert f"input_artifact_id={_silo_prefix('review-ledger-input-v2-1')}" in output
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-1')}" in output
+    assert "input_source_attempt=1\n" in output
+    assert "terminal_artifact_id=" not in output
 
 def test_ledger_resolver_has_no_audit_outputs_after_channel_split(tmp_path):
     """Audit resolve removed (design A.3): the resolver no longer emits audit_*.
@@ -696,7 +666,8 @@ def test_ledger_resolver_has_no_audit_outputs_after_channel_split(tmp_path):
     assert "audit_artifact_id=" not in output
     assert "audit_source_attempt=" not in output
     assert f"input_artifact_id={_silo_prefix('review-ledger-input-v2-1')}" in output
-    assert f"terminal_artifact_id={_silo_prefix('gate-terminal-v1-1')}" in output
+    assert "terminal_artifact_id=" not in output
+    assert "terminal_source_attempt=" not in output
 
 @pytest.mark.parametrize("primary_result", ["success", "failure"])
 def test_ledger_audit_read_still_fail_louds_for_reviewed_success_or_failure(tmp_path, primary_result):
@@ -761,7 +732,7 @@ def test_ledger_persistence_never_gates_the_conclusion():
     for name in (
         "Resolve v2 ledger artifacts",
         "Read canonical primary audit from primary job output for ledger",
-        "Download gate terminal envelope for ledger",
+        "Read gate terminal from gate job output",
     ):
         step = next(s for s in ledger_steps if s.get("name") == name)
         assert step["continue-on-error"] is True

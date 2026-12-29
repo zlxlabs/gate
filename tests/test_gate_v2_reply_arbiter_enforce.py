@@ -538,85 +538,30 @@ def test_legs_step_fetch_failure_publishes_fetch_failed_but_still_runs_arbiter(t
     assert '"error"' in run
 
 
-def test_legs_step_forwards_the_resolved_prior_rounds_not_a_literal():
-    """--prior-rounds is this PR's resolved eligible-round count, never a hardcoded 0."""
+def test_legs_step_passes_zero_prior_rounds_without_history_resolver():
     legs = _step(_job(), LEGS)
     invocations = [
         line for line in _bash_lines(legs["run"])
         if "review-arbiter" in line and "--primary-audit" in line
     ]
-    # One invocation per branch (reply mode and independent-verify mode);
-    # both must forward the resolved count, never a literal.
     assert len(invocations) == 2, invocations
     for invocation in invocations:
         argv = shlex.split(invocation)
-        assert argv[argv.index("--prior-rounds") + 1] == "$PRIOR_ROUNDS"
-    assert legs["env"]["PRIOR_ROUNDS"] == (
-        "${{ steps.enforce_prior_rounds.outputs.prior_rounds }}"
-    )
-    resolver = _step(_job(), "Resolve prior eligible primary rounds")
-    assert resolver["id"] == "enforce_prior_rounds"
-    assert resolver["if"] == "steps.enforce_preflight.outputs.status == 'ok'"
-    assert "_load_pr_convergence_history" in resolver["run"]
-    assert "_eligible_primary_round" in resolver["run"]
-    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" in resolver["run"]
-    # The aggregator the resolver imports is part of the job's sparse checkout.
-    checkout = _step(_job(), "Checkout gate tools for reply arbiter enforce")
-    assert ".github/actions/gate-aggregator" in checkout["env"]["GATE_CHECKOUT_SPARSE"]
+        assert argv[argv.index("--prior-rounds") + 1] == "0"
+    assert "PRIOR_ROUNDS" not in legs["env"]
+    assert "enforce_prior_rounds" not in {step.get("id") for step in _job()["steps"]}
 
 
 def _bash_lines(run: str) -> list[str]:
     return re.sub(r"\\\n\s*", " ", run).splitlines()
 
 
-def test_prior_rounds_resolver_degrades_loudly_and_passes_a_real_count(tmp_path):
-    """The resolver step prints the history count, and a broken history is a logged 0."""
-    _sparse_scripts(tmp_path)
-    aggregator = tmp_path / "_gate-silo-src" / ".github" / "actions" / "gate-aggregator"
-    aggregator.mkdir(parents=True)
-    (aggregator / "aggregate.py").write_text(
-        "def _load_pr_convergence_history(**_kwargs):\n"
-        "    class History:\n"
-        "        rows = [\n"
-        "            {'_eligible_primary_round': True, 'run_id': 11},\n"
-        "            {'_eligible_primary_round': True, 'run_id': 22},\n"
-        "            {'_eligible_primary_round': False, 'run_id': 33},\n"
-        "            {'_eligible_primary_round': True, 'run_id': 99},\n"
-        "        ]\n"
-        "    return 'available', (), History()\n",
-        encoding="utf-8",
-    )
-    resolver = _step(_job(), "Resolve prior eligible primary rounds")
-    output = tmp_path / "github_output"
-    output.write_text("", encoding="utf-8")
-    env = {
-        "REPOSITORY": "zlxlabs/gate", "REPOSITORY_ID": "1", "PR_NUMBER": "7",
-        "RUN_ID": "99", "GITHUB_OUTPUT": str(output),
-    }
-    result = _bash(resolver["run"], env, tmp_path)
-    assert result.returncode == 0, result.stderr
-    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" not in result.stderr
-    assert "prior_rounds=2" in output.read_text(encoding="utf-8")
-
-    (aggregator / "aggregate.py").write_text(
-        "def _load_pr_convergence_history(**_kwargs):\n"
-        "    return 'history_unavailable', (), None\n",
-        encoding="utf-8",
-    )
-    output.write_text("", encoding="utf-8")
-    result = _bash(resolver["run"], env, tmp_path)
-    assert result.returncode == 0, result.stderr
-    assert "GATE-ARBITER-PRIOR-ROUNDS-DEGRADED:" in result.stderr
-    assert "prior_rounds=0" in output.read_text(encoding="utf-8")
-
-
-def test_legs_step_passes_the_nonzero_prior_rounds_to_the_arbiter(tmp_path):
-    """The value the legs step forwards is exactly what the arbiter receives."""
+def test_legs_step_passes_literal_zero_to_the_arbiter(tmp_path):
     outputs, calls, _env, received = _run_legs(tmp_path, [_comment({
         "schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)],
     })], prior_rounds="3")
     assert calls == ["review-arbiter"]
-    assert received.parent.joinpath("prior-rounds.txt").read_text(encoding="utf-8") == "3"
+    assert received.parent.joinpath("prior-rounds.txt").read_text(encoding="utf-8") == "0"
     assert outputs["arbiter_exit"] == "0"
 
 

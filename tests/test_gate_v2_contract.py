@@ -920,23 +920,16 @@ def test_gate_does_not_publish_retired_silo_inputs():
 # ── gate aggregator job: required-check identity + always() ─────────────────
 
 
-@pytest.mark.parametrize(
-    ("job_name", "step_name"),
-    [
-        ("ledger", "Resolve v2 ledger artifacts"),
-    ],
-)
-def test_artifact_listing_resolvers_retry_with_bounded_timeout(job_name, step_name):
+def test_ledger_terminal_is_a_job_output_not_an_artifact_lookup():
     raw, _ = _load_workflow()
-    step = next(s for s in raw["jobs"][job_name]["steps"] if s.get("name") == step_name)
-    run = step["run"]
-
-    assert "$SILO_EXEC" in run
-    assert " resolve" in run
-    assert "--attempt" in run
-    assert "SILO_ACCESS_KEY 未传入" in run
-    assert "while true" not in run
-    assert "until true" not in run
+    gate, ledger = (raw["jobs"][name] for name in ("gate", "ledger"))
+    assert gate["outputs"]["terminal_json_gz_b64"] == "${{ steps.encode-gate-terminal.outputs.terminal_json_gz_b64 }}"
+    steps = {step.get("id"): step for step in ledger["steps"]}
+    decode = steps["read-gate-terminal-for-ledger"]
+    assert decode["env"]["TERMINAL_B64"] == "${{ needs.gate.outputs.terminal_json_gz_b64 }}"
+    assert "$SILO_EXEC" not in decode["run"]
+    assert "$SILO_EXEC" not in steps["resolve-ledger-artifacts"]["run"]
+    assert "download-gate-terminal-for-ledger" not in steps
 
 
 def _evaluate_ledger_if(expression: str, outcomes: dict[str, str], *, job_success: bool) -> bool:
