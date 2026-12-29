@@ -564,7 +564,8 @@ class _Collector:
         except OSError:
             self._fail(key_sha, "counterevidence_rerun_spawn_failed")
             return None
-        if from_mirror and completed.returncode not in (0, 1):
+        # Git grep can emit a missing-object error on stderr and still exit 1.
+        if from_mirror and (completed.returncode not in (0, 1) or completed.stderr):
             raise _CallerGitUnavailable("counterevidence_rerun_failed")
         stdout = completed.stdout or b""
         match_count = len([line for line in stdout.splitlines() if line])
