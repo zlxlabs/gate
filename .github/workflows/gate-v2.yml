@@ -2047,6 +2047,7 @@ jobs:
           # materializes followup_round.py for the follow-up decision below
           # without failing checkouts whose source tree predates that file.
           GATE_CHECKOUT_SPARSE: |
+            scripts/gate_source.py
             scripts/silo_store.py
             scripts/silo_exec.sh
             scripts/scrub_outbound.py

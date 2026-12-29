@@ -680,6 +680,80 @@ def _write_git_wrapper(bin_dir: Path, body: str) -> None:
     script.chmod(0o755)
 
 
+@pytest.mark.parametrize("fault", [None, "pin", "history"])
+def test_fetch_and_verify_uses_locked_mirror_alternates(tmp_path, fault):
+    repo = _init_repo(tmp_path)
+    culprit_parent = _head(repo)
+    culprit = _write_commit(repo, {"app.py": "bad\n"}, "culprit")
+    base = _write_commit(repo, {"side.txt": "keep\n"}, "unrelated change")
+    head = _make_revert_branch(repo, culprit)
+    root = tmp_path / "mirror"
+    mirror = root / "zlxlabs/caller.git"
+    mirror.parent.mkdir(parents=True)
+    _git(repo, "clone", "--quiet", "--bare", str(repo), str(mirror))
+    unreachable = "https://127.0.0.1:1/zlxlabs/caller.git"
+    _git(mirror, "remote", "set-url", "origin", unreachable)
+    _git(mirror, "update-ref", f"refs/demand/{base}", base)
+    _git(mirror, "update-ref", f"refs/demand/{head}", base if fault == "pin" else head)
+    if fault == "history":
+        (mirror / "objects" / culprit_parent[:2] / culprit_parent[2:]).unlink()
+    lock = mirror / "consume.lock"
+    lock.touch()
+    (root / "SOURCE-MODE").write_text("service\n")
+    prepare_log = tmp_path / "prepare-argv"
+    prepare = root / "git-source-prepare"
+    prepare.write_text(
+        "#!/bin/bash\nset -eu\n"
+        f"printf '%s\\n' \"$@\" >> {str(prepare_log)!r}\n"
+        f"flock -n -x {str(lock)!r} true\n"
+        "echo 'GIT-SOURCE-PREPARE-V1 {\"source\":\"hit\"}' >&2\n"
+    )
+    prepare.chmod(0o755)
+    bin_dir = tmp_path / "bin"
+    commands = tmp_path / "git-argv"
+    merge_env = tmp_path / "merge-env"
+    _write_git_wrapper(bin_dir, f"""
+set -eu
+printf '%s\\n' "$@" >> {str(commands)!r}
+if flock -n -x {str(lock)!r} true; then exit 93; fi
+for arg in "$@"; do
+  case "$arg" in
+    fetch|remote) exit 94 ;;
+    merge-tree)
+      printf '%s\\n' "$PWD" "${{GIT_ALTERNATE_OBJECT_DIRECTORIES:-}}" "$GIT_CONFIG_SYSTEM" \\
+        > {str(merge_env)!r}
+      ;;
+  esac
+done
+exec "$REAL_GIT" "$@"
+""")
+    tmp_repos = tmp_path / "work"
+    tmp_repos.mkdir()
+    proc, outputs = _run_script(
+        tmp_path, None, base, head, subcommand="fetch-and-verify",
+        extra_args=["--remote-url", unreachable],
+        env_extra={"GATE_HUB_GIT_MIRROR_DIR": str(root), "GIT_ALLOW_PROTOCOL": "",
+                   "TMPDIR": str(tmp_repos), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert outputs == {"pure_revert": "false" if fault else "true"}, proc.stderr
+    if fault:
+        reason = "SOURCE-PIN-MISMATCH" if fault == "pin" else "rev-list --first-parent failed"
+        assert "PURE-REVERT-VERIFY-FAILED" in proc.stderr and reason in proc.stderr
+    else:
+        cwd, alternate, config_system = merge_env.read_text().splitlines()
+        assert Path(cwd).parent == tmp_repos
+        assert alternate == str(mirror / "objects") and config_system == os.devnull
+    argv = prepare_log.read_text().splitlines()
+    assert len(argv) == 12
+    assert argv[:5] == ["--repository", "zlxlabs/caller", "--commit", base, "--deadline-epoch"]
+    assert argv[6:11] == ["--repository", "zlxlabs/caller", "--commit", head, "--deadline-epoch"]
+    assert argv[5] == argv[11] and int(argv[5]) > 0
+    assert not {"fetch", "remote"}.intersection(commands.read_text().splitlines())
+    assert (mirror / "objects").is_dir() and lock.is_file()
+    assert not list(tmp_repos.iterdir())
+
+
 def _process_not_running(pid: int) -> bool:
     stat = Path(f"/proc/{pid}/stat")
     if not stat.exists():

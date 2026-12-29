@@ -3,8 +3,8 @@
 
 For drifted signed false-positive receipts, load the issuing audit from Silo
 (GitHub artifact download only on Silo rc=2) and require one matching digest.
-Project its scope, shallow-fetch both heads without blob filtering (gate#302),
-read Git hunks, and rerun the allowlisted grep with only its head replaced.
+Project its scope, read Git hunks, and rerun the allowlisted grep with only its
+head replaced.
 
 Git calls are timeout-bounded. Unavailable evidence is logged, never accepted.
 """
@@ -22,6 +22,8 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -52,6 +54,16 @@ def _load_convergence():
 
 
 _CONVERGENCE = _load_convergence()
+_SOURCE_SPEC = importlib.util.spec_from_file_location(
+    "gate_source", GATE_ROOT / "scripts" / "gate_source.py",
+)
+assert _SOURCE_SPEC and _SOURCE_SPEC.loader
+gate_source = importlib.util.module_from_spec(_SOURCE_SPEC)
+_SOURCE_SPEC.loader.exec_module(gate_source)
+
+
+class _CallerGitUnavailable(RuntimeError):
+    """An origin setup or shallow fetch failed."""
 
 # Same canonical-or-legacy-raw digest equality rule the consumer applies.
 _receipt_audit_digest_matches = _CONVERGENCE._receipt_audit_digest_matches
@@ -147,16 +159,15 @@ def _bounded_git_timeout_s(maximum_s: float, deadline: Optional[float]) -> float
     return min(maximum_s, remaining_s)
 
 
-def _literal_tree_lookup(git: list[str], sha: str) -> list[str]:
-    return [*git, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--"]
-
-
-def _ancestors_are_trees(tree_lookup: list[str], path: str, *, timeout_s: float) -> bool:
+def _ancestors_are_trees(run_git, sha: str, path: str, *, timeout_s: float) -> bool:
     """Missing ancestors can mean deletion; existing ones must be trees."""
     ancestors = [path[:i] for i, char in enumerate(path) if char == "/"]
     if not ancestors:
         return True
-    parents = _run_git([*tree_lookup, *ancestors], timeout_s=timeout_s)
+    parents = run_git(
+        ["git", "--literal-pathspecs", "ls-tree", "--full-tree", "-z", sha, "--", *ancestors],
+        timeout_s=timeout_s,
+    )
     return parents.returncode == 0 and (not parents.stdout or parents.stdout.endswith(b"\0")) and all(
         entry.startswith(b"040000 tree ") for entry in parents.stdout.split(b"\0")[:-1]
     )
@@ -195,55 +206,11 @@ def collect_anchor_updates(
         current_head_sha=current_head_sha, terminal_history_rows=(), token=token)
     deadline = time.monotonic() + _GIT_SETUP_TIMEOUT_S
     try:
-        reason = collector._init_caller_repo(deadline=deadline)
-        if reason:
-            print(f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={reason}")
-            return None
-        caller_dir = collector._caller_dir
-        assert caller_dir is not None
-        for sha in (previous_head_sha, current_head_sha):
-            reason = collector._fetch_commit_into(caller_dir, sha, deadline=deadline)
-            if reason:
-                print(f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={reason}")
-                return None
-        git = ["git", "-C", str(caller_dir)]
-        tree_lookup = _literal_tree_lookup(git, current_head_sha)
-        updates: dict[str, Optional[int]] = {}
-        for path in {anchor[0] for _finding_id, anchor in candidates}:
-            if not _ancestors_are_trees(
-                tree_lookup, path, timeout_s=_bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline),
-            ):
-                continue
-            diff = _run_git(
-                [*git, "--literal-pathspecs", "diff", "--unified=0",
-                 previous_head_sha, current_head_sha, "--", path],
-                timeout_s=_bounded_git_timeout_s(_GIT_DIFF_TIMEOUT_S, deadline),
-            )
-            if diff.returncode != 0:
-                print("GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=git_diff_failed")
-                return None
-            hunks = parse_unified_zero_hunks(diff.stdout.decode("utf-8", errors="replace"))
-            path_candidates = [
-                (finding_id, anchor) for finding_id, anchor in candidates if anchor[0] == path
-            ]
-            old_file = _run_git(
-                ["git", "-C", str(caller_dir), "show", f"{previous_head_sha}:{path}"],
-                timeout_s=_bounded_git_timeout_s(_GIT_DIFF_TIMEOUT_S, deadline))
-            if old_file.returncode != 0:
-                continue
-            try:
-                old_lines = old_file.stdout.decode("utf-8").splitlines()
-            except UnicodeDecodeError:
-                continue
-            for finding_id, (_candidate_path, line, quote) in path_candidates:
-                if line > len(old_lines) or old_lines[line - 1] != quote:
-                    continue
-                replaced = any(
-                    count > 0 and old_start <= line <= old_start + count - 1
-                    for old_start, count, _new_start, _new_count in hunks
-                )
-                updates[finding_id] = None if replaced else projected_anchor_line(hunks, line, 0)
-        return updates
+        with collector._caller_git(previous_head_sha, current_head_sha, deadline=deadline) as run_git:
+            return _project_anchor_updates(run_git, candidates, previous_head_sha, current_head_sha, deadline)
+    except (gate_source.SourceError, _CallerGitUnavailable) as error:
+        print(f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={error}")
+        return None
     except subprocess.TimeoutExpired:
         print("GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=git_diff_timeout")
         return None
@@ -255,16 +222,58 @@ def collect_anchor_updates(
             shutil.rmtree(collector._caller_dir, ignore_errors=True)
 
 
+def _project_anchor_updates(run_git, candidates, previous_head_sha, current_head_sha, deadline):
+    updates: dict[str, Optional[int]] = {}
+    for path in {anchor[0] for _finding_id, anchor in candidates}:
+        if not _ancestors_are_trees(
+            run_git, current_head_sha, path,
+            timeout_s=_bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline),
+        ):
+            continue
+        diff = run_git(
+            ["git", "--literal-pathspecs", "diff", "--unified=0",
+             previous_head_sha, current_head_sha, "--", path],
+            timeout_s=_bounded_git_timeout_s(_GIT_DIFF_TIMEOUT_S, deadline),
+        )
+        if diff.returncode != 0:
+            print("GATE-ANCHOR-CLOSURE-UNAVAILABLE reason=git_diff_failed")
+            return None
+        hunks = parse_unified_zero_hunks(diff.stdout.decode("utf-8", errors="replace"))
+        path_candidates = [
+            (finding_id, anchor) for finding_id, anchor in candidates if anchor[0] == path
+        ]
+        old_file = run_git(
+            ["git", "show", f"{previous_head_sha}:{path}"],
+            timeout_s=_bounded_git_timeout_s(_GIT_DIFF_TIMEOUT_S, deadline))
+        if old_file.returncode != 0:
+            continue
+        try:
+            old_lines = old_file.stdout.decode("utf-8").splitlines()
+        except UnicodeDecodeError:
+            continue
+        for finding_id, (_candidate_path, line, quote) in path_candidates:
+            if line > len(old_lines) or old_lines[line - 1] != quote:
+                continue
+            replaced = any(
+                count > 0 and old_start <= line <= old_start + count - 1
+                for old_start, count, _new_start, _new_count in hunks
+            )
+            updates[finding_id] = None if replaced else projected_anchor_line(hunks, line, 0)
+    return updates
+
+
 def _finding_key_sha(finding_key: str) -> str:
     return hashlib.sha256(finding_key.encode("utf-8")).hexdigest()[:12]
 
 
 def _run_git(
     argv: list[str], *, cwd: Optional[Path] = None, timeout_s: float,
+    env: Optional[dict[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
         argv,
         cwd=None if cwd is None else str(cwd),
+        env=env,
         capture_output=True,
         timeout=timeout_s,
         check=False,
@@ -336,7 +345,8 @@ class _Collector:
         self._token = token
         self._audit_cache: dict[tuple[str, int, int], Optional[bytes]] = {}
         self._fetched_heads: set[str] = set()
-        self._caller_dir: Optional[Path] = None
+        self._prepared_heads: set[str] = set()
+        self._caller_dir: Optional[Path] = None  # Owned temp directory in origin mode only.
         # Current-round digest pair for candidate filtering; set_current_digests().
         self._audit_digest_for_candidates = ""
         self._legacy_raw_audit_digest_for_candidates: Optional[str] = None
@@ -481,28 +491,21 @@ class _Collector:
             self._fail(key_sha, "audit_scope_invalid")
             return None
 
-        # -- shallow-fetch both heads into the shared caller repo --------------
-        caller_dir = self._caller_dir
-        if caller_dir is None:
-            setup_reason = self._init_caller_repo()
-            if setup_reason is not None:
-                self._fail(key_sha, setup_reason)
-                return None
-            caller_dir = self._caller_dir
-            assert caller_dir is not None
-        for sha in (receipt.head_sha, self._current_head_sha):
-            if sha in self._fetched_heads:
-                continue
-            fetch_reason = self._fetch_commit_into(caller_dir, sha)
-            if fetch_reason is not None:
-                self._fail(key_sha, fetch_reason)
-                return None
+        try:
+            with self._caller_git(receipt.head_sha, self._current_head_sha) as run_git:
+                return self._read_neighbor(
+                    run_git, receipt_scope, receipt_argv, anchor_file, anchor_line, key_sha, tolerance,
+                )
+        except (gate_source.SourceError, _CallerGitUnavailable, OSError) as error:
+            self._fail(key_sha, str(error))
+            return None
 
+    def _read_neighbor(self, run_git, receipt_scope, receipt_argv, anchor_file, anchor_line, key_sha, tolerance):
         # -- anchor window against the real diff --
         try:
-            diff = _run_git(
-                ["git", "-C", str(caller_dir), "diff", "--unified=0",
-                 receipt.head_sha, self._current_head_sha, "--", anchor_file],
+            diff = run_git(
+                ["git", "diff", "--unified=0",
+                 receipt_scope.head_sha, self._current_head_sha, "--", anchor_file],
                 timeout_s=_GIT_DIFF_TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:
@@ -516,12 +519,11 @@ class _Collector:
             return None
         hunks = parse_unified_zero_hunks(diff.stdout.decode("utf-8", errors="replace"))
         # A file deleted or renamed on the current head counts as touched.
-        # _file_exists_in_head raises TimeoutExpired/OSError; the cat-file
-        # belongs to this diff step, so its timeout folds into git_diff_timeout.
         try:
-            file_gone = not self._file_exists_in_head(
-                caller_dir, self._current_head_sha, anchor_file,
-            )
+            file_gone = run_git(
+                ["git", "cat-file", "-e", f"{self._current_head_sha}:{anchor_file}"],
+                timeout_s=_GIT_SETUP_TIMEOUT_S,
+            ).returncode != 0
         except subprocess.TimeoutExpired:
             self._fail(key_sha, "git_diff_timeout")
             return None
@@ -538,9 +540,8 @@ class _Collector:
         rerun_argv = list(receipt_argv)
         rerun_argv[6] = self._current_head_sha
         try:
-            completed = _run_git(
+            completed = run_git(
                 rerun_argv,
-                cwd=caller_dir,
                 timeout_s=_CONVERGENCE.COUNTEREVIDENCE_RERUN_TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:
@@ -561,6 +562,28 @@ class _Collector:
             rerun_match_count=match_count,
             receipt_scope=receipt_scope,
         )
+
+    @contextmanager
+    def _caller_git(self, *shas: str, deadline: Optional[float] = None):
+        if gate_source.declared_mode() == gate_source.MODE_SERVICE:
+            budget = (gate_source.budget_secs() if deadline is None else
+                      _bounded_git_timeout_s(_GIT_SETUP_TIMEOUT_S, deadline))
+            with gate_source.consume_mirror(
+                self._repository, shas, deadline_epoch=int(time.time() + budget),
+                prepared=self._prepared_heads,
+            ) as mirror:
+                yield partial(_run_git, cwd=mirror, env=dict(gate_source.mirror_git_env(mirror), GIT_DIR=str(mirror)))
+            return
+
+        if self._caller_dir is None and (reason := self._init_caller_repo(deadline=deadline)):
+            raise _CallerGitUnavailable(reason)
+        caller_dir = self._caller_dir
+        assert caller_dir is not None
+        for sha in shas:
+            if sha not in self._fetched_heads:
+                if reason := self._fetch_commit_into(caller_dir, sha, deadline=deadline):
+                    raise _CallerGitUnavailable(reason)
+        yield partial(_run_git, cwd=caller_dir)
 
     def _init_caller_repo(self, *, deadline: Optional[float] = None) -> Optional[str]:
         """Set up the throwaway caller repo; ``None`` = ready to fetch, else
@@ -624,15 +647,6 @@ class _Collector:
             return "git_fetch_failed"
         self._fetched_heads.add(sha)
         return None
-
-    def _file_exists_in_head(self, repo_dir: Path, head_sha: str, path: str) -> bool:
-        """Raises TimeoutExpired/OSError through — the caller maps them onto
-        the diff step's fail enums."""
-        proc = _run_git(
-            ["git", "-C", str(repo_dir), "cat-file", "-e", f"{head_sha}:{path}"],
-            timeout_s=_GIT_SETUP_TIMEOUT_S,
-        )
-        return proc.returncode == 0
 
     def _fetch_audit_copy(
         self, *, head_sha: str, run_id: int, run_attempt: int,
