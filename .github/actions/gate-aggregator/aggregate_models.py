@@ -40,25 +40,15 @@ CONVERGENCE_ENVELOPE_SCHEMA_VERSION = 1
 
 CONVERGENCE_ENVELOPE_KIND = "gate_convergence_round"
 
-TERMINAL_HISTORY_CACHE_SCHEMA_VERSION = 1
-
 GITHUB_API_TIMEOUT_SECONDS = 15
 
 DEFAULT_PUBLISH_BUDGET_SECONDS = 120
 
 PUBLISH_BUDGET_ENV = "GATE_PUBLISH_BUDGET_SECONDS"
 
-DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS = 45
-
-HISTORY_RECONSTRUCTION_BUDGET_ENV = "GATE_HISTORY_RECONSTRUCTION_BUDGET_SECONDS"
-
 MAX_REPO_WIDE_HISTORY_PAGES = 5
 
-MAX_TARGETED_HISTORY_RUNS = 50
-
 SILO_CLI_CALL_TIMEOUT_SECONDS = 120
-
-MAX_HISTORY_WARNING_CHARS = 500
 
 DISPOSITION_ARTIFACT_PREFIX = "gate-disposition-receipt-v3-"
 
@@ -69,7 +59,6 @@ SILO_DISPOSITION_TIER = "d30"
 PUBLISH_OPERATION_ORDER = (
     "IDENTITY",
     "COMMENT_LOOKUP",
-    "HISTORY_RECONSTRUCTION",
     "COMMENT_PUBLISH",
     "POST_VERIFY",
     "SELF_HEAL",
@@ -179,10 +168,8 @@ class Outcome:
     skip_reason: Optional[str] = None
     audit_available: bool = False
     primary_verdict: Optional[str] = None
-    convergence: Optional[dict[str, int | bool | None]] = None
     audit_source_attempt: Optional[int] = None
     audit_artifact_name: Optional[str] = None
-    convergence_shadow: Optional[dict[str, Any]] = None
     recorded_disposition_claims: list[str] = field(default_factory=list)
     # Typed receipt audit is the only source for the terminal receipt record.
     disposition_audit: Optional[Any] = None
@@ -201,15 +188,6 @@ class DispositionScan:
     def complete(self) -> bool:
         return not self.issues
 
-@dataclass
-class HistoryLoad:
-    """Best-effort history projection with per-record loss diagnostics."""
-
-    rows: list[dict[str, Any]] = field(default_factory=list)
-    skipped_records: list[dict[str, str]] = field(default_factory=list)
-    incomplete_reasons: list[str] = field(default_factory=list)
-    target_run_ids: Optional[tuple[int, ...]] = None
-
 class _PublishBudgetExhausted(Exception):
     def __init__(self, operation: str):
         self.operation = operation
@@ -218,12 +196,10 @@ class _PublishBudgetExhausted(Exception):
 @dataclass
 class _PublishBudget:
     seconds: float
-    history_seconds: float = DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS
     started_at: float = field(default_factory=time.monotonic)
     completed_operations: list[str] = field(default_factory=list)
     pending_operations: list[str] = field(default_factory=lambda: list(PUBLISH_OPERATION_ORDER))
     current_operation: Optional[str] = None
-    operation_deadline: Optional[float] = field(default=None, init=False)
 
     @classmethod
     def from_environment(cls) -> "_PublishBudget":
@@ -231,35 +207,19 @@ class _PublishBudget:
         seconds = DEFAULT_PUBLISH_BUDGET_SECONDS if raw is None else float(raw)
         if seconds <= 0:
             raise ValueError(f"{PUBLISH_BUDGET_ENV} must be greater than zero")
-        history_raw = os.environ.get(HISTORY_RECONSTRUCTION_BUDGET_ENV)
-        history_seconds = (
-            DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS
-            if history_raw is None else float(history_raw)
-        )
-        if history_seconds <= 0 or history_seconds > DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS:
-            raise ValueError(
-                f"{HISTORY_RECONSTRUCTION_BUDGET_ENV} must be between zero and "
-                f"{DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS} seconds"
-            )
-        return cls(seconds=seconds, history_seconds=history_seconds)
+        return cls(seconds=seconds)
 
     def remaining(self) -> float:
         return self.seconds - (time.monotonic() - self.started_at)
 
     def timeout(self) -> float:
         remaining = self.remaining()
-        if self.current_operation == "HISTORY_RECONSTRUCTION" and self.operation_deadline is not None:
-            remaining = min(remaining, self.operation_deadline - time.monotonic())
         if remaining <= 0:
             raise _PublishBudgetExhausted(self.current_operation or "UNKNOWN")
         return min(GITHUB_API_TIMEOUT_SECONDS, remaining)
 
     def begin(self, operation: str) -> None:
         self.current_operation = operation
-        self.operation_deadline = (
-            time.monotonic() + self.history_seconds
-            if operation == "HISTORY_RECONSTRUCTION" else None
-        )
         self.timeout()
 
     def complete(self, operation: str) -> None:
@@ -267,8 +227,6 @@ class _PublishBudget:
             self.completed_operations.append(operation)
         if operation in self.pending_operations:
             self.pending_operations.remove(operation)
-        if operation == "HISTORY_RECONSTRUCTION":
-            self.operation_deadline = None
 
     def add(self, operation: str) -> None:
         if operation not in self.completed_operations and operation not in self.pending_operations:

@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -61,17 +62,6 @@ if _GATE_IO is None:
     sys.modules[_GATE_IO_NAME] = _GATE_IO
     _GATE_IO_SPEC.loader.exec_module(_GATE_IO)
 
-_TERMINAL_HISTORY_NAME = "gate_terminal_history"
-_TERMINAL_HISTORY = sys.modules.get(_TERMINAL_HISTORY_NAME)
-if _TERMINAL_HISTORY is None:
-    _TERMINAL_HISTORY_SPEC = importlib.util.spec_from_file_location(
-        _TERMINAL_HISTORY_NAME, Path(__file__).with_name("terminal_history.py")
-    )
-    assert _TERMINAL_HISTORY_SPEC and _TERMINAL_HISTORY_SPEC.loader
-    _TERMINAL_HISTORY = importlib.util.module_from_spec(_TERMINAL_HISTORY_SPEC)
-    sys.modules[_TERMINAL_HISTORY_NAME] = _TERMINAL_HISTORY
-    _TERMINAL_HISTORY_SPEC.loader.exec_module(_TERMINAL_HISTORY)
-
 _CARRY_FINDINGS_NAME = "gate_carry_findings_from_aggregate"
 _CARRY_FINDINGS = sys.modules.get(_CARRY_FINDINGS_NAME)
 if _CARRY_FINDINGS is None:
@@ -121,10 +111,9 @@ def _read_previous_round_from_silo(
         raise RuntimeError("silo-ledger-latest-unreadable") from exc
     if not isinstance(entry, dict) or entry.get("pr_number") != pr_number:
         raise RuntimeError("silo-ledger-latest-unreadable")
-    try:
-        parsed = (int(entry["run_id"]), int(entry["run_attempt"]))
-    except (KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError("silo-ledger-latest-unreadable") from exc
+    parsed = (entry.get("run_id"), entry.get("run_attempt"))
+    if not all(type(value) is int and value > 0 for value in parsed):
+        raise RuntimeError("silo-ledger-latest-unreadable")
     if parsed >= (run_id, run_attempt): raise RuntimeError("silo-ledger-latest-not-prior")
     review = entry.get("review") if isinstance(entry.get("review"), dict) else {}
     result = review.get("result") if isinstance(review.get("result"), dict) else {}
@@ -139,7 +128,8 @@ def _read_previous_round_from_silo(
     else:
         carried = findings
     head_sha = entry.get("head_sha")
-    head_sha = head_sha if isinstance(head_sha, str) and head_sha else None
+    if not isinstance(head_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+        raise RuntimeError("silo-ledger-latest-unreadable")
     primary_identity = entry.get("primary_identity")
     audit = None
     if isinstance(primary_identity, dict) and head_sha and type(primary_identity.get("run_attempt")) is int and all(

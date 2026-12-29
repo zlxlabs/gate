@@ -202,12 +202,11 @@ if _DECISION is None:
 from gate_aggregate_models import (  # noqa: E402
     ACTIONS_BOT_ID, ACTIONS_BOT_LOGIN, CALLER_CHECKS_DOMAIN,
     CONVERGENCE_ENVELOPE_KIND, CONVERGENCE_ENVELOPE_SCHEMA_VERSION,
-    DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS, DEFAULT_PUBLISH_BUDGET_SECONDS,
+    DEFAULT_PUBLISH_BUDGET_SECONDS,
     DISPOSITION_ARTIFACT_PREFIX, FINDING_SUMMARY_MAX_FINDINGS,
     FINDING_SUMMARY_MAX_TITLE_CHARS, FINDING_SUMMARY_UNAVAILABLE,
     GATE_RESULT_DOMAIN, GITHUB_API_TIMEOUT_SECONDS,
-    HISTORY_RECONSTRUCTION_BUDGET_ENV, IDENTITY_QUINTUPLE,
-    MAX_HISTORY_WARNING_CHARS, MAX_REPO_WIDE_HISTORY_PAGES, MAX_TARGETED_HISTORY_RUNS,
+    IDENTITY_QUINTUPLE, MAX_REPO_WIDE_HISTORY_PAGES,
     PANEL_BUCKET_BY_GATE_RESULT, PANEL_DELIVERY_KIND, PANEL_DELIVERY_SCHEMA_VERSION,
     PANEL_HISTORY_ROW_SCHEMA_VERSION, PANEL_MARKER, PREFLIGHT_RESULT_DOMAIN,
     PRIMARY_BUDGET_EXHAUSTED_EXIT_CODE, PRIMARY_BUDGET_EXHAUSTED_REASON,
@@ -217,9 +216,9 @@ from gate_aggregate_models import (  # noqa: E402
     RUNNER_DOMAIN, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_DISPOSITION_TIER,
     SILO_TERMINAL_TIER, SYNTHETIC_STATUS_ARTIFACT_MISSING,
     SYNTHETIC_STATUS_TIMED_OUT, TERMINAL_CLASSIFICATION_DOMAIN,
-    TERMINAL_HISTORY_CACHE_SCHEMA_VERSION, TERMINAL_PRIMARY_VERDICT_DOMAIN,
+    TERMINAL_PRIMARY_VERDICT_DOMAIN,
     TERMINAL_REASON_DOMAIN, _ACTIVE_PUBLISH_BUDGET, _COLON_RUN,
-    _FINDING_SUMMARY_COLUMNS, _IDENTITY_INT_FIELDS, BoolParseError, DispositionScan, HistoryLoad,
+    _FINDING_SUMMARY_COLUMNS, _IDENTITY_INT_FIELDS, BoolParseError, DispositionScan,
     Identity, Outcome, _PublishBudget, _PublishBudgetExhausted, as_bool,
     _is_strict_int,
 )
@@ -373,9 +372,6 @@ _action_sentence = _RENDERING._action_sentence
 render_summary = _RENDERING.render_summary
 _primary_budget_exhausted_action = _RENDERING._primary_budget_exhausted_action
 _panel_action = _RENDERING._panel_action
-_history_reason_category = _RENDERING._history_reason_category
-_summarize_history_reasons = _RENDERING._summarize_history_reasons
-_bounded_history_warning = _RENDERING._bounded_history_warning
 render_status_panel = _RENDERING.render_status_panel
 
 def _rendering_ports() -> SimpleNamespace:
@@ -459,6 +455,7 @@ def _delete_issue_comment(*, repository: str, comment_id: int, token: str) -> No
 def _terminal_row(record: Any, *, repository: str, repository_id: int, pr_number: int) -> dict[str, Any]:
     return _TERMINAL_HISTORY._terminal_row(
         record=record, repository=repository, repository_id=repository_id, pr_number=pr_number,
+        _ports=SimpleNamespace(_FINDING_RELATIONS=_FINDING_RELATIONS),
     )
 
 
@@ -512,9 +509,7 @@ if _PANEL_PUBLISH is None:
     sys.modules[_PANEL_PUBLISH_NAME] = _PANEL_PUBLISH
     _PANEL_PUBLISH_SPEC.loader.exec_module(_PANEL_PUBLISH)
 
-_merge_panel_rows = _PANEL_PUBLISH._merge_panel_rows
 _find_panel_comments = _PANEL_PUBLISH._find_panel_comments
-_parse_panel_history = _PANEL_PUBLISH._parse_panel_history
 _warn = _PANEL_PUBLISH._warn
 _build_panel_delivery = _PANEL_PUBLISH._build_panel_delivery
 def _panel_failure(exc: BaseException) -> tuple[str, str, Optional[int], str]:
@@ -530,21 +525,19 @@ def _bounded_panel_request(
 ) -> tuple[Any, int, bool, Optional[Exception]]:
     return _PANEL_PUBLISH._bounded_panel_request(request, before_retry=before_retry, _ports=_panel_publish_ports())
 def _publish_panel_patch(
-    *, repository: str, comment_id: int, body: str, token: str, run_id: int, run_attempt: int,
+    *, repository: str, comment_id: int, body: str, token: str,
 ) -> tuple[int, bool, Optional[Exception]]:
-    return _PANEL_PUBLISH._publish_panel_patch(repository=repository, comment_id=comment_id, body=body, token=token, run_id=run_id, run_attempt=run_attempt, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._publish_panel_patch(repository=repository, comment_id=comment_id, body=body, token=token, _ports=_panel_publish_ports())
 def _post_status_panel_fail_open_with_budget(
-    *, current: dict[str, Any], repository: Optional[str], repository_id: Optional[int],
+    *, current: dict[str, Any], repository: Optional[str],
     pr_number: Optional[int], identity: Optional[Identity], budget: _PublishBudget,
-    silo_history: Optional[HistoryLoad] = None,
 ) -> tuple[str, dict[str, Any]]:
-    return _PANEL_PUBLISH._post_status_panel_fail_open_with_budget(current=current, repository=repository, repository_id=repository_id, pr_number=pr_number, identity=identity, budget=budget, silo_history=silo_history, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._post_status_panel_fail_open_with_budget(current=current, repository=repository, pr_number=pr_number, identity=identity, budget=budget, _ports=_panel_publish_ports())
 def _post_status_panel_fail_open(
-    *, current: dict[str, Any], repository: Optional[str], repository_id: Optional[int],
+    *, current: dict[str, Any], repository: Optional[str],
     pr_number: Optional[int], identity: Optional[Identity],
-    silo_history: Optional[HistoryLoad] = None,
 ) -> tuple[str, dict[str, Any]]:
-    return _PANEL_PUBLISH._post_status_panel_fail_open(current=current, repository=repository, repository_id=repository_id, pr_number=pr_number, identity=identity, silo_history=silo_history, _ports=_panel_publish_ports())
+    return _PANEL_PUBLISH._post_status_panel_fail_open(current=current, repository=repository, pr_number=pr_number, identity=identity, _ports=_panel_publish_ports())
 _write_panel_delivery = _PANEL_PUBLISH._write_panel_delivery
 _panel_current_row = _PANEL_PUBLISH._panel_current_row
 def _persist_panel_delivery(path: str, receipt: dict[str, Any]) -> None:
@@ -560,16 +553,14 @@ def _panel_publish_ports() -> SimpleNamespace:
         runtime_values_from_environment=runtime_values_from_environment,
         render_status_panel=render_status_panel,
         _warn=_warn, _github_json=_github_json, _bounded_panel_request=_bounded_panel_request,
-        _patch_issue_comment=_patch_issue_comment, _parse_panel_history=_parse_panel_history,
+        _patch_issue_comment=_patch_issue_comment,
         _panel_warning=_panel_warning, _build_panel_delivery=_build_panel_delivery,
         _github_identity=_github_identity, _fetch_panel_comments=_fetch_panel_comments,
-        _find_panel_comments=_find_panel_comments, _fetch_terminal_history=_fetch_terminal_history,
-        _merge_panel_rows=_merge_panel_rows, _publish_panel_patch=_publish_panel_patch,
+        _find_panel_comments=_find_panel_comments, _publish_panel_patch=_publish_panel_patch,
         _delete_issue_comment=_delete_issue_comment, _panel_failure=_panel_failure,
         _post_status_panel_fail_open_with_budget=_post_status_panel_fail_open_with_budget,
         _write_panel_delivery=_write_panel_delivery, _terminal_row=_terminal_row,
-        _terminal_history_cache_path=_terminal_history_cache_path,
-        _read_terminal_history_cache=_read_terminal_history_cache, _panel_current_row=_panel_current_row,
+        _panel_current_row=_panel_current_row,
         _read_audit_file=_read_audit_file, validate_audit_identity=validate_audit_identity,
         _post_status_panel_fail_open=_post_status_panel_fail_open,
         _append_panel_diagnostic=_append_panel_diagnostic,
@@ -646,6 +637,8 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         return _render_findings_summary_cli(argv_list[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--quality-result", required=True, help="needs.quality.result")
+    parser.add_argument("--quality-reusable", default="false", choices=("true", "false"))
+    parser.add_argument("--reuse-caller-checks", default="")
     parser.add_argument("--caller-checks", default="", help="needs.quality.outputs.caller_checks (not_started|passed|failed|signal_terminated; empty when the evidence step never ran)")
     parser.add_argument("--caller-signal", default="", help="needs.quality.outputs.caller_signal (signal number when caller_checks=signal_terminated)")
     parser.add_argument("--preflight-job-result", default="")
@@ -827,8 +820,27 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         audit_source_attempt=audit_source_attempt,
         tier=scope.tier if scope is not None else None,
     )
+    relation = None
+    if isinstance(audit, dict) and not validate_audit_identity(audit, identity):
+        if "finding_relation" in audit:
+            relation = validate_finding_relation_block(audit["finding_relation"])
+        else:
+            print("GATE-FINDING-RELATION-DEGRADED: source=primary-audit detail=unknown")
+            current_findings = [
+                {key: value for key, value in item.items()
+                 if key not in {"relation_to_previous", "previous_finding_id"}}
+                if isinstance(item, dict) else item
+                for item in findings
+            ]
+            relation = build_finding_relation(current_findings, {"available": False})
+            relation["history_status"] = "unknown"
+            relation = validate_finding_relation_block(relation)
+        relation.pop("previous_head_sha", None)
     outcome = evaluate(
         quality_result=args.quality_result,
+        quality_reusable=args.quality_reusable == "true",
+        reuse_caller_checks=args.reuse_caller_checks,
+        finding_conflict=relation is not None and relation["counts"]["conflict"] > 0,
         caller_checks=args.caller_checks,
         caller_signal=args.caller_signal,
         preflight_result=args.preflight_result,
@@ -852,50 +864,17 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         waiver_receipts=waiver_receipts,
         disposition_scan_issues=disposition_scan.issues,
         repository=args.repository,
-        prior_eligible_run_ids=prior_eligible_run_ids,
-        convergence_history_status=convergence_history_status,
         neighbor_evidence=neighbor_evidence,
         arbiter_release=arbiter_release,
         arbiter_enforce_result=args.arbiter_enforce_result,
     )
-    if isinstance(audit, dict):
-        if "finding_relation" in audit:
-            relation = validate_finding_relation_block(audit["finding_relation"])
-        else:
-            print("GATE-FINDING-RELATION-DEGRADED: source=primary-audit detail=unknown")
-            current_findings = [
-                {key: value for key, value in item.items()
-                 if key not in {"relation_to_previous", "previous_finding_id"}}
-                if isinstance(item, dict) else item
-                for item in findings
-            ]
-            relation = build_finding_relation(current_findings, {"available": False})
-            relation["history_status"] = "unknown"
-            relation = validate_finding_relation_block(relation)
-        relation.pop("previous_head_sha", None)
-        outcome.finding_relation = _close_consumed_false_positive_carry(
-            relation, findings, outcome.disposition_audit,
-        )
-        previous_id = relation.get("previous_run_id")
-        prior_ids = [run_id for run_id in prior_eligible_run_ids if run_id != identity.run_id]
-        if (relation.get("history_status") == "unknown"
-                and relation.get("history_detail") != "silo-ledger-latest-absent") or (
-                convergence_history_status == "available" and prior_ids
-                and (type(previous_id) is not int or previous_id < max(prior_ids))):
-            note = (f"GATE-PREVIOUS-HISTORY-DEGRADED: history_detail={relation.get('history_detail', '')} "
-                    f"previous_run_id={previous_id} prior_run_ids={prior_ids}")
+    if relation is not None:
+        outcome.finding_relation = _close_consumed_false_positive_carry(relation, findings, outcome.disposition_audit)
+        detail = relation.get("history_detail", "")
+        if relation["history_status"] == "unknown" and detail != "silo-ledger-latest-absent":
+            note = f"GATE-PREVIOUS-HISTORY-DEGRADED: history_detail={detail}"
             print(note)
             outcome.notes.append(note)
-        if relation["counts"]["conflict"] and outcome.gate_result == "pass":
-            (outcome.ok, outcome.gate_result, outcome.classification, outcome.reason_code) = (
-                False, "fail", "code_fail", "primary_findings",
-            )
-            outcome.problems.append("cross-round finding conflict requires manual review (manual_required)")
-    fail_count, reconsider = _compute_pr_primary_convergence(
-        silo_terminal_history if silo_terminal_history is not None else HistoryLoad(),
-        identity=identity, primary_result=args.primary_result, outcome=outcome,
-    )
-    outcome.convergence = {"fail_count": fail_count, "reconsider": reconsider}
 
     return finish(
         outcome,

@@ -16,35 +16,12 @@ from typing import Any, Optional
 from scripts.scrub_outbound import runtime_values_from_environment, scrub_for_publish
 from gate_aggregate_rendering import _primary_budget_exhausted_action, render_status_panel
 
-from gate_aggregate_models import (  # noqa: E402
-    ACTIONS_BOT_ID, ACTIONS_BOT_LOGIN, CALLER_CHECKS_DOMAIN,
-    CONVERGENCE_ENVELOPE_KIND, CONVERGENCE_ENVELOPE_SCHEMA_VERSION,
-    DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS, DEFAULT_PUBLISH_BUDGET_SECONDS,
-    DISPOSITION_ARTIFACT_PREFIX, FINDING_SUMMARY_MAX_FINDINGS,
-    FINDING_SUMMARY_MAX_TITLE_CHARS, FINDING_SUMMARY_UNAVAILABLE,
-    GATE_RESULT_DOMAIN, GITHUB_API_TIMEOUT_SECONDS,
-    HISTORY_RECONSTRUCTION_BUDGET_ENV, IDENTITY_QUINTUPLE,
-    MAX_HISTORY_WARNING_CHARS, MAX_REPO_WIDE_HISTORY_PAGES, MAX_TARGETED_HISTORY_RUNS,
-    PANEL_BUCKET_BY_GATE_RESULT, PANEL_DELIVERY_KIND, PANEL_DELIVERY_SCHEMA_VERSION,
-    PANEL_HISTORY_ROW_SCHEMA_VERSION, PANEL_MARKER, PREFLIGHT_RESULT_DOMAIN,
-    PRIMARY_BUDGET_EXHAUSTED_EXIT_CODE, PRIMARY_BUDGET_EXHAUSTED_REASON,
-    PRIMARY_FINDINGS_PANEL_MARKER, PRIMARY_RESULT_DOMAIN,
-    PRIMARY_SKIP_REASON_DOMAIN, PRIMARY_VERDICT_DOMAIN,
-    PUBLISH_BUDGET_ENV, PUBLISH_OPERATION_ORDER, QUALITY_RESULT_DOMAIN,
-    RUNNER_DOMAIN, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_DISPOSITION_TIER,
-    SILO_TERMINAL_TIER, SYNTHETIC_STATUS_ARTIFACT_MISSING,
-    SYNTHETIC_STATUS_TIMED_OUT, TERMINAL_CLASSIFICATION_DOMAIN,
-    TERMINAL_HISTORY_CACHE_SCHEMA_VERSION, TERMINAL_PRIMARY_VERDICT_DOMAIN,
-    TERMINAL_REASON_DOMAIN, _ACTIVE_PUBLISH_BUDGET, _COLON_RUN,
-    _FINDING_SUMMARY_COLUMNS, _IDENTITY_INT_FIELDS, BoolParseError, HistoryLoad,
-    Identity, Outcome, _PublishBudget, _PublishBudgetExhausted, as_bool,
-    _is_strict_int,
+from gate_aggregate_models import (
+    GATE_RESULT_DOMAIN, PANEL_DELIVERY_KIND, PANEL_DELIVERY_SCHEMA_VERSION,
+    PANEL_HISTORY_ROW_SCHEMA_VERSION, PANEL_MARKER, TERMINAL_CLASSIFICATION_DOMAIN,
+    TERMINAL_REASON_DOMAIN, _ACTIVE_PUBLISH_BUDGET,
+    Identity, Outcome, _PublishBudget, _PublishBudgetExhausted,
 )
-
-def _merge_panel_rows(current: dict[str, Any], history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    by_identity = {(row["run_id"], row["run_attempt"]): row for row in history}
-    by_identity[(current["run_id"], current["run_attempt"])] = current
-    return list(by_identity.values())
 
 def _find_panel_comments(comments: Any, owner: dict[str, Any]) -> list[dict[str, Any]]:
     if not isinstance(comments, list):
@@ -65,35 +42,6 @@ def _find_panel_comments(comments: Any, owner: dict[str, Any]) -> list[dict[str,
         if is_owner:
             selected.append(comment)
     return sorted(selected, key=lambda comment: (str(comment.get("created_at", "")), int(comment.get("id", 0))))
-
-def _parse_panel_history(body: str) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for line in body.splitlines():
-        if not line.startswith("| ["):
-            continue
-        parts = [part.strip() for part in line.strip().strip("|").split("|")]
-        if len(parts) < 5:
-            continue
-        run_match = re.match(r"\[(\d+)\]\(https://github\.com/([^/]+/[^/]+)/actions/runs/\d+\)", parts[0])
-        attempt_match = re.fullmatch(r"(\d+)", parts[1])
-        head_match = re.fullmatch(r"`([^`]+)`", parts[2])
-        result_match = re.fullmatch(r"`([^`]+)`", parts[3])
-        if not (run_match and attempt_match and head_match and result_match):
-            continue
-        gate_result = result_match.group(1)
-        if gate_result not in GATE_RESULT_DOMAIN:
-            continue
-        rows.append({
-            "schema_version": PANEL_HISTORY_ROW_SCHEMA_VERSION,
-            "repository": run_match.group(2),
-            "run_id": int(run_match.group(1)),
-            "run_attempt": int(attempt_match.group(1)),
-            "head_sha": head_match.group(1),
-            "gate_result": gate_result,
-            "classification": "panel_cache",
-            "reason_code": "panel_cache",
-        })
-    return rows
 
 def _warn(message: str) -> None:
     """Print one ::warning:: annotation, itself fail-open: this only runs
@@ -221,7 +169,7 @@ def _bounded_panel_request(
     return None, attempts, False, last_error
 
 def _publish_panel_patch(
-    *, repository: str, comment_id: int, body: str, token: str, run_id: int, run_attempt: int, _ports: Any = None) -> tuple[int, bool, Optional[Exception]]:
+    *, repository: str, comment_id: int, body: str, token: str, _ports: Any = None) -> tuple[int, bool, Optional[Exception]]:
     def already_written() -> bool:
         comment = _ports._github_json(
             token=token,
@@ -229,10 +177,7 @@ def _publish_panel_patch(
         )
         if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
             raise ValueError("issue comment readback has an invalid shape")
-        return any(
-            row["run_id"] == run_id and row["run_attempt"] == run_attempt
-            for row in _ports._parse_panel_history(comment["body"])
-        )
+        return comment["body"] == body
 
     _, attempts, recovered, error = _ports._bounded_panel_request(
         lambda: _ports._patch_issue_comment(
@@ -243,12 +188,12 @@ def _publish_panel_patch(
     return attempts, recovered, error
 
 def _post_status_panel_fail_open_with_budget(
-    *, current: dict[str, Any], repository: Optional[str], repository_id: Optional[int],
+    *, current: dict[str, Any], repository: Optional[str],
     pr_number: Optional[int], identity: Optional[Identity], budget: _PublishBudget,
-    silo_history: Optional[HistoryLoad] = None, _ports: Any = None) -> tuple[str, dict[str, Any]]:
+    _ports: Any = None) -> tuple[str, dict[str, Any]]:
     """Publish the one marker-located status panel without affecting verdict."""
     body = _ports.scrub_for_publish(
-        _ports.render_status_panel([current]),
+        _ports.render_status_panel(current),
         runtime_values=_ports.runtime_values_from_environment(),
     )
     identity_source: Optional[str] = None
@@ -294,51 +239,6 @@ def _post_status_panel_fail_open_with_budget(
         failure_attempts = 1
         own_panels = _ports._find_panel_comments(comments, owner)
         existing = own_panels[0] if own_panels else None
-        cached_rows = _ports._parse_panel_history(existing.get("body", "")) if existing else []
-        target_run_ids = [row["run_id"] for row in cached_rows] if cached_rows else None
-        try:
-            budget.begin("HISTORY_RECONSTRUCTION")
-            history = _ports._fetch_terminal_history(
-                token=token, repository=repository, repository_id=repository_id or 0,
-                pr_number=pr_number, target_run_ids=target_run_ids,
-                silo_history=silo_history,
-            )
-            budget.complete("HISTORY_RECONSTRUCTION")
-        except _PublishBudgetExhausted:
-            raise
-        except Exception as exc:
-            reason_code, category, status, safe_reason = _ports._panel_failure(exc)
-            _ports._panel_warning(
-                phase="history reconstruction", exc=exc, reason_code=reason_code,
-                category=category, http_status=status, operation="history_load",
-                attempts=1, safe_reason=safe_reason,
-            )
-            cached_body = existing.get("body", body) if existing else body
-            return cached_body, _ports._build_panel_delivery(
-                body=cached_body, repository=repository, pr_number=pr_number, identity=identity,
-                delivery="not_created", reason_code="history_unavailable", error_category=category,
-                http_status=status, history_error=f"{type(exc).__name__}: {safe_reason}",
-                operation="history_load", attempts=1, exception_type=type(exc).__name__,
-                identity_source=identity_source, completed_operations=budget.completed_operations,
-                pending_operations=budget.pending_operations,
-            )
-        if isinstance(history, list):
-            history = HistoryLoad(rows=history)
-        incomplete_reasons = list(history.incomplete_reasons)
-        artifact_keys = {(row["run_id"], row["run_attempt"]) for row in history.rows}
-        cache_only = [row for row in cached_rows if (row["run_id"], row["run_attempt"]) not in artifact_keys]
-        if cache_only:
-            incomplete_reasons.append(
-                "artifact history does not contain cached rows: "
-                + ", ".join(f"{row['run_id']}/{row['run_attempt']}" for row in cache_only)
-            )
-        body = _ports.scrub_for_publish(
-            _ports.render_status_panel(
-                _ports._merge_panel_rows(current, [*cache_only, *history.rows]),
-                history_reasons=incomplete_reasons if incomplete_reasons else None,
-            ),
-            runtime_values=_ports.runtime_values_from_environment(),
-        )
         self_heal_errors: list[str] = []
         if existing:
             budget.discard("POST_VERIFY")
@@ -346,7 +246,6 @@ def _post_status_panel_fail_open_with_budget(
             failure_operation = "comment_patch"
             failure_attempts, _, patch_error = _ports._publish_panel_patch(
                 repository=repository, comment_id=int(existing["id"]), body=body, token=token,
-                run_id=current["run_id"], run_attempt=current["run_attempt"],
             )
             if patch_error is not None:
                 raise patch_error
@@ -366,9 +265,8 @@ def _post_status_panel_fail_open_with_budget(
                 budget.discard("SELF_HEAL")
             return body, _ports._build_panel_delivery(
                 body=body, repository=repository, pr_number=pr_number, identity=identity,
-                delivery="updated", reason_code="history_incomplete" if incomplete_reasons else "patched",
-                operation="PATCH", history_skipped_records=history.skipped_records,
-                history_incomplete_reasons=incomplete_reasons, self_heal_errors=self_heal_errors,
+                delivery="updated", reason_code="patched",
+                operation="PATCH", self_heal_errors=self_heal_errors,
                 identity_source=identity_source, completed_operations=budget.completed_operations,
                 pending_operations=budget.pending_operations,
             )
@@ -399,7 +297,6 @@ def _post_status_panel_fail_open_with_budget(
                     failure_operation = "comment_patch"
                     failure_attempts, _, patch_error = _ports._publish_panel_patch(
                         repository=repository, comment_id=int(winner["id"]), body=body, token=token,
-                        run_id=current["run_id"], run_attempt=current["run_attempt"],
                     )
                     if patch_error is not None:
                         raise patch_error
@@ -420,8 +317,7 @@ def _post_status_panel_fail_open_with_budget(
         return body, _ports._build_panel_delivery(
             body=body, repository=repository, pr_number=pr_number, identity=identity,
             delivery="created", reason_code="post_self_heal_partial" if self_heal_errors else "posted",
-            operation="POST", history_skipped_records=history.skipped_records,
-            history_incomplete_reasons=incomplete_reasons, self_heal_errors=self_heal_errors,
+            operation="POST", self_heal_errors=self_heal_errors,
             identity_source=identity_source, completed_operations=budget.completed_operations,
             pending_operations=budget.pending_operations,
         )
@@ -484,10 +380,10 @@ def _post_status_panel_fail_open_with_budget(
         )
 
 def _post_status_panel_fail_open(
-    *, current: dict[str, Any], repository: Optional[str], repository_id: Optional[int],
+    *, current: dict[str, Any], repository: Optional[str],
     pr_number: Optional[int], identity: Optional[Identity],
-    silo_history: Optional[HistoryLoad] = None, _ports: Any = None) -> tuple[str, dict[str, Any]]:
-    body = _ports.render_status_panel([current])
+    _ports: Any = None) -> tuple[str, dict[str, Any]]:
+    body = _ports.render_status_panel(current)
     try:
         budget = _PublishBudget.from_environment()
     except ValueError as exc:
@@ -502,9 +398,8 @@ def _post_status_panel_fail_open(
     token = _ACTIVE_PUBLISH_BUDGET.set(budget)
     try:
         return _ports._post_status_panel_fail_open_with_budget(
-            current=current, repository=repository, repository_id=repository_id,
+            current=current, repository=repository,
             pr_number=pr_number, identity=identity, budget=budget,
-            silo_history=silo_history,
         )
     finally:
         _ACTIVE_PUBLISH_BUDGET.reset(token)
@@ -580,23 +475,13 @@ def _publish_only(args: argparse.Namespace, *, _ports: Any = None) -> int:
         run_attempt=args.run_attempt,
         pr=args.pr_number,
     )
-    current: dict[str, Any]
-    silo_history: Optional[HistoryLoad] = None
     try:
         if not args.terminal_path:
             raise ValueError("terminal path is missing")
         record = json.loads(Path(args.terminal_path).read_text(encoding="utf-8"))
         current = _ports._terminal_row(record, repository=args.repository, repository_id=args.repository_id, pr_number=args.pr_number)
-        history_cache_path = _ports._terminal_history_cache_path(args.terminal_path)
-        if history_cache_path.is_file():
-            try:
-                silo_history = _ports._read_terminal_history_cache(history_cache_path)
-            except (OSError, ValueError) as exc:
-                print(f"GATE-CONVERGENCE-HISTORY-CACHE-UNAVAILABLE reason={type(exc).__name__}")
-                silo_history = HistoryLoad(incomplete_reasons=["terminal history cache unavailable"])
-        elif record.get("convergence_shadow") is not None:
-            print("GATE-CONVERGENCE-HISTORY-CACHE-UNAVAILABLE reason=missing")
-            silo_history = HistoryLoad(incomplete_reasons=["terminal history cache missing"])
+        if (current["run_id"], current["run_attempt"], current["head_sha"]) != (identity.run_id, identity.run_attempt, identity.head_sha):
+            raise ValueError("gate terminal artifact is not for this run attempt and head")
     except Exception as exc:
         current = _ports._panel_current_row(
             outcome=Outcome(ok=False, classification="integration_error", reason_code="audit_invalid", gate_result="unavailable"),
@@ -604,10 +489,7 @@ def _publish_only(args: argparse.Namespace, *, _ports: Any = None) -> int:
             identity=identity,
         )
         body = _ports.scrub_for_publish(
-            _ports.render_status_panel(
-                [current],
-                history_warning=f"terminal artifact unavailable: {type(exc).__name__}: {exc}",
-            ),
+            _ports.render_status_panel(current),
             runtime_values=_ports.runtime_values_from_environment(),
         )
         receipt = _ports._build_panel_delivery(
@@ -624,9 +506,15 @@ def _publish_only(args: argparse.Namespace, *, _ports: Any = None) -> int:
         primary_audit, _, _ = _ports._read_audit_file(audit_dir)
         if primary_audit is not None and not _ports.validate_audit_identity(primary_audit, identity):
             current["primary_audit"] = primary_audit
+            current["released_ids"] = {
+                item["finding_id"]
+                for items in (record.get("disposition_receipt_consumption", {}).get("resolved", ()),
+                              record.get("arbiter_release", {}).get("released", ()))
+                for item in items
+            }
         body, receipt = _ports._post_status_panel_fail_open(
-            current=current, repository=args.repository, repository_id=args.repository_id,
-            pr_number=args.pr_number, identity=identity, silo_history=silo_history,
+            current=current, repository=args.repository,
+            pr_number=args.pr_number, identity=identity,
         )
     _ports._append_panel_diagnostic(args.summary_path, receipt)
     if args.panel_delivery_path:
@@ -636,9 +524,6 @@ def _publish_only(args: argparse.Namespace, *, _ports: Any = None) -> int:
 def _append_panel_diagnostic(summary_path: Optional[str], receipt: dict[str, Any], *, _ports: Any = None) -> None:
     if (
         receipt.get("delivery") in ("created", "updated")
-        and not receipt.get("history_error")
-        and not receipt.get("history_incomplete")
-        and not receipt.get("history_skipped_count")
         and not receipt.get("self_heal_errors")
     ):
         return
@@ -653,15 +538,7 @@ def _append_panel_diagnostic(summary_path: Optional[str], receipt: dict[str, Any
     if receipt.get("exception_type") and receipt.get("delivery") not in ("created", "updated"):
         diagnostic += "- 面板发布失败，面板可能显示旧状态\n"
     if receipt.get("history_error"):
-        diagnostic += f"- History reconstruction: `{receipt['history_error']}`\n"
-    if receipt.get("history_skipped_count"):
-        diagnostic += f"- Skipped history records: `{receipt['history_skipped_count']}`\n"
-        for record in receipt.get("history_skipped_records", []):
-            diagnostic += f"  - `{record.get('name')}`: `{record.get('reason')}`\n"
-    if receipt.get("history_incomplete_reasons"):
-        diagnostic += "- History completeness: `incomplete`\n"
-        for reason in receipt["history_incomplete_reasons"]:
-            diagnostic += f"  - `{reason}`\n"
+        diagnostic += f"- Terminal validation: `{receipt['history_error']}`\n"
     if receipt.get("self_heal_errors"):
         diagnostic += "- Comment self-heal: `partial`\n"
         for error in receipt["self_heal_errors"]:

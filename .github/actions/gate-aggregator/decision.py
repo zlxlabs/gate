@@ -99,12 +99,8 @@ def build_terminal_envelope(
         envelope["arbiter_release"] = outcome.arbiter_release
     if outcome.primary_verdict is not None:
         envelope["primary_verdict"] = outcome.primary_verdict
-    if outcome.convergence is not None:
-        envelope["convergence"] = dict(outcome.convergence)
     if outcome.recorded_disposition_claims:
         envelope["recorded_disposition_claims"] = list(outcome.recorded_disposition_claims)
-    if outcome.convergence_shadow is not None:
-        envelope["convergence_shadow"] = dict(outcome.convergence_shadow)
     if outcome.finding_relation is not None:
         envelope["finding_relation"] = outcome.finding_relation
     return envelope
