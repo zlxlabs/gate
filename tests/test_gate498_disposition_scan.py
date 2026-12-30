@@ -2,12 +2,11 @@
 import json
 import subprocess
 import sys
-from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from test_gate_aggregator import AGG, CONV, MODULE_PATH, _zip_receipt_bytes
+from test_gate_aggregator import CONV, MODULE_PATH
 from test_gate_aggregator_previous_context import _previous_round_fixture_objects
 from test_silo_store import _ACCESS, _SECRET, _run_store, _start_record_server
 
@@ -49,53 +48,6 @@ def test_silo_truncated_cli_publishes_neither_keys_nor_files(tmp_path, scan_s3, 
             {"encoding-type": ["url"], "list-type": ["2"], "prefix": ["d30/123/"]},
         ]
         assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize(("case", "pages", "issue"), [
-    ("over-limit", 5, "pagination_unconfirmed"), ("unknown-total", 5, "pagination_unconfirmed"),
-    ("exact-limit", 5, None), ("http-error", 2, "list_failed"), ("bad-shape", 2, "invalid_list"),
-])
-def test_github_artifact_pagination_requires_evidence_of_end(monkeypatch, capsys, case, pages, issue):
-    calls = []
-
-    def list_page(*, token, url):
-        calls.append(parse_qs(urlsplit(url).query))
-        if len(calls) == 2 and case == "http-error":
-            raise HTTPError(url, 503, "UNSAFE_RESPONSE_BODY", None, None)
-        if len(calls) == 2 and case == "bad-shape":
-            return {"artifacts": [{"name": None}]}
-        start = (len(calls) - 1) * 100
-        rows = {"artifacts": [{"name": f"other-{i}"} for i in range(start, start + 100)]}
-        if case != "unknown-total":
-            rows["total_count"] = 500 if case == "exact-limit" else 501
-        return rows
-
-    monkeypatch.setattr(AGG, "_github_json", list_page)
-    scan = AGG._fetch_github_disposition_receipts(token="tok", repository="owner/repo", repository_id=123, pr_number=42)
-    assert calls == [{"per_page": ["100"], "page": [str(i)]} for i in range(1, pages + 1)]
-    assert scan.complete == (issue is None) and scan.receipts == ()
-    assert scan.issues == ((f"github:{issue}",) if issue else ())
-    assert "UNSAFE_RESPONSE_BODY" not in capsys.readouterr().out
-
-
-@pytest.mark.parametrize(("case", "complete"), [("missing-url", False), ("download", False),
-                                                 ("broken-zip", False), ("invalid-receipt", True)])
-def test_github_unreadable_candidate_differs_from_invalid_receipt(monkeypatch, capsys, case, complete):
-    row = {"name": AGG.DISPOSITION_ARTIFACT_PREFIX + "test", "expired": False}
-    if case != "missing-url":
-        row["archive_download_url"] = "https://api.github.com/artifacts/1/zip"
-    monkeypatch.setattr(AGG, "_github_json", lambda **_: {"artifacts": [row]})
-
-    def download(**_):
-        if case == "download":
-            raise OSError("UNSAFE_RESPONSE_BODY")
-        return b"UNSAFE_RESPONSE_BODY" if case == "broken-zip" else _zip_receipt_bytes({"kind": "wrong"})
-
-    monkeypatch.setattr(AGG, "_download_terminal_zip", download)
-    scan = AGG._fetch_github_disposition_receipts(token="tok", repository="owner/repo", repository_id=123, pr_number=42)
-    assert scan.complete == complete and scan.receipts == ()
-    assert scan.issues == (() if complete else ("github:artifact_read_failed",))
-    assert "UNSAFE_RESPONSE_BODY" not in capsys.readouterr().out
 
 
 def test_previous_context_retains_blocker_on_truncated_silo_scan(tmp_path, scan_s3):

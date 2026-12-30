@@ -16,12 +16,12 @@ from test_gate_aggregator import (
     _primary_convergence_row,
     _resolved_line,
     _run_pr_convergence_cli,
+    _install_silo_read,
     _scope_for,
     _valid_primary_record,
     _valid_scoped_primary_record,
     _visible_scenario,
     _write_relation_audit,
-    _zip_receipt_bytes,
     hashlib,
     json,
     os,
@@ -277,23 +277,9 @@ def test_main_fail_primary_plus_matching_receipt_resolves_p1(monkeypatch, tmp_pa
     receipt = _false_positive_receipt(scope, audit_digest=digest)
     payload = {**receipt.as_dict(), "kind": CONV.DISPOSITION_RECEIPT_KIND}
     artifact_name = CONV.disposition_receipt_artifact_name(receipt)
-    zip_bytes = _zip_receipt_bytes(payload)
-
-    def fake_github_json(*, token, url, **kwargs):
-        assert "actions/artifacts" in url
-        return {
-            "artifacts": [
-                {
-                    "name": artifact_name,
-                    "expired": False,
-                    "archive_download_url": "https://api.github.com/artifacts/1/zip",
-                }
-            ]
-        }
-
-    monkeypatch.setenv("GH_TOKEN", "tok")
-    monkeypatch.setattr(AGG, "_github_json", fake_github_json)
-    monkeypatch.setattr(AGG, "_download_terminal_zip", lambda **kwargs: zip_bytes)
+    _install_silo_read(monkeypatch, silo_objects=[
+        (f"d30/{IDENTITY.repository_id}/{artifact_name}/receipt.json", json.dumps(payload).encode()),
+    ])
 
     summary_path = tmp_path / "summary.md"
     rc = AGG.main(
@@ -387,7 +373,7 @@ def test_cli_evidence_reaches_the_verdict(tmp_path):
     ("download-failed", "failure", "unavailable", "review_unavailable", "disposition_scan_incomplete"),
     ("empty", "failure", "fail", "code_fail", "primary_findings"),
     ("resolved", "failure", "pass", "code_pass", "disposition_resolved"),
-    ("resolved-github-down", "failure", "pass", "code_pass", "disposition_resolved"),
+    ("resolved-no-token", "failure", "pass", "code_pass", "disposition_resolved"),
     ("clean", "success", "pass", "code_pass", "primary_pass"),
     ("quality", "failure", "fail", "ci_failure", "quality_failure"),
     ("skip", "skipped", "skipped", "expected_skip", "review_not_expected"),
@@ -408,13 +394,10 @@ def test_cli_disposition_scan_incomplete_terminal(tmp_path, scan_s3, case, prima
         server.get_status = 503  # ListObjectsV2 still succeeds; GetObject fails.
     (tmp_path / "primary-review-audit.json").write_text(json.dumps(audit))
     (tmp_path / "sitecustomize.py").write_text('''
-import io, os, urllib.error, urllib.request
+import urllib.error, urllib.request
 
 def urlopen(request, timeout):
-    url = request.full_url
-    if "actions/artifacts?" in url and os.environ["TEST_SCAN_CASE"] != "resolved-github-down":
-        return io.BytesIO(b'{"artifacts": [], "total_count": 0}')
-    raise urllib.error.HTTPError(url, 503, "UNSAFE_RESPONSE_BODY", None, None)
+    raise urllib.error.HTTPError(request.full_url, 503, "UNSAFE_RESPONSE_BODY", None, None)
 
 urllib.request.urlopen = urlopen
 ''')
@@ -427,7 +410,8 @@ urllib.request.urlopen = urlopen
             quality_result="failure" if case == "quality" else "success",
             caller_checks="failed" if case == "quality" else "passed",
         ),
-    ], env={**scan_env(endpoint), "GITHUB_TOKEN": "fixture", "PYTHONPATH": str(tmp_path), "TEST_SCAN_CASE": case},
+    ], env={**scan_env(endpoint), "GITHUB_TOKEN": "" if case == "resolved-no-token" else "fixture",
+            "GH_TOKEN": "", "PYTHONPATH": str(tmp_path)},
         capture_output=True, text=True, timeout=10)
     assert proc.returncode == (0 if gate in {"pass", "skipped"} else 1), proc.stderr
     terminal = json.loads(summary.with_name("gate-terminal.json").read_bytes())
@@ -443,7 +427,7 @@ urllib.request.urlopen = urlopen
         assert terminal["convergence_shadow"]["eligible_this_round"] is False
         assert consumption["remaining_p1_ids"] == [receipt.finding_id]
         assert "Disposition receipts consumed:" not in summary.read_text()
-    if case == "download-failed":
+    if case == "download-failed" or case.startswith("resolved"):
         assert any(req["path"] == f"/ci-artifacts/{key}" for req in server.received)
     assert "UNSAFE_RESPONSE_BODY" not in proc.stdout + proc.stderr
 

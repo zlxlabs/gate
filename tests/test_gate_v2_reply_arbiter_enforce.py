@@ -14,7 +14,6 @@ import re
 import subprocess
 from pathlib import Path
 
-import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -198,13 +197,12 @@ def test_enforce_if_is_tier_literal_and_not_muted_by_shadow():
         assert _evaluate(condition, _context(**overrides)) is False, label
 
 
-def test_enforce_budget_locks_two_legs_plus_reserve_and_gate_reads_the_output():
+def test_enforce_budget_and_gate_release_wiring():
     job = _job()
-    legs = _step(job, "Run reply author and arbiter legs")
+    legs = _step(job, "Run independent arbiter")
     timeout = job["timeout-minutes"]
     assert type(timeout) is int
     leg_budget_s = int(legs["env"]["REVIEW_GATE_TIMEOUT_S"])
-    assert timeout == (leg_budget_s * 2) // 60 + 5
     assert timeout == 35 and leg_budget_s == 900
     publish = _step(job, "Publish arbiter release to job output")
     assert publish["id"] == "publish-release-output"
@@ -258,7 +256,7 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     summary = tmp_path / "summary.md"
     env = {
         "ARBITER_PATH": str(artifact),
-        "AUTHOR_SOURCE": "agent_comment",
+        "AUTHOR_SOURCE": "independent_verify",
         "MAX_PAYLOAD_CHARS": "120000",
         "GITHUB_OUTPUT": str(output),
         "GITHUB_STEP_SUMMARY": str(summary),
@@ -272,7 +270,7 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
     )
     decoded = gzip.decompress(base64.b64decode(published["release_b64"]))
     assert decoded == payload
-    assert published["release_mode"] == "agent_comment"
+    assert published["release_mode"] == "independent_verify"
     assert set(published) == {"release_b64", "release_mode"}
 
     missing = tmp_path / "absent.json"
@@ -285,24 +283,19 @@ def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):
 
 
 def test_independent_mode_release_is_published_on_arbiter_success(tmp_path):
-    """The publish gate keys on the arbiter leg only. Independent-verify mode
-    runs no author leg (author_exit empty), so requiring author_exit == '0'
-    here would publish nothing, ever, in that mode. Retained from #570;
-    extended to lock the explicit release_mode publication alongside it."""
+    """The successful arbiter step alone is sufficient to publish a release."""
     publish = _step(_job(), "Publish arbiter release to job output")
     assert publish["if"] == (
         "always() && steps.enforce_preflight.outputs.status == 'ok'"
         " && steps.enforce_legs.outputs.arbiter_exit == '0'"
     )
     assert "author_exit" not in publish["if"]
-    # End to end at the step boundary: the miss legs produce no author exit,
-    # yet the publish step still emits the arbiter bytes as release_b64 and
-    # the producer mode as release_mode.
-    outputs, calls, _env, _received = _run_legs(tmp_path, [_comment(
-        {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]},
-        association="CONTRIBUTOR")])
+    outputs, argv = _run_arbiter(tmp_path, exit_code=0)
+    assert argv == ["--primary-audit", str(tmp_path / "primary-review-audit.json"),
+                    "--out", outputs["arbiter_path"], "--prior-rounds", "0"]
+    assert all(step.get("id") != "enforce_prior_rounds" for step in _job()["steps"])
     assert outputs["author_source"] == "independent_verify"
-    assert outputs["author_exit"] == ""
+    assert "author_exit" not in outputs
     assert outputs["arbiter_exit"] == "0"
     artifact = Path(outputs["arbiter_path"])
     assert artifact.is_file()
@@ -361,7 +354,7 @@ def test_quality_runs_independently_and_skipped_quality_fails_closed():
 
 
 def test_entry_failure_record_keeps_the_job_green(tmp_path):
-    """Item 1 at the job boundary: a non-zero author leg is a record, exit 0."""
+    """A non-zero arbiter entry becomes a record without failing the job."""
     script = REPO_ROOT / "scripts" / "reply_arbiter_enforce.py"
     audit = tmp_path / "audit.json"
     audit.write_text(json.dumps({
@@ -375,193 +368,47 @@ def test_entry_failure_record_keeps_the_job_green(tmp_path):
         ["python3", str(script), "record", "--out", str(record_path), "--audit", str(audit),
          "--audit-attempt", "1", "--head", "a" * 40, "--repository", "zlxlabs/gate",
          "--pr", "7", "--run-id", "1", "--run-attempt", "1", "--status", "ok",
-         "--author-exit", "2", "--summary-path", str(summary)],
+         "--arbiter-exit", "2", "--summary-path", str(summary)],
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stderr
     record = json.loads(record_path.read_text(encoding="utf-8"))
     assert record["schema"] == "reply-arbiter-enforce/v1"
     assert record["reason"] == "entry_failed"
-    assert record["entry_failures"]["author"]["exit"] == 2
-    assert "author:author_entry_failed" in summary.read_text(encoding="utf-8")
+    assert record["entry_failures"] == {"arbiter": {"code": "arbiter_entry_failed", "exit": 2}}
+    assert "arbiter:arbiter_entry_failed" in summary.read_text(encoding="utf-8")
 
 
-# ---------------------------------------------------------------------------
-# Downstream-agent replies channel (gate-hub#3034)
-# ---------------------------------------------------------------------------
-
-LEGS = "Run reply author and arbiter legs"
-HEAD = "c" * 40
-AUTHOR_REPLY = {"finding_id": "f-1", "decision": "rebut", "reason": "已补断言"}
-BUILTIN_REPLIES = {"schema": "author-replies/v1", "head": HEAD,
-                   "replies": [{"finding_id": "f-1", "decision": "concede"}],
-                   "producer": "builtin"}
-
-
-def _fake_gate_hub(tmp_path: Path) -> tuple[Path, Path, Path]:
-    """Stand-in gate-hub: each leg logs its call, emits its artifact, arbiter records input."""
+def _run_arbiter(tmp_path: Path, *, exit_code: int) -> tuple[dict, list[str]]:
     review = tmp_path / "gate-hub" / "scripts" / "review"
     review.mkdir(parents=True)
-    calls = tmp_path / "legs.log"
-    received = tmp_path / "arbiter-input.json"
-    arbiter_artifact = json.dumps({"schema": "arbiter-audit/v1", "decisions": []})
-    # The job invokes both entries as `python3 <path>`, so the stubs are python too.
-    (review / "review-reply-author").write_text(
-        "import json, pathlib, sys\n"
-        "argv = sys.argv[1:]\n"
-        f"pathlib.Path({str(calls)!r}).open('a').write('review-reply-author\\n')\n"
-        f"pathlib.Path(argv[argv.index('--out') + 1]).write_text(json.dumps({BUILTIN_REPLIES!r}))\n",
-        encoding="utf-8")
     argv_path = tmp_path / "arbiter-argv.json"
+    arbiter_artifact = json.dumps({"schema": "arbiter-audit/v1", "decisions": []})
     (review / "review-arbiter").write_text(
         "import json, pathlib, sys\n"
         "argv = sys.argv[1:]\n"
-        f"pathlib.Path({str(calls)!r}).open('a').write('review-arbiter\\n')\n"
         f"pathlib.Path({str(argv_path)!r}).write_text(json.dumps(argv))\n"
-        "received_text = (pathlib.Path(argv[argv.index('--author-replies') + 1]).read_text()"
-        " if '--author-replies' in argv else '')\n"
-        f"pathlib.Path({str(received)!r}).write_text(received_text)\n"
-        f"pathlib.Path(argv[argv.index('--out') + 1]).write_text({arbiter_artifact!r})\n",
-        encoding="utf-8")
-    return tmp_path / "gate-hub", calls, received
-
-
-def _fake_gh(tmp_path: Path, comments: list[dict]) -> str:
-    """PATH entry whose ``gh`` answers ``gh api --paginate`` with the given comments."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    gh = bin_dir / "gh"
-    gh.write_text(
-        "#!/bin/sh\ncat <<'JSON'\n" + json.dumps(comments, ensure_ascii=False) + "\nJSON\n",
-        encoding="utf-8")
-    gh.chmod(0o755)
-    return f"{bin_dir}:{os.environ['PATH']}"
-
-
-def _comment(payload: dict | None, association: str = "OWNER") -> dict:
-    if payload is None:
-        return {"id": 1, "author_association": association, "body": "普通评论"}
-    body = "```gate-author-replies-v1\n" + json.dumps(payload, ensure_ascii=False) + "\n```\n"
-    return {"id": 1, "author_association": association, "body": body}
-
-
-def _run_legs(tmp_path: Path, comments: list[dict], fail_gh: bool = False
-              ) -> tuple[dict, list[str], dict, Path]:
-    """Run the real legs step block against stubbed gh + gate-hub entries."""
-    _sparse_scripts(tmp_path)
-    gate_hub, calls, received = _fake_gate_hub(tmp_path)
+        f"pathlib.Path(argv[argv.index('--out') + 1]).write_text({arbiter_artifact!r})\n"
+        f"sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
     audit = tmp_path / "primary-review-audit.json"
     audit.write_text("{}", encoding="utf-8")
     output = tmp_path / "github_output"
-    output.write_text("", encoding="utf-8")
-    env = {
-        "AUDIT_PATH": str(audit),
-        "OUT_DIR": str(tmp_path / "out"),
-        "AUTHOR_STDERR": str(tmp_path / "author-stderr.log"),
+    result = _bash(_step(_job(), "Run independent arbiter")["run"], {
+        "AUDIT_PATH": str(audit), "OUT_DIR": str(tmp_path / "out"),
         "ARBITER_STDERR": str(tmp_path / "arbiter-stderr.log"),
-        "GATE_HUB_DIR": str(gate_hub),
-        "REPOSITORY": "zlxlabs/gate",
-        "PR_NUMBER": "3034",
-        "PR_AUTHOR": "alice",
-        "CHECKOUT_HEAD": HEAD,
-        "AGENT_REPLIES_STATUS": str(tmp_path / "agent-replies.env"),
-        "GITHUB_OUTPUT": str(output),
-        "PATH": _failing_gh(tmp_path) if fail_gh else _fake_gh(tmp_path, comments),
-    }
-    result = _bash(_step(_job(), LEGS)["run"], env, tmp_path)
+        "GATE_HUB_DIR": str(tmp_path / "gate-hub"), "GITHUB_OUTPUT": str(output),
+    }, tmp_path)
     assert result.returncode == 0, result.stderr
-    outputs = dict(
-        line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines()
-    )
-    calls_made = calls.read_text(encoding="utf-8").split() if calls.exists() else []
-    return outputs, calls_made, env, received
+    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+    return outputs, json.loads(argv_path.read_bytes())
 
 
-def _failing_gh(tmp_path: Path) -> str:
-    """PATH entry whose ``gh`` fails, so extract-agent-replies gets no comments."""
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    gh = bin_dir / "gh"
-    gh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    gh.chmod(0o755)
-    return f"{bin_dir}:{os.environ['PATH']}"
-
-
-def _arbiter_argv(received: Path) -> list[str]:
-    return json.loads((received.parent / "arbiter-argv.json").read_text(encoding="utf-8"))
-
-
-def test_legs_step_uses_the_agent_comment_and_skips_the_builtin_author(tmp_path):
-    payload = {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]}
-    outputs, calls, env, received = _run_legs(tmp_path, [_comment(payload)])
-    # The paid simulated author never runs; the agent's own replies go to the arbiter.
-    assert calls == ["review-arbiter"]
-    assert outputs["author_exit"] == "0"
-    assert outputs["author_source"] == "agent_comment"
-    assert "--author-replies" in _arbiter_argv(received)
-    assert json.loads(received.read_text(encoding="utf-8")) == payload
-    assert Path(outputs["arbiter_path"]).is_file()
-
-
-def test_legs_step_runs_independent_verify_without_a_trusted_comment(tmp_path):
-    """No real author reply (gate-hub#3110): no simulated author leg, and the
-    arbiter runs without --author-replies (independent per-finding verify)."""
-    outputs, calls, env, received = _run_legs(tmp_path, [_comment(
-        {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]},
-        association="CONTRIBUTOR")])
-    assert calls == ["review-arbiter"]
-    assert "review-reply-author" not in calls
-    assert outputs["author_exit"] == ""
-    assert outputs["author_source"] == "independent_verify"
-    assert "--author-replies" not in _arbiter_argv(received)
-    assert received.read_text(encoding="utf-8") == ""
-    assert Path(outputs["arbiter_path"]).is_file()
-
-
-def test_legs_step_fetch_failure_publishes_fetch_failed_but_still_runs_arbiter(tmp_path):
-    """Fetch failure (status=error) is not a miss: the arbiter still runs for
-    the audit trail, but author_source=fetch_failed publishes a release_mode
-    outside the aggregator's legal set, so nothing releases."""
-    outputs, calls, _env, received = _run_legs(tmp_path, [], fail_gh=True)
-    assert calls == ["review-arbiter"]
-    assert outputs["author_source"] == "fetch_failed"
-    assert outputs["author_exit"] == ""
-    assert outputs["arbiter_exit"] == "0"
-    assert "--author-replies" not in _arbiter_argv(received)
-    assert Path(outputs["arbiter_path"]).is_file()
-    run = _step(_job(), LEGS)["run"]
-    assert 'author_source=fetch_failed' in run
-    assert '"error"' in run
-
-
-@pytest.mark.parametrize("has_reply", [True, False])
-def test_both_arbiter_legs_receive_zero_prior_rounds(tmp_path, has_reply):
-    payload = {"schema": "author-replies/v1", "head": HEAD, "replies": [dict(AUTHOR_REPLY)]}
-    outputs, calls, _env, received = _run_legs(tmp_path, [_comment(payload)] if has_reply else [])
-    assert calls == ["review-arbiter"]
-    argv = _arbiter_argv(received)
-    assert ("--author-replies" in argv) is has_reply
-    assert argv[argv.index("--prior-rounds") + 1] == "0"
-    assert outputs["arbiter_exit"] == "0"
-    assert all(step.get("id") != "enforce_prior_rounds" for step in _job()["steps"])
-
-
-def test_legs_step_asks_for_agent_replies_before_the_arbiter_without_a_simulated_author():
-    run = _step(_job(), LEGS)["run"]
-    assert "extract-agent-replies" in run
-    assert '--pr-author "$PR_AUTHOR"' in run
-    assert run.index("extract-agent-replies") < run.index("review-arbiter")
-    # gate-hub#3110: the enforce job never runs the builtin simulated author.
-    assert "review-reply-author" not in run
-    assert "independent_verify" in run
-    env = _step(_job(), LEGS)["env"]
-    for key, value in (
-        ("REPOSITORY", "${{ github.repository }}"),
-        ("PR_NUMBER", "${{ github.event.pull_request.number }}"),
-        ("PR_AUTHOR", "${{ github.event.pull_request.user.login }}"),
-        ("CHECKOUT_HEAD", "${{ github.event.pull_request.head.sha }}"),
-    ):
-        assert env[key] == value
+def test_arbiter_step_preserves_failed_exit_and_discards_partial_artifact(tmp_path):
+    outputs, _ = _run_arbiter(tmp_path, exit_code=2)
+    assert outputs["arbiter_exit"] == "2"
+    assert not Path(outputs["arbiter_path"]).exists()
 
 
 def test_record_step_consumes_the_author_source_output():
