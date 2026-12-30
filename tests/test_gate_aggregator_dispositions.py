@@ -734,10 +734,11 @@ def test_disposition_receipts_come_from_silo_only(monkeypatch, capsys, case):
         assert receipts.receipts == ()
         assert receipts.issues == ("silo:list_or_download_failed",)
         assert "silo:list_or_download_failed" in warning
+        assert "RuntimeError" in warning
+        assert "silo listing down" not in warning
     else:
         assert receipts.receipts == ()
         assert "scan incomplete" not in warning
-        assert "RuntimeError" in warning
 
 
 def test_silo_keeps_same_key_receipts_with_different_finding_ids(monkeypatch):
