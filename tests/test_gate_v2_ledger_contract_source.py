@@ -355,6 +355,13 @@ def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path
         if path.is_file() and ".git" not in path.relative_to(dest).parts
     )
     assert materialized == sorted(CONSUMER_FILES)
+    git_dir = dest / ".git"
+    assert (git_dir / "config").is_file()
+    for path in git_dir.rglob("*"):
+        if path.is_file():
+            contents = path.read_bytes().lower()
+            for credential in (b"fixture-token", b"extraheader", b"authorization"):
+                assert credential not in contents, (path, credential)
     sha = _git("rev-parse", "HEAD", cwd=dest)
     assert len(sha) == 40 and sha == snapshot_sha
     for relative in CONSUMER_FILES:
