@@ -14,7 +14,6 @@ import ast
 import builtins
 import hashlib
 import importlib.util
-import io
 import json
 import os
 import socket
@@ -24,7 +23,6 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -831,13 +829,12 @@ from test_gate_aggregator_caller_checks import (
     _deferred_receipt,
     _resolved_line,
     _evaluate_failing_primary,
-    _zip_receipt_bytes,
     _terminal_for,
     _canary_terminal_bytes,
     _primary_convergence_row,
     _primary_convergence_history,
     _run_pr_convergence_cli,
-    _install_dual_read,
+    _install_silo_read,
     _real_convergence_history_silo_objects,
     _canary_receipt,
     _receipt_payload,

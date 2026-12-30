@@ -17,13 +17,11 @@ from test_gate_aggregator import (
     _valid_primary_record,
     _valid_scoped_primary_record,
     hashlib,
-    io,
     json,
     os,
     pytest,
     subprocess,
     sys,
-    zipfile,
 )
 
 @pytest.mark.parametrize(
@@ -307,12 +305,6 @@ def _evaluate_failing_primary(audit, *, audit_digest=_DIGEST_A, waiver_receipts=
         )
     )
 
-def _zip_receipt_bytes(payload):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as bundle:
-        bundle.writestr("receipt.json", json.dumps(payload, sort_keys=True, separators=(",", ":")))
-    return buf.getvalue()
-
 def _terminal_for(outcome, *, primary_result="failure"):
     return AGG.build_terminal_envelope(
         repository="zlxlabs/gate", identity=IDENTITY, quality_result="success",
@@ -375,16 +367,8 @@ def _run_pr_convergence_cli(tmp_path, monkeypatch, *, audit_verdict, primary_res
     ))
     return exit_code, json.loads(summary_path.with_name("gate-terminal.json").read_bytes())
 
-def _install_dual_read(monkeypatch, *, github_artifacts, github_blobs, silo_objects, github_error=None, silo_error=None):
+def _install_silo_read(monkeypatch, *, silo_objects, silo_error=None):
     monkeypatch.setenv("SILO_ENDPOINT", "https://silo.example.test:9000")
-
-    def fake_github_json(**kwargs):
-        if github_error is not None:
-            raise github_error
-        return {"artifacts": github_artifacts}
-
-    def fake_download(**kwargs):
-        return github_blobs[kwargs["url"]]
 
     def fake_silo(prefix, timeout_s):
         if silo_error is not None:
@@ -406,8 +390,6 @@ def _install_dual_read(monkeypatch, *, github_artifacts, github_blobs, silo_obje
         Path(dest).write_bytes(body)
         return subprocess.CompletedProcess(argv, 0, stdout=dest, stderr="")
 
-    monkeypatch.setattr(AGG, "_github_json", fake_github_json)
-    monkeypatch.setattr(AGG, "_download_terminal_zip", fake_download)
     monkeypatch.setattr(AGG, "_silo_objects_under", fake_silo)
     monkeypatch.setattr(AGG, "_silo_cli", fake_silo_cli)
 

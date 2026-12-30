@@ -2,19 +2,14 @@ import hashlib
 
 from test_gate_aggregator import (
     AGG,
-    CONV,
     IDENTITY,
     MODULE_PATH,
     Path,
     ROOT,
     _FakeResponse,
     _cli_args,
-    _false_positive_receipt,
     _panel_terminal_row,
-    _scope_for,
     _valid_primary_record,
-    _valid_scoped_primary_record,
-    _zip_receipt_bytes,
     ast,
     json,
     os,
@@ -229,50 +224,6 @@ def test_non_fallback_http_error_is_reported_as_identity_failure(monkeypatch, st
     assert receipt["operation"] == "IDENTITY"
     assert receipt["http_status"] == status
     assert receipt["error_category"] == ("server_error" if status == 500 else "http_error")
-
-def test_disposition_artifact_redirect_drops_auth_for_blob_download(monkeypatch):
-    receipt = _false_positive_receipt(_scope_for(_valid_scoped_primary_record()))
-    archive = _zip_receipt_bytes({**receipt.as_dict(), "kind": CONV.DISPOSITION_RECEIPT_KIND})
-    archive_url = "https://api.github.com/repos/zlxlabs/gate/actions/artifacts/9/zip"
-    blob_url = "https://blob.example.test/signed-artifact.zip?sig=secret"
-    calls = []
-
-    class RedirectStub:
-        def open(self, request, timeout=None):
-            headers = dict(request.header_items())
-            calls.append((request.full_url, headers, timeout))
-            if request.full_url == archive_url:
-                raise urllib.error.HTTPError(
-                    archive_url, 302, "redirect", {"Location": blob_url}, None,
-                )
-            assert request.full_url == blob_url
-            assert "Authorization" not in headers
-            return _FakeResponse(archive)
-
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: RedirectStub())
-    monkeypatch.setattr(
-        urllib.request, "urlopen",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            urllib.error.HTTPError(archive_url, 302, "redirect", {"Location": blob_url}, None)
-        ),
-    )
-    monkeypatch.setattr(
-        AGG, "_github_json",
-        lambda **kwargs: {"artifacts": [{
-            "name": CONV.disposition_receipt_artifact_name(receipt), "expired": False,
-            "archive_download_url": archive_url,
-        }]},
-    )
-
-    result = AGG._fetch_github_disposition_receipts(
-        token="tok", repository="zlxlabs/gate", repository_id=IDENTITY.repository_id, pr_number=IDENTITY.pr,
-    )
-
-    assert result.complete
-    assert result.receipts == (receipt,)
-    assert [call[0] for call in calls] == [archive_url, blob_url]
-    assert calls[0][1]["Authorization"] == "Bearer tok"
-    assert "Authorization" not in calls[1][1]
 
 @pytest.mark.parametrize("existing", [False, True], ids=["POST", "PATCH"])
 def test_status_panel_post_or_patch_failure_is_fail_open(monkeypatch, existing):

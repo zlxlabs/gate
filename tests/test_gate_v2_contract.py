@@ -822,7 +822,7 @@ def test_gate_round_trips_producer_outputs_and_fails_closed_on_skipped_quality(
             premise_checks=[_premise(fid, status="ok") for fid in arbiter_ids],
         )))
     release = publish("reply_arbiter_enforce", "publish-release-output", ARBITER_PATH=str(arbiter_file),
-                      AUTHOR_SOURCE="agent_comment")
+                      AUTHOR_SOURCE="independent_verify")
     if arbiter_ids:
         assert gzip.decompress(base64.b64decode(release["${{ needs.reply_arbiter_enforce.outputs.release_b64 }}"])) == arbiter_file.read_bytes()
     gate_steps = {s.get("id"): s for s in jobs["gate"]["steps"]}
