@@ -2056,7 +2056,6 @@ jobs:
             .github/actions/gate-aggregator/gate_action.py
             .github/actions/gate-aggregator/counterevidence_argv.py
             .github/actions/gate-aggregator/behavior_counterevidence.py
-            .github/actions/gate-aggregator/neighbor_evidence.py
             .github/actions/gate-aggregator
           GATE_GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}

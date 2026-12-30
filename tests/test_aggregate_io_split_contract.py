@@ -24,7 +24,6 @@ CANONICAL_FILES = {
     "gate_convergence_from_aggregate": "convergence.py",
     "gate_action_from_aggregate": "gate_action.py",
     "gate_carry_findings_from_aggregate": "carry_findings.py",
-    "gate_neighbor_evidence_from_aggregate": "neighbor_evidence.py",
 }
 
 
@@ -168,7 +167,7 @@ def test_card3_modules_form_downward_acyclic_dag_and_pure_modules_do_not_import_
     assert all_dependencies["terminal_history.py"] == {"aggregate_models.py"}
     assert all_dependencies["previous_context.py"] == {
         "aggregate_models.py", "finding_relations.py", "convergence.py", "gate_io.py",
-        "terminal_history.py", "carry_findings.py", "neighbor_evidence.py", "decision.py",
+        "terminal_history.py", "carry_findings.py", "decision.py",
     }
     edges = {name: _module_edges(name) for name in names}
     assert edges["aggregate_models.py"] == set()

@@ -1,4 +1,5 @@
 """Domain-focused tests migrated without changing assertions."""
+import fcntl
 import hashlib
 import json
 import os
@@ -267,6 +268,13 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
             new_lines = old_lines[:17] + ["inserted nearby"] + old_lines[17:]
         elif mode in {"shift-delete", "unavailable"}:
             new_lines = old_lines[:16] + ["inserted before quote"] + old_lines[16:]
+        elif mode in {"net-delete", "net-zero"}:
+            inserted = 1 if mode == "net-delete" else 3
+            new_lines = [
+                *old_lines[:2], *old_lines[5:8],
+                *(f"inserted line {i}" for i in range(inserted)),
+                *old_lines[8:11], "replacement before quote", *old_lines[12:],
+            ]
         else:
             new_lines = [*old_lines[:16], "replacement source bytes", *old_lines[17:]]
         path.write_text("\n".join(new_lines) + "\n")
@@ -274,14 +282,140 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
     git("commit", "-m", "next source")
     new_sha = git("rev-parse", "HEAD")
     third_sha = None
-    if mode == "shift-delete":
-        path.write_text("\n".join([*new_lines[:17], "replacement source bytes", *new_lines[18:]]) + "\n")
+    if mode in {"shift-delete", "net-delete"}:
+        if mode == "shift-delete":
+            new_lines[17] = "replacement source bytes"
+        else:
+            new_lines.remove("exact source bytes")
+        path.write_text("\n".join(new_lines) + "\n")
         git("add", "src/check.py")
         git("commit", "-m", "delete old anchor")
         third_sha = git("rev-parse", "HEAD")
     if mode != "unavailable":
         git("push", "origin", "HEAD:main")
     return remote, old_sha, new_sha, third_sha
+
+
+@pytest.mark.parametrize("fault,reason", [
+    (None, None), ("missing", "SOURCE-DEMAND-REF-MISSING"), ("mismatch", "SOURCE-PIN-MISMATCH"),
+    ("prepare", "SOURCE-CLIENT-FAILED"), ("blob", "git_show_failed"),
+    ("source-module", "source_module_unavailable"),
+])
+def test_exact_anchor_reads_only_the_locked_service_mirror(tmp_path, monkeypatch, capsys, fault, reason):
+    pc = AGG._PREVIOUS_CONTEXT
+    remote, old, new, _ = _anchor_git_heads(tmp_path, "shift-delete")
+    root = tmp_path / "service"
+    mirror = root / "zlxlabs/repo.git"
+    mirror.parent.mkdir(parents=True)
+    remote.rename(mirror)
+
+    def git(*argv, **kwargs):
+        return subprocess.check_output(["git", "-C", str(mirror), *argv], text=True, **kwargs).strip()
+
+    if fault == "blob":
+        new = git("-c", "user.name=Gate", "-c", "user.email=gate@example.invalid",
+                  "commit-tree", git("rev-parse", f"{old}^{{tree}}"), "-p", old, input="same tree\n")
+        blob = git("rev-parse", f"{old}:src/check.py")
+        (mirror / "objects" / blob[:2] / blob[2:]).unlink()
+    git("update-ref", f"refs/demand/{old}", old)
+    if fault != "missing":
+        git("update-ref", f"refs/demand/{new}", old if fault == "mismatch" else new)
+    git("replace", new, old)
+    (root / "SOURCE-MODE").write_text("service\n")
+    lock = mirror / "consume.lock"
+    lock.touch()
+    prepare_log = tmp_path / "prepare.jsonl"
+    prepare = root / "git-source-prepare"
+    prepare.write_text(
+        f"#!{sys.executable}\nimport fcntl, json, sys\n"
+        f"with open({str(prepare_log)!r}, 'a') as log: print(json.dumps(sys.argv[1:]), file=log)\n"
+        f"with open({str(lock)!r}) as lock: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        f"if {fault == 'prepare'!r}: sys.exit(23)\n"
+        "print('GIT-SOURCE-PREPARE-V1 {\"source\":\"hit\"}', file=sys.stderr)\n"
+    )
+    prepare.chmod(0o755)
+    monkeypatch.setenv("GATE_HUB_GIT_MIRROR_DIR", str(root))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "")
+    if fault == "source-module":
+        monkeypatch.setattr(pc, "GATE_ROOT", tmp_path)
+        reason += f": {tmp_path}/scripts/gate_source.py"
+    real_run, reads = subprocess.run, []
+
+    def read_locked(argv, **kwargs):
+        if argv[0] == "git":
+            assert not {"fetch", "remote", "init"}.intersection(argv)
+            if kwargs.get("cwd") is not None:
+                assert kwargs["cwd"] == mirror
+                env = kwargs["env"]
+                assert [env[k] for k in ("GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_NO_REPLACE_OBJECTS")] == [
+                    "safe.directory", str(mirror), "1",
+                ]
+                with lock.open() as handle, pytest.raises(BlockingIOError):
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                reads.extend(argv[1:])
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", read_locked)
+    result = pc.collect_anchor_updates(
+        findings=[{"id": "p1", "file": "src/check.py", "line": 17, "quote": "exact source bytes"}],
+        repository="zlxlabs/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
+    )
+    assert result == (None if fault else {"p1": 18})
+    if fault:
+        assert f"GATE-ANCHOR-CLOSURE-UNAVAILABLE reason={reason}" in capsys.readouterr().out
+    prepared = [json.loads(line) for line in prepare_log.read_text().splitlines()] if prepare_log.exists() else []
+    heads = () if fault == "source-module" else (old,) if fault == "prepare" else (old, new)
+    assert [args[:5] for args in prepared] == [
+        ["--repository", "zlxlabs/repo", "--commit", sha, "--deadline-epoch"] for sha in heads
+    ]
+    assert all(len(args) == 6 and int(args[5]) > 0 for args in prepared)
+    if not fault:
+        assert {"ls-tree", "diff", "show"} <= set(reads)
+    assert (mirror / "objects").is_dir() and lock.is_file()
+
+
+def test_exact_anchor_shares_total_git_deadline(tmp_path, monkeypatch):
+    pc = AGG._PREVIOUS_CONTEXT
+    remote, old, new, _ = _anchor_git_heads(tmp_path, "shift-delete")
+    monkeypatch.delenv("GATE_HUB_GIT_MIRROR_DIR", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/zlxlabs/repo.git")
+    real_run, budgets = subprocess.run, []
+
+    def record_timeout(argv, **kwargs):
+        budgets.append(kwargs["timeout"])
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record_timeout)
+    assert pc.collect_anchor_updates(
+        findings=[{"id": "p1", "file": "src/check.py", "line": 17, "quote": "exact source bytes"}],
+        repository="zlxlabs/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
+    ) == {"p1": 18}
+    assert len(budgets) >= 8
+    assert all(0 < budget <= 30 for budget in budgets)
+    assert all(later < earlier for earlier, later in zip(budgets, budgets[1:]))
+
+
+@pytest.mark.parametrize("mode,expected_line", [("net-delete", 15), ("net-zero", 17)])
+def test_exact_anchor_accumulates_hunks_before_quote(tmp_path, monkeypatch, mode, expected_line):
+    remote, old, new, _ = _anchor_git_heads(tmp_path, mode)
+    monkeypatch.delenv("GATE_HUB_GIT_MIRROR_DIR", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{remote}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/zlxlabs/repo.git")
+    diff = subprocess.check_output(
+        ["git", "-C", str(remote), "diff", "--unified=0", old, new, "--", "src/check.py"], text=True,
+    )
+    assert [line.split()[1] for line in diff.splitlines() if line.startswith("@@ ")] == ["-3,3", "-8,0", "-12"]
+    assert AGG._PREVIOUS_CONTEXT.collect_anchor_updates(
+        findings=[
+            {"id": "between-hunks", "file": "src/check.py", "line": 7, "quote": "source line 7"},
+            {"id": "after-hunks", "file": "src/check.py", "line": 17, "quote": "exact source bytes"},
+        ],
+        repository="zlxlabs/repo", previous_head_sha=old, current_head_sha=new, token="test-token",
+    ) == {"between-hunks": 4, "after-hunks": expected_line}
+
 
 @pytest.mark.parametrize(
     "case",
@@ -299,6 +433,7 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
         ("primary_review_v2_with_tier.json", "none", "silent", [], "pass", "file-deleted"),
         ("primary_review_v2_with_tier.json", "none", "silent", ["open-with-evidence"], "pass", "adjacent"),
         ("primary_review_v2_with_tier.json", "none", "new", ["open-with-evidence", "new-current"], "fail", "shift-delete"),
+        ("primary_review_v2_with_tier.json", "none", "silent", ["open-with-evidence"], "pass", "net-delete"),
         ("primary_review_v2_with_tier.json", "none", "same", ["open-with-evidence"], "fail", "changed"),
         ("primary_review_v2_with_tier.json", "none", "mapped", ["open-with-evidence", "mapped-current"], "fail", "changed"),
         ("primary_review_v2_with_tier.json", "none", "silent", ["open-with-evidence"], "pass", "unavailable"),
@@ -310,7 +445,7 @@ def _anchor_git_heads(root: Path, mode: str) -> tuple[Path, str, str, str | None
     ids=["old-plus-new", "old-plus-empty", "withdrawal-closes", "same-id-wins", "stable-key-wins",
          "blank-reason-preserves", "unknown-id-preserves", "missing-withdrawal-preserves", "empty-withdrawals-preserves",
          "anchor-deleted", "file-deleted", "adjacent-insertion-preserves", "shift-before-delete-three-rounds",
-         "re-report-preserves", "mapped-report-preserves",
+         "net-deletion-shifts-and-then-closes", "re-report-preserves", "mapped-report-preserves",
          "fetch-unavailable-preserves", "missing-quote-preserves", "wrong-quote-preserves",
          "line-null-preserves", "unavailable-review-preserves"],
 )
@@ -334,7 +469,8 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     previous_head, current_head = "a" * 40, "b" * 40
     third_head = None
     if anchor_case in {
-        "changed", "file-deleted", "adjacent", "shift-delete", "same", "mapped", "unavailable", "missing-quote", "wrong-quote",
+        "changed", "file-deleted", "adjacent", "shift-delete", "net-delete", "same", "mapped",
+        "unavailable", "missing-quote", "wrong-quote",
     }:
         remote, previous_head, current_head, third_head = _anchor_git_heads(tmp_path, anchor_case)
     if anchor_case == "line-null":
@@ -434,7 +570,8 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     audit_bytes = audit_path.read_bytes()
     annotated_audit = json.loads(audit_bytes)
     assert annotated_audit["finding_relation"]["history_status"] == "available"
-    expected_carry = {**finding, "line": 18} if anchor_case == "shift-delete" else finding
+    expected_line = {"shift-delete": 18, "net-delete": 15}.get(anchor_case, finding["line"])
+    expected_carry = {**finding, "line": expected_line}
     expected_open_findings = [expected_carry, *current_findings]
     if report_case == "same":
         expected_open_findings = [{**finding, **current_findings[0]}]
@@ -553,7 +690,7 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
     else:
         assert json.loads(previous_bytes)["findings"] == expected_open_findings
         assert [item["id"] for item in json.loads(previous_bytes)["findings"]] == expected_ids
-    if anchor_case == "shift-delete":
+    if third_head is not None:
         third_audit = json.loads(audit_path.read_bytes())
         third_audit.pop("finding_relation")
         third_audit.update(run_id=1001, head_sha=third_head, verdict="pass")
@@ -568,7 +705,7 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
         assert third_annotation.returncode == 0, third_annotation.stderr
         closed_audit = json.loads(third_path.read_bytes())
         assert closed_audit["result"]["findings"] == []
-        assert closed_audit["finding_relation"]["open_findings"] == [current_findings[0]]
+        assert closed_audit["finding_relation"]["open_findings"] == current_findings
         assert closed_audit["finding_relation"]["items"] == []
     if (withdrawal_case == "actual" and report_case == "silent") or (anchor_case == "changed" and report_case == "new"):
         reopened = json.loads(audit_path.read_bytes())

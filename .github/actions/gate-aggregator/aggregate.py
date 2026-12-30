@@ -141,16 +141,6 @@ if _GATE_ACTION is None:
     sys.modules[_GATE_ACTION_NAME] = _GATE_ACTION
     _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
 
-# gate#297: collector for NeighborEvidence (subprocess/git/silo I/O lives
-# there; this module and convergence.py stay out of that business).
-_NEIGHBOR_EVIDENCE_SPEC = importlib.util.spec_from_file_location(
-    "gate_neighbor_evidence_from_aggregate",
-    Path(__file__).with_name("neighbor_evidence.py"),
-)
-assert _NEIGHBOR_EVIDENCE_SPEC and _NEIGHBOR_EVIDENCE_SPEC.loader
-_NEIGHBOR_EVIDENCE = importlib.util.module_from_spec(_NEIGHBOR_EVIDENCE_SPEC)
-sys.modules[_NEIGHBOR_EVIDENCE_SPEC.name] = _NEIGHBOR_EVIDENCE
-_NEIGHBOR_EVIDENCE_SPEC.loader.exec_module(_NEIGHBOR_EVIDENCE)
 _CARRY_SPEC = importlib.util.spec_from_file_location(
     "gate_carry_findings_from_aggregate", Path(__file__).with_name("carry_findings.py"))
 _CARRY = importlib.util.module_from_spec(_CARRY_SPEC)
@@ -332,7 +322,6 @@ def _previous_context_ports() -> SimpleNamespace:
         _fetch_silo_disposition_receipts=_fetch_silo_disposition_receipts,
         _GATE_ACTION=_GATE_ACTION,
         _CARRY=_CARRY,
-        _NEIGHBOR_EVIDENCE=_NEIGHBOR_EVIDENCE,
         _FINDING_RELATIONS=_FINDING_RELATIONS,
         validate_audit_identity=validate_audit_identity,
     )
@@ -839,27 +828,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         )
     waiver_receipts = disposition_scan.receipts
 
-    # gate#297 wiring: collect NeighborEvidence for drifted candidate receipts
-    # BEFORE record_dispositions runs inside evaluate().  The collector itself
-    # returns {} (with zero network/git/silo calls) when no receipt is a
-    # neighbor candidate; any per-receipt failure prints one greppable
-    # GATE-NEIGHBOR-EVIDENCE-UNAVAILABLE line and stays fail-closed.
-    neighbor_evidence: Optional[dict[str, Any]] = {}
-    if token and scope is not None and waiver_receipts:
-        neighbor_evidence = _NEIGHBOR_EVIDENCE.collect_neighbor_evidence(
-            receipts=waiver_receipts,
-            repository=args.repository,
-            repository_id=identity.repository_id,
-            pr_number=identity.pr,
-            current_head_sha=identity.head_sha,
-            audit_digest=audit_digest if audit_digest is not None else "",
-            legacy_raw_audit_digest=legacy_raw_audit_digest,
-            terminal_history_rows=(
-                silo_terminal_history.rows if silo_terminal_history is not None else ()
-            ),
-            token=token,
-        )
-
     findings: list[Any] = []
     if isinstance(audit, dict):
         result = audit.get("result")
@@ -922,7 +890,6 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         repository=args.repository,
         prior_eligible_run_ids=prior_eligible_run_ids,
         convergence_history_status=convergence_history_status,
-        neighbor_evidence=neighbor_evidence,
         arbiter_release=arbiter_release,
         arbiter_enforce_result=args.arbiter_enforce_result,
     )

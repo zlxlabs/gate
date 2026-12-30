@@ -1576,7 +1576,7 @@ def test_disposition_audit_stays_out_of_review_summary_and_compact_attempts():
     [
         ("same-key-distinct-id", "p1", 12, "false-positive", ["p1", "other"]),
         ("id-drift", "p2", 12, "false-positive", ["p1", "p2"]),
-        ("neighbor-key", "p1", 13, "false-positive", ["old", "p1"]),
+        ("line-drift", "p1", 13, "false-positive", ["old", "p1"]),
         ("invalid", "p1", 12, "invalid", ["p1"]),
         ("deferred", "p1", 12, "deferred", ["p1"]),
     ],
@@ -1661,7 +1661,7 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
     receipt_bytes = Path(producer_result["path"]).read_bytes()
     receipt_payload = json.loads(receipt_bytes)
     assert receipt_bytes == json.dumps(receipt_payload, sort_keys=True, separators=(",", ":")).encode()
-    receipt = producer_receipt = conv.parse_disposition_receipt(receipt_payload)
+    receipt = conv.parse_disposition_receipt(receipt_payload)
     if receipt_kind == "invalid":
         receipt = conv.parse_disposition_receipt({
             **receipt.as_dict(), "counterevidence": {**receipt.counterevidence, "result": "observed"},
@@ -1674,7 +1674,7 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
 
     current = dict(audit["result"]["findings"][0], id=current_id, line=current_line)
     carry = [
-        dict(current, id=finding_id, line=(12 if scenario == "neighbor-key" and finding_id == "old" else current_line))
+        dict(current, id=finding_id, line=(12 if scenario == "line-drift" and finding_id == "old" else current_line))
         for finding_id in carry_ids
     ]
     prior_relation = agg.build_finding_relation(carry, {"available": False})
@@ -1712,13 +1712,6 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
         "history_unavailable", (), agg.HistoryLoad(incomplete_reasons=["missing history"]),
     ))
     monkeypatch.setattr(agg, "_fetch_disposition_receipts", lambda **kwargs: agg.DispositionScan((receipt,)))
-    rerun_argv = producer_receipt.counterevidence["gate_rerun"]["argv"]
-    monkeypatch.setattr(agg._NEIGHBOR_EVIDENCE, "collect_neighbor_evidence", lambda **kwargs: {
-        receipt.finding_key: conv.NeighborEvidence(
-            current_head_sha=sha, anchor_line_current=current_line, anchor_window_touched=False,
-            rerun_argv=rerun_argv, rerun_exit_code=0, rerun_match_count=1, receipt_scope=scope,
-        ),
-    })
     previous_path, audit_dir = tmp_path / "previous.json", tmp_path / "current-audit"
     audit_dir.mkdir()
     audit_path = audit_dir / "primary-audit.json"
@@ -1748,18 +1741,17 @@ def test_real_disposition_producer_closes_only_consumed_current_carry(
             "--terminal-path", str(terminal_path),
         ])
     rc = aggregate(999, 2)
-    expected_gate = "pass" if receipt_kind == "false-positive" else "fail"
+    consumed = receipt_kind == "false-positive" and scenario != "line-drift"
+    expected_gate = "pass" if consumed else "fail"
     assert rc == (0 if expected_gate == "pass" else 1)
     terminal = json.loads(terminal_path.read_bytes())
     assert terminal["gate_result"] == expected_gate and terminal["audit"]["source_attempt"] == 1
-    assert terminal["disposition_receipt_consumption"]["consumed_count"] == int(receipt_kind == "false-positive")
-    assert terminal["disposition_receipt_consumption"]["remaining_p1_ids"] == (
-        [] if receipt_kind == "false-positive" else [current_id]
-    )
-    expected_ids = [finding_id for finding_id in carry_ids if receipt_kind != "false-positive" or finding_id != current_id]
+    assert terminal["disposition_receipt_consumption"]["consumed_count"] == int(consumed)
+    assert terminal["disposition_receipt_consumption"]["remaining_p1_ids"] == ([] if consumed else [current_id])
+    expected_ids = [finding_id for finding_id in carry_ids if not consumed or finding_id != current_id]
     assert [item["id"] for item in terminal["finding_relation"]["open_findings"]] == expected_ids
     resolved = terminal["disposition_receipt_consumption"]["resolved"]
-    if receipt_kind == "false-positive":
+    if consumed:
         assert [item["finding_id"] for item in resolved] == [current_id]
         assert resolved[0]["receipt"] == producer_result["artifact"]
 
