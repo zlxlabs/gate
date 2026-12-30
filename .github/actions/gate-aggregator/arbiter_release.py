@@ -138,13 +138,9 @@ def _release_item(
     }
 
 
-# Callers that omit ``tier`` stay on the strictest policy: only must_respond
-# overturns release. personal/internal may also release a block (gate-hub#3057);
-# saas joins them (user ruling 2026-12-14, gate-hub#3110: the most severe tier
-# releases on replayable evidence). Security / test_integrity findings never
-# release on any tier (owner-protected categories, gate-hub#3110).
+# A block release requires an explicit tier (gate-hub#3057, gate-hub#3110).
 _BLOCK_RELEASE_TIERS = frozenset({"personal", "internal", "saas"})
-_OWNER_PROTECTED_CATEGORIES = frozenset({"security", "test_integrity"})
+_OWNER_PROTECTED_CATEGORIES = frozenset({"security"})
 
 def _releasable_gate_actions(tier: str | None) -> frozenset[str]:
     if tier in _BLOCK_RELEASE_TIERS:
@@ -250,12 +246,13 @@ def consume_arbiter_release(
             reason = "finding_not_in_audit"
         elif len(matches) != 1:
             reason = "finding_id_not_unique"
-        elif matches[0].get("severity") == "blocker":
+        elif not _release_text(category) or category in _OWNER_PROTECTED_CATEGORIES:
+            reason = "owner_protected_category"
+        # A test-integrity blocker label alone is not a hard lock (gate-hub#3289).
+        elif matches[0].get("severity") == "blocker" and category != "test_integrity":
             reason = "blocker_not_releasable"
         elif matches[0].get("trigger_kind") == "measured":
             reason = "measured_not_releasable"
-        elif not isinstance(category, str) or category in _OWNER_PROTECTED_CATEGORIES:
-            reason = "owner_protected_category"
         elif matches[0].get("gate_action") not in _releasable_gate_actions(tier):
             reason = "not_must_respond"
         elif not _release_text(decision.get("producer_family")) or not _release_text(decision.get("arbiter_family")):

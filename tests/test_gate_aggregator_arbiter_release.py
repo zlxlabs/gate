@@ -169,7 +169,8 @@ def _golden_terminal(audit, consumed):
 
 
 @pytest.mark.parametrize("tier", ("personal", "internal", "saas"))
-def test_cli_forwards_tier_and_releases_qualified_block(tier, tmp_path, monkeypatch):
+@pytest.mark.parametrize("category,severity", [("correctness", "major"), ("test_integrity", "blocker")])
+def test_cli_forwards_tier_and_releases_qualified_block(tier, category, severity, tmp_path, monkeypatch):
     for name in ("GITHUB_TOKEN", "GH_TOKEN", "SILO_ACCESS_KEY", "AWS_ACCESS_KEY_ID"):
         monkeypatch.delenv(name, raising=False)
     audit_dir = tmp_path / "audit"
@@ -180,10 +181,12 @@ def test_cli_forwards_tier_and_releases_qualified_block(tier, tmp_path, monkeypa
     audit = _valid_scoped_primary_record(
         verdict="fail", tier=tier,
         blocking_matrix={"version": 1, "tier": tier},
-        result={"findings": [_finding("p1", gate_action="block")]},
+        result={"findings": [_finding("p1", gate_action="block", category=category, severity=severity)]},
     )
     audit_path.write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
-    payload = _b64(_bound_record(audit, _overturn()))
+    payload = _b64(_bound_record(
+        audit, _overturn(severity=severity), premise_checks=[{**_premise(), "severity": severity}],
+    ))
 
     with patch.object(
         AGG._RELEASE, "consume_arbiter_release", wraps=AGG._RELEASE.consume_arbiter_release,
@@ -334,13 +337,41 @@ def test_unset_or_unknown_tier_still_refuses_a_block(tier):
     assert consumed is None
 
 
-@pytest.mark.parametrize("tier", ["personal", "internal", "saas"])
-@pytest.mark.parametrize("category", ["security", "test_integrity"])
+@pytest.mark.parametrize("tier", [None, "unknown", "personal", "internal", "saas"])
+@pytest.mark.parametrize("severity", ["major", "blocker"])
 @pytest.mark.parametrize("gate_action", ["block", "must_respond"])
-def test_owner_protected_categories_never_release_on_any_tier(tier, category, gate_action):
-    """gate-hub#3110: security / test_integrity 只查不放, on every tier."""
-    audit = _audit(_finding("p1", gate_action=gate_action, category=category), _finding("p2"))
-    consumed = _release(audit, _bound_record(audit, _overturn("p1"), _overturn("p2")), tier=tier)
+def test_inferred_test_integrity_releases_with_evidence_when_tier_allows(tier, severity, gate_action):
+    audit = _audit(_finding("p1", gate_action=gate_action, category="test_integrity", severity=severity))
+    record = _bound_record(audit, _overturn(severity=severity))
+    consumed = _release(audit, record, tier=tier)
+    outcome = _evaluate(audit, consumed)
+    if gate_action == "block" and tier in (None, "unknown"):
+        assert consumed is None
+        assert outcome.gate_result == "fail"
+        assert outcome.disposition_audit.remaining_p1_ids == ("p1",)
+        return
+    assert consumed["released_count"] == 1
+    assert consumed["rejected"] == []
+    item, = consumed["released"]
+    assert item["finding_id"] == "p1"
+    assert item["evidence_check_ids"] == ["p1:1"]
+    assert "author_reply_digest" not in item
+    assert outcome.gate_result == "pass"
+    assert outcome.reason_code == "arbiter_release_resolved"
+    assert outcome.disposition_audit.remaining_p1_ids == ()
+
+
+@pytest.mark.parametrize("tier", [None, "unknown", "personal", "internal", "saas"])
+@pytest.mark.parametrize("severity", ["blocker", "major", "minor", "nit"])
+@pytest.mark.parametrize("gate_action", ["block", "must_respond"])
+@pytest.mark.parametrize("status", ["ok", "fail"])
+def test_security_never_releases_on_any_tier(tier, severity, gate_action, status):
+    audit = _audit(_finding("p1", gate_action=gate_action, category="security", severity=severity), _finding("p2"))
+    record = _bound_record(
+        audit, _overturn("p1", severity=severity), _overturn("p2"),
+        premise_checks=[_premise("p1", status=status), _premise("p2")],
+    )
+    consumed = _release(audit, record, tier=tier)
     assert [item["finding_id"] for item in consumed["released"]] == ["p2"]
     assert consumed["rejected"] == [{"finding_id": "p1", "reason": "owner_protected_category"}]
     outcome = _evaluate(audit, consumed)
@@ -348,9 +379,42 @@ def test_owner_protected_categories_never_release_on_any_tier(tier, category, ga
     assert "p1" in outcome.disposition_audit.remaining_p1_ids
 
 
+@pytest.mark.parametrize("severity", ["major", "blocker"])
+@pytest.mark.parametrize("cited,status,output_bytes", [
+    pytest.param(None, "ok", 72, id="missing-ids"),
+    pytest.param([], "ok", 72, id="empty-ids"),
+    pytest.param("p1:1", "ok", 72, id="invalid-ids"),
+    pytest.param(["p1:2"], "ok", 72, id="unknown-id"),
+    pytest.param(["p2:1"], "ok", 72, id="different-finding"),
+    pytest.param(["p1:1"], "fail", 72, id="failed-check"),
+    pytest.param(["p1:1"], "ok", 0, id="empty-output"),
+    pytest.param(["p1:1"], "ok", True, id="non-integer-output"),
+])
+def test_test_integrity_needs_its_own_verified_evidence(severity, cited, status, output_bytes):
+    audit = _audit(_finding("p1", category="test_integrity", severity=severity), _finding("p2"))
+    decision = _overturn("p1", severity=severity)
+    if cited is None:
+        del decision["evidence_check_ids"]
+    else:
+        decision["evidence_check_ids"] = cited
+    # A valid companion release keeps the first finding's typed rejection visible.
+    record = _bound_record(
+        audit, decision, _overturn("p2"),
+        premise_checks=[_premise("p1", status=status, output_bytes=output_bytes), _premise("p2")],
+    )
+    consumed = _release(audit, record, tier="personal")
+    assert [item["finding_id"] for item in consumed["released"]] == ["p2"]
+    assert consumed["rejected"] == [{"finding_id": "p1", "reason": "evidence_gate_failed"}]
+    outcome = _evaluate(audit, consumed)
+    assert outcome.gate_result == "fail"
+    assert outcome.disposition_audit.remaining_p1_ids == ("p1",)
+
+
 @pytest.mark.parametrize("changes,reason", [
     ({"severity": "blocker"}, "blocker_not_releasable"),
     ({"trigger_kind": "measured"}, "measured_not_releasable"),
+    ({"category": "test_integrity", "trigger_kind": "measured"}, "measured_not_releasable"),
+    ({"category": "test_integrity", "trigger_kind": "measured", "severity": "blocker"}, "measured_not_releasable"),
 ])
 @pytest.mark.parametrize("companion", [False, True])
 def test_hard_locked_finding_rejects_evidenced_overturn(changes, reason, companion):
@@ -366,18 +430,21 @@ def test_hard_locked_finding_rejects_evidenced_overturn(changes, reason, compani
     assert _evaluate(audit, consumed).gate_result == "fail"
 
 
-def test_non_string_category_rejects_instead_of_crashing():
-    """An unhashable (list) category must fail closed, not raise TypeError
-    out of consume_arbiter_release; the companion finding still releases."""
-    audit = _audit(_finding("p1", gate_action="block", category=["security"]), _finding("p2"))
+@pytest.mark.parametrize("category", [None, ["security"], " \t", " security"])
+def test_invalid_category_rejects_instead_of_crashing(category):
+    finding = _finding("p1", gate_action="block", category=category)
+    if category is None:
+        del finding["category"]
+    audit = _audit(finding, _finding("p2"))
     consumed = _release(audit, _bound_record(audit, _overturn("p1"), _overturn("p2")), tier="saas")
     assert [item["finding_id"] for item in consumed["released"]] == ["p2"]
     assert consumed["rejected"] == [{"finding_id": "p1", "reason": "owner_protected_category"}]
 
 
-def test_block_release_still_demands_the_full_evidence_gate():
-    """Widening the gate_action set must not loosen any other binding check."""
-    audit = _audit(_finding("p1", gate_action="block"))
+@pytest.mark.parametrize("category,severity", [("correctness", "major"), ("test_integrity", "blocker")])
+def test_block_release_still_demands_the_full_evidence_gate(category, severity):
+    """Widening eligibility must not loosen any other binding check."""
+    audit = _audit(_finding("p1", gate_action="block", category=category, severity=severity))
     record = _bound_record(audit, _overturn("p1", author_reply_digest="c" * 64))
     consumed = _release(audit, record, tier="internal")
     assert consumed is not None and consumed["released_count"] == 0
@@ -432,8 +499,9 @@ def test_independent_mode_still_demands_the_evidence_gate_and_block_policy():
 
 
 @pytest.mark.parametrize("digest", [None, "", "not-a-sha256", "c" * 64])
-def test_retired_agent_comment_mode_releases_nothing_whatever_the_digest(digest):
-    audit = _audit()
+@pytest.mark.parametrize("category,severity", [("correctness", "major"), ("test_integrity", "blocker")])
+def test_retired_agent_comment_mode_releases_nothing_whatever_the_digest(digest, category, severity):
+    audit = _audit(_finding("p1", category=category, severity=severity))
     changes = {} if digest is None else {"author_reply_digest": digest}
     record = _bound_record(audit, _overturn(**changes))
     consumed = _release(audit, record, release_mode="agent_comment")
