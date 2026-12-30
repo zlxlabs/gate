@@ -1081,12 +1081,14 @@ jobs:
           GATE_CHECKOUT_PATH: _gate-action-src
           GATE_CHECKOUT_SPARSE: |
             .github/actions
+            .github/workflows/gate-v2.yml
             scripts/gate_source.py
             scripts/scrub_outbound.py
             scripts/install_result_telemetry.py
             scripts/legacy_python_pytest.py
             scripts/quality_reuse.py
           GATE_GITHUB_TOKEN: ${{ github.token }}
+          QUALITY_ENTRY_MODE: ${{ steps.quality-entry.outputs.mode }}
         run: |
           set -euo pipefail
           bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
@@ -1094,6 +1096,19 @@ jobs:
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py" || echo "::warning::GATE-INSTALL-RESULT-DEGRADED reason=helper-copy-failed"
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/legacy_python_pytest.py" "$RUNNER_TEMP/legacy_python_pytest.py"
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"
+          if [ "$QUALITY_ENTRY_MODE" = entry ]; then
+            # Preserve only the review-ledger import closure before workspace cleanup.
+            consumer_dir="${RUNNER_TEMP:?}/_gate-ledger-consumer-src"
+            rm -rf -- "$consumer_dir"
+            mkdir -p -- "$consumer_dir"
+            cd "$GITHUB_WORKSPACE/_gate-action-src"
+            cp --parents -- \
+              .github/workflows/gate-v2.yml \
+              .github/actions/review-ledger/action.yml \
+              .github/actions/review-ledger/build_ledger.py \
+              .github/actions/review-ledger/arbiter_release_ledger.py \
+              scripts/scrub_outbound.py "$consumer_dir"
+          fi
 
       # gate-hub#2419: block PRs whose upload-artifact steps lack a positive
       # integer retention-days literal or declare > 7 days without a matching
@@ -1120,36 +1135,6 @@ jobs:
             echo "::error::gate aggregator source directory exists before caller checks"
             exit 1
           fi
-
-      # gate-hub#1917 source provision: the review-ledger consumer is published
-      # with this reusable workflow, so required quality materializes exactly
-      # those files from `job.workflow_sha` — never the caller tree, never
-      # a moving ref — and hands the absolute path to scripts/gate-quality via
-      # GATE_LEDGER_CONSUMER_DIR. Entry mode only: legacy quality never reads
-      # it. A missing sparse file or a wrong SHA fails the step before the
-      # quality entry; no fallback to main, v2 or registry_commit exists.
-      # build_ledger.py loads its sibling arbiter_release_ledger.py at import:
-      # the list must stay its whole import closure
-      # (tests/test_review_ledger_provenance.py runs the builder from a copy).
-      - name: Checkout review-ledger consumer source at this workflow's own commit
-        if: ${{ steps.quality-entry.outputs.mode == 'entry' }}
-        env:
-          GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
-          GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
-          GATE_CHECKOUT_PATH: _gate-ledger-consumer-src
-          GATE_CHECKOUT_SPARSE: |
-            .github/workflows/gate-v2.yml
-            .github/actions/review-ledger/action.yml
-            .github/actions/review-ledger/build_ledger.py
-            .github/actions/review-ledger/arbiter_release_ledger.py
-            scripts/scrub_outbound.py
-          GATE_GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          # Scope the trusted consumer checkout to this subprocess, not the caller tree.
-          export GITHUB_WORKSPACE="$RUNNER_TEMP"
-          bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
-          python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
 
       - name: Start entry install-result telemetry
         id: entry-install-result-start
@@ -1889,8 +1874,6 @@ jobs:
     env:
       AWS_ACCESS_KEY_ID: ${{ secrets.SILO_ACCESS_KEY }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SILO_SECRET_KEY }}
-      SILO_STORE: ${{ github.workspace }}/_gate-silo-src/scripts/silo_store.py
-      SILO_EXEC: ${{ github.workspace }}/_gate-silo-src/scripts/silo_exec.sh
     # Per-PR cancel of stale primary only. Own group (not shared with
     # quality) so one run's lint and review never queue or kill each other.
     concurrency:
@@ -2031,14 +2014,11 @@ jobs:
           echo "job_id=$job_id" >> "$GITHUB_OUTPUT"
 
       # gate-silo-region: bookkeeping
-      - name: Inject previous-round findings into primary review context
-        # Silo here only feeds the previous-round context (a ledger-derived
-        # input, not the verdict channel); the inner subshell already degrades
-        # to GATE-FINDING-RELATION-DEGRADED and exits 0. continue-on-error keeps
-        # that guarantee structural, not incidental.
+      - name: Checkout silo store at this workflow's own commit
+        id: primary-silo-source
+        if: always()
         continue-on-error: true
         env:
-          DESIGN_DOC_INPUT: ${{ inputs.design_doc }}
           GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
           GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
           GATE_CHECKOUT_PATH: _gate-silo-src
@@ -2050,6 +2030,7 @@ jobs:
             scripts/gate_source.py
             scripts/silo_store.py
             scripts/silo_exec.sh
+            scripts/archive_failure_reason.py
             scripts/scrub_outbound.py
             .github/actions/gate-aggregator/aggregate.py
             .github/actions/gate-aggregator/convergence.py
@@ -2058,6 +2039,44 @@ jobs:
             .github/actions/gate-aggregator/behavior_counterevidence.py
             .github/actions/gate-aggregator
           GATE_GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source_dir="${RUNNER_TEMP:?}/$GATE_CHECKOUT_PATH"
+          # Later steps still need these paths to report deferred archives on checkout failure.
+          printf 'SILO_STORE=%s/scripts/silo_store.py\nSILO_EXEC=%s/scripts/silo_exec.sh\n' "$source_dir" "$source_dir" >> "$GITHUB_ENV"
+          rm -rf -- "$source_dir"
+          trap 'rm -rf -- "$source_dir"' ERR
+          export GITHUB_WORKSPACE="$RUNNER_TEMP"
+          bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
+          python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
+
+      # gate-silo-region: bookkeeping
+      - name: Resolve Silo hostname via MagicDNS
+        id: primary-silo-dns
+        if: ${{ always() && steps.primary-silo-source.outcome == 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          }
+          SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
+          if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
+            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+            exit 1
+          fi
+          if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
+          elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
+          else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
+          fi
+
+      # gate-silo-region: bookkeeping
+      - name: Inject previous-round findings into primary review context
+        continue-on-error: true
+        env:
+          DESIGN_DOC_INPUT: ${{ inputs.design_doc }}
+          SILO_DNS_OUTCOME: ${{ steps.primary-silo-dns.outcome }}
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           REPOSITORY: ${{ github.repository }}
@@ -2070,26 +2089,12 @@ jobs:
           set +e
           (
             set -euo pipefail
-            bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
-            python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
-            SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
-              echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
-              exit 1
-            }
-            SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
-            if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
-              echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
-              exit 1
-            fi
-            if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
-            elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
-            else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
-            fi
-            python3 _gate-silo-src/.github/actions/gate-aggregator/aggregate.py --render-previous-context \
+            [ "$SILO_DNS_OUTCOME" = success ]
+            python3 "${RUNNER_TEMP}/_gate-silo-src/.github/actions/gate-aggregator/aggregate.py" --render-previous-context \
               --repository-id "$REPOSITORY_ID" --pr-number "$PR_NUMBER" --run-id "$RUN_ID" --run-attempt "$RUN_ATTEMPT" \
               --previous-json "${RUNNER_TEMP}/previous-findings.json" \
               --review-previous-json "${RUNNER_TEMP}/previous-findings-review.json"
-            followup_decision="$(python3 _gate-silo-src/.github/actions/gate-aggregator/followup_round.py \
+            followup_decision="$(python3 "${RUNNER_TEMP}/_gate-silo-src/.github/actions/gate-aggregator/followup_round.py" \
               --repository "$REPOSITORY" --repository-id "$REPOSITORY_ID" --pr-number "$PR_NUMBER" \
               --run-id "$RUN_ID" --tier "$TIER" --head-sha "$HEAD_SHA" \
               --previous-json "${RUNNER_TEMP}/previous-findings.json")" \
@@ -2225,7 +2230,7 @@ jobs:
           if [ ! -f "$audit" ]; then
             exit 0
           fi
-          agg="_gate-silo-src/.github/actions/gate-aggregator/aggregate.py"
+          agg="${RUNNER_TEMP}/_gate-silo-src/.github/actions/gate-aggregator/aggregate.py"
           if [ ! -f "$agg" ]; then
             echo "GATE-FINDING-RELATION-DEGRADED: source=previous-ledger detail=aggregator-source-missing"
             exit 0
@@ -2249,7 +2254,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          agg="_gate-silo-src/.github/actions/gate-aggregator/aggregate.py"
+          agg="${RUNNER_TEMP}/_gate-silo-src/.github/actions/gate-aggregator/aggregate.py"
           if [ ! -f "$agg" ]; then
             echo "PRIMARY-FINDINGS-SUMMARY-UNAVAILABLE reason=aggregator-source-missing"
             exit 0
@@ -2311,48 +2316,6 @@ jobs:
           PY
           then
             echo "::warning::primary review diagnostics manifest generation failed; diagnostics upload may have no files"
-          fi
-
-      # gate-silo-region: bookkeeping
-      - name: Checkout silo store at this workflow's own commit
-        if: always()
-        continue-on-error: true
-        env:
-          GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
-          GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
-          GATE_CHECKOUT_PATH: _gate-silo-src
-          GATE_CHECKOUT_SPARSE: |
-            scripts/silo_store.py
-            scripts/silo_exec.sh
-            scripts/scrub_outbound.py
-            scripts/archive_failure_reason.py
-          GATE_GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
-          python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
-
-      # gate-silo-region: bookkeeping
-      - name: Resolve Silo hostname via MagicDNS
-        # DNS preparation for the bookkeeping uploads below; the verdict channel
-        # (job outputs) does not depend on Silo reachability, so a failure here
-        # must not fail the primary job — the uploads degrade to deferred rows.
-        if: always()
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
-            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
-            exit 1
-          }
-          SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
-          if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
-            echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
-            exit 1
-          fi
-          if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
-          elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
-          else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
           fi
 
       # gate-silo-region: verdict
@@ -2419,7 +2382,7 @@ jobs:
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-audit key=d14/${{ github.repository_id }}/$ARTIFACT_NAME reason=missing_credentials"
             exit 1
           fi
-          if ! out="$($SILO_EXEC put \
+          if ! out="$("$SILO_EXEC" put \
             --tier d14 \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
@@ -2447,7 +2410,7 @@ jobs:
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-diagnostics key=d3/${{ github.repository_id }}/$ARTIFACT_NAME/ reason=missing_credentials"
             exit 1
           fi
-          if ! out="$($SILO_EXEC put-dir \
+          if ! out="$("$SILO_EXEC" put-dir \
             --tier d3 \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
@@ -2469,7 +2432,7 @@ jobs:
           DIAGNOSTICS_DIR: ${{ runner.temp }}/primary-review-diagnostics
         run: |
           set -euo pipefail
-          if ! out="$($SILO_EXEC put-dir \
+          if ! out="$("$SILO_EXEC" put-dir \
             --tier archive \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
@@ -2499,7 +2462,7 @@ jobs:
             exit 1
           fi
           chmod 700 "$scrubbed_dir"
-          if python3 - "$evidence_dir" "$scrubbed_dir" <<'PY'
+          if python3 - "$evidence_dir" "$scrubbed_dir" "${RUNNER_TEMP}/_gate-silo-src/scripts/scrub_outbound.py" <<'PY'
           import importlib.util
           import re
           import sys
@@ -2531,7 +2494,7 @@ jobs:
                   elif path.is_file():
                       evidence_files.append(path)
           evidence_files.sort()
-          scrub_path = Path("_gate-silo-src/scripts/scrub_outbound.py")
+          scrub_path = Path(sys.argv[3])
           try:
               spec = importlib.util.spec_from_file_location("gate_scrub_outbound", scrub_path)
               if spec is None or spec.loader is None:
@@ -2584,7 +2547,7 @@ jobs:
             rm -rf "$scrubbed_dir"
             exit 1
           fi
-          if ! out="$($SILO_EXEC put-dir \
+          if ! out="$("$SILO_EXEC" put-dir \
             --tier archive \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
