@@ -489,7 +489,7 @@ def test_prefetch_failures_clear_partial_git_and_exit_zero(tmp_path, request):
 # ── W3c: the prime step asks the host client to prepare the sha first ─────────
 # 101 of 184 measured prefetches hit a mirror with no copy of the repository at
 # all (reason=mirror-repo-missing), so nothing was prepared and the whole
-# closure came back over the wire (boq-gen ~306 MB, VideoTranscriptAPI ~88 MB
+# closure came back over the wire (example-large-repo ~306 MB, VideoTranscriptAPI ~88 MB
 # per run).  These tests drive the real workflow script against a real upstream,
 # an initially repository-less mirror root and the contract client.
 

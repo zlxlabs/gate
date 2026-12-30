@@ -283,5 +283,5 @@ github.token）。评论按 subject marker 单值更新；URL 缺失时在任何
   D2）。两边可以独立合并、独立部署，顺序不影响正确性：这里只是把 env 指过去，
   uv/npm/pnpm 对不存在的目录会自己 `mkdir -p` 后正常工作（已实测），旧版
   runner 镜像上只是没有加速，不会失败。建议顺序仍是先合 gate-hub 的挂载 →
-  VM201 逐槽滚动上线新 release → 再合本仓这半，方便对照“挂载生效前/后”的
+  self-hosted runner host 逐槽滚动上线新 release → 再合本仓这半，方便对照“挂载生效前/后”的
   命中率差异，细节见两个配套 PR 描述。

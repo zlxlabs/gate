@@ -16,7 +16,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 MODULE_PATH = ROOT / ".github" / "actions" / "review-ledger" / "build_ledger.py"
 PRIMARY_REVIEW_V2_TIER_SOURCE_URL = (
-    "https://github.com/zlxlabs/fd-satisfaction-survey/actions/runs/32446501755/"
+    "https://github.com/zlxlabs/example-repo/actions/runs/32446501755/"
     "artifacts/9434236632"
 )
 

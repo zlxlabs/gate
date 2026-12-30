@@ -435,17 +435,17 @@ class _FakeDNS:
 def test_magicdns_prints_ip_or_lookup_error(monkeypatch, capsys):
     dns = _FakeDNS()
     monkeypatch.setattr(socket, "socket", lambda *args, **kwargs: dns)
-    assert store.main(["magicdns", "--endpoint", "https://zlx-vm-work-i5-infra.taile9071.ts.net:9000", "--nameserver", "100.100.100.100"]) == 0
-    assert capsys.readouterr().out.strip() == "100.64.1.2 zlx-vm-work-i5-infra.taile9071.ts.net"
+    assert store.main(["magicdns", "--endpoint", "https://silo.example.test:9000", "--nameserver", "100.100.100.100"]) == 0
+    assert capsys.readouterr().out.strip() == "100.64.1.2 silo.example.test"
     assert dns.address == ("100.100.100.100", 53)
     monkeypatch.setattr(socket, "socket", lambda *args, **kwargs: _FakeDNS(fail=True))
     with pytest.raises(SystemExit) as caught:
-        store.main(["magicdns", "--endpoint", "https://zlx-vm-work-i5-infra.taile9071.ts.net:9000", "--nameserver", "100.100.100.100"])
+        store.main(["magicdns", "--endpoint", "https://silo.example.test:9000", "--nameserver", "100.100.100.100"])
     assert caught.value.code == store.EXIT_ERROR
     err = capsys.readouterr().err
     assert "Silo MagicDNS lookup failed" in err
-    assert "SILO_ENDPOINT=https://zlx-vm-work-i5-infra.taile9071.ts.net:9000" in err
-    assert "100.100.100.100" in err
+    assert "silo.example.test" not in err
+    assert "OSError" in err
 
 
 @pytest.mark.parametrize(
@@ -593,7 +593,7 @@ def test_s3_client_endpoint_error_hides_userinfo(capsys):
     err = capsys.readouterr().err
     assert "USER_MARKER" not in err
     assert "PASS_MARKER" not in err
-    assert "ftp://minio.invalid:9000" in err
+    assert "minio.invalid" not in err
 
 
 # Fake in-process S3 over stdlib http.server: proves path-style SigV4-signed
