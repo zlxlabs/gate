@@ -9,9 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shlex
-import shutil
 import stat
 import subprocess
 import sys
@@ -25,12 +22,8 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "gate-v2.yml"
 
 HEAD = "a" * 40
 MERGE = "b" * 40
-EVIDENCE_RE = re.compile(
-    r"^GATE-TESTED-EVIDENCE-V1 head_sha=[0-9a-f]{40} merge_sha=[0-9a-f]{40} mode=(entry|pytest)$"
-)
 MARKER = "GATE-TESTED-EVIDENCE-V1"
 WARN = "GATE-TESTED-EVIDENCE-EMIT-FAILED"
-LEGACY_JUNIT_DIR = "${{ runner.temp }}/gate-tested-evidence-junit"
 CONTRADICTION_XML = """<?xml version="1.0" encoding="utf-8"?>
 <testsuites>
   <testsuite name="pytest" errors="0" failures="0" skipped="0" tests="99" time="0">
@@ -78,7 +71,7 @@ def _step_by_id(step_id):
 
 
 def _evidence_lines(stdout: str) -> list[str]:
-    return [line for line in stdout.splitlines() if EVIDENCE_RE.fullmatch(line)]
+    return [line for line in stdout.splitlines() if line.startswith(MARKER)]
 
 
 def _result_json(**overrides) -> bytes:
@@ -134,22 +127,17 @@ def _run_script(step: dict, tmp_path: Path, cwd: Path, env_extra: dict) -> subpr
 def _run_emit(
     tmp_path: Path,
     *,
-    mode: str = "entry",
     junit_xml: str | None = None,
     result: bytes | None | object = Ellipsis,
     env_extra: dict | None = None,
     quality_outcome: str = "success",
-    tests_outcome: str = "skipped",
 ) -> tuple[subprocess.CompletedProcess, str]:
     artifact = tmp_path / "gate-quality"
     junit_dir = artifact / "junit"
     junit_dir.mkdir(parents=True)
-    legacy = tmp_path / "legacy-junit"
-    legacy.mkdir()
-    target = junit_dir if mode == "entry" else legacy
     if junit_xml is not None:
-        (target / "pytest.xml").write_text(junit_xml, encoding="utf-8")
-    if result is Ellipsis and mode == "entry":
+        (junit_dir / "pytest.xml").write_text(junit_xml, encoding="utf-8")
+    if result is Ellipsis:
         (artifact / "gate-quality-result.json").write_bytes(_result_json())
     elif isinstance(result, (bytes, bytearray)):
         (artifact / "gate-quality-result.json").write_bytes(result)
@@ -159,11 +147,8 @@ def _run_emit(
         "EVENT_NAME": "pull_request",
         "HEAD_SHA": HEAD,
         "GITHUB_SHA": MERGE,
-        "QUALITY_MODE": mode,
         "RUN_QUALITY_OUTCOME": quality_outcome,
-        "RUN_TESTS_OUTCOME": tests_outcome,
         "GATE_ARTIFACT_DIR": str(artifact),
-        "LEGACY_JUNIT_DIR": str(legacy),
         "GITHUB_STEP_SUMMARY": str(summary),
     }
     if env_extra:
@@ -193,8 +178,8 @@ def test_emit_step_wiring_and_source_does_not_echo_evidence_line():
     steps = _quality_steps()
     names = [step.get("name") for step in steps]
     emit = _step_by_name("Emit tested evidence")
-    tests = _step_by_name("Tests")
-    assert names.index("Tests") < names.index("Emit tested evidence")
+    quality = _step_by_id("run-quality")
+    assert names.index(quality["name"]) < names.index("Emit tested evidence")
     assert names.index("Emit tested evidence") < names.index(
         "Checkout gate actions for diff-coverage advisory"
     )
@@ -204,11 +189,8 @@ def test_emit_step_wiring_and_source_does_not_echo_evidence_line():
     env = emit.get("env") or {}
     assert env["EVENT_NAME"] == "${{ github.event_name }}"
     assert env["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
-    assert env["QUALITY_MODE"] == "${{ steps.quality-entry.outputs.mode }}"
     assert env["RUN_QUALITY_OUTCOME"] == "${{ steps.run-quality.outcome }}"
-    assert env["RUN_TESTS_OUTCOME"] == "${{ steps.run-tests.outcome }}"
     assert env["GATE_ARTIFACT_DIR"] == "${{ runner.temp }}/gate-quality"
-    assert env["LEGACY_JUNIT_DIR"] == LEGACY_JUNIT_DIR
     run = emit["run"]
     assert "set -x" not in run
     assert "<<'PY'" in run
@@ -216,7 +198,7 @@ def test_emit_step_wiring_and_source_does_not_echo_evidence_line():
     assert "::warning::" + WARN in run
     text = WORKFLOW.read_text(encoding="utf-8")
     assert MARKER not in text
-    assert "PYTEST_ADDOPTS" not in tests["run"]
+    assert "PYTEST_ADDOPTS" not in quality["run"]
     assert "PYTEST_ADDOPTS" not in emit["run"]
 
 
@@ -226,19 +208,6 @@ def test_quality_does_not_hard_fail_on_evidence_prefix_in_logs():
         if MARKER in run or "GATE-TESTED-EVIDENCE" in run:
             assert "exit 1" not in run or WARN in run
             assert step.get("continue-on-error") is True or "|| echo" in run
-
-
-def test_legacy_junitxml_only_on_pytest_invocations():
-    run = _step_by_id("run-tests")["run"]
-    assert 'rm -rf "${RUNNER_TEMP:?}/gate-tested-evidence-junit"' in run
-    invoke = [line for line in run.splitlines() if "pytest -q" in line]
-    assert invoke and all("--junitxml=" in line for line in invoke)
-    assert all(
-        "--junitxml=" not in line
-        for line in run.splitlines()
-        if "make test" in line or "npm test" in line or "GATE-LEGACY-NO-TESTS" in line
-    )
-    assert "PYTEST_ADDOPTS" not in run
 
 
 def test_run_quality_clears_stale_junit_and_result_json():
@@ -326,9 +295,10 @@ def test_entry_missing_junit_does_not_emit(tmp_path):
     assert "reason=junit_missing" in summary
 
 
-def test_entry_junit_ok_but_step_failure_does_not_emit(tmp_path):
+@pytest.mark.parametrize("outcome", ["failure", "skipped"])
+def test_entry_junit_ok_but_step_did_not_succeed_does_not_emit(tmp_path, outcome):
     completed, summary = _run_emit(
-        tmp_path, junit_xml=_passing_xml(tmp_path), quality_outcome="failure",
+        tmp_path, junit_xml=_passing_xml(tmp_path), quality_outcome=outcome,
     )
     assert completed.returncode == 0
     assert _evidence_lines(completed.stdout) == []
@@ -390,119 +360,6 @@ def test_stale_entry_reports_cleared_by_run_quality(tmp_path):
     assert emit.returncode == 0
     assert _evidence_lines(emit.stdout) == []
     assert "not_emitted" in summary
-
-
-def test_legacy_pytest_success_emits_mode_pytest(tmp_path):
-    completed, summary = _run_emit(
-        tmp_path, mode="legacy", junit_xml=_passing_xml(tmp_path),
-        tests_outcome="success", quality_outcome="skipped",
-    )
-    assert completed.returncode == 0, completed.stderr
-    assert _evidence_lines(completed.stdout) == [
-        f"{MARKER} head_sha={HEAD} merge_sha={MERGE} mode=pytest"
-    ]
-    assert summary == ""
-
-
-def test_legacy_success_without_junit_does_not_emit(tmp_path):
-    completed, summary = _run_emit(
-        tmp_path, mode="legacy", junit_xml=None,
-        tests_outcome="success", quality_outcome="skipped",
-    )
-    assert completed.returncode == 0
-    assert _evidence_lines(completed.stdout) == []
-    assert "reason=junit_missing" in summary
-
-
-def test_legacy_make_test_clears_dir_and_writes_no_xml(tmp_path):
-    _install_helper(tmp_path)
-    cwd = tmp_path / "src"
-    cwd.mkdir()
-    (cwd / "Makefile").write_text(".PHONY: test\ntest:\n\ttrue\n", encoding="utf-8")
-    junit_dir = tmp_path / "gate-tested-evidence-junit"
-    junit_dir.mkdir()
-    (junit_dir / "stale.xml").write_text(_passing_xml(tmp_path / "make-stale"), encoding="utf-8")
-    completed = _run_script(
-        _step_by_id("run-tests"), tmp_path / "runt", cwd,
-        {
-            "GITHUB_OUTPUT": str(tmp_path / "github-output"),
-            "RUNNER_TEMP": str(tmp_path),
-        },
-    )
-    assert completed.returncode == 0, completed.stderr
-    xmls = list(junit_dir.rglob("*.xml")) if junit_dir.exists() else []
-    assert xmls == []
-
-
-def _legacy_test_path(tmp_path, *extra_commands):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    for command in ("bash", "rm", "mkdir", "tee", "sed", "tail", *extra_commands):
-        executable = shutil.which(command)
-        assert executable, f"test fixture requires {command} on PATH"
-        (bin_dir / command).symlink_to(executable)
-    return bin_dir
-
-
-@pytest.mark.parametrize("files,error", [
-    ({}, "GATE-LEGACY-NO-TESTS"),
-    ({"package.json": '{}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
-    ({"package.json": '{"scripts":{"test":""}}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
-    ({"package.json": '{"scripts":{"test":"  "}}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
-    ({"package.json": '{"scripts":{"test":42}}'}, "GATE-LEGACY-NO-TEST-SCRIPT"),
-    ({"pyproject.toml": "[tool.pytest.ini_options]\n"}, "GATE-LEGACY-NO-PYTHON-RUNNER"),
-])
-def test_legacy_tests_fail_closed_without_entry_or_runner(tmp_path, files, error):
-    _install_helper(tmp_path)
-    cwd = tmp_path / "src"
-    cwd.mkdir()
-    for name, contents in files.items():
-        (cwd / name).write_text(contents, encoding="utf-8")
-    bin_dir = _legacy_test_path(tmp_path, "npm", "node")
-    (bin_dir / "python3").symlink_to(sys.executable)
-    output = tmp_path / "github-output"
-    result = _run_script(_step_by_id("run-tests"), tmp_path / "tests", cwd, {
-        "PATH": str(bin_dir), "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output),
-    })
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert f"::error::{error}:" in result.stdout
-    assert output.read_text(encoding="utf-8").splitlines() == [
-        "termination=failed", "signal=0", "exit_code=1",
-    ]
-
-
-@pytest.mark.parametrize("entry", ["npm", "pytest"])
-def test_legacy_tests_execute_detected_entry(tmp_path, entry):
-    _install_helper(tmp_path)
-    cwd = tmp_path / "src"
-    cwd.mkdir()
-    marker = cwd / "ran-test"
-    env = {"RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(tmp_path / "github-output")}
-    if entry == "npm":
-        (cwd / "package.json").write_text('{"scripts":{"test":"node test.js"}}', encoding="utf-8")
-        (cwd / "test.js").write_text("require('node:fs').writeFileSync('ran-test', 'yes');\n", encoding="utf-8")
-    else:
-        (cwd / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
-        (cwd / "test_caller.py").write_text(
-            "from pathlib import Path\ndef test_caller():\n    Path('ran-test').write_text('yes')\n", encoding="utf-8",
-        )
-        bin_dir = _legacy_test_path(tmp_path)
-        runner = bin_dir / "pytest"
-        runner.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m pytest "$@"\n', encoding="utf-8")
-        runner.chmod(0o755)
-        env["PATH"] = str(bin_dir)
-    result = _run_script(_step_by_id("run-tests"), tmp_path / "tests", cwd, env)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert marker.read_text(encoding="utf-8") == "yes"
-    junit = tmp_path / "gate-tested-evidence-junit" / "pytest.xml"
-    if entry == "pytest":
-        emitted, summary = _run_emit(
-            tmp_path / "emit", mode="legacy", junit_xml=junit.read_text(encoding="utf-8"),
-            tests_outcome="success", quality_outcome="skipped",
-        )
-        assert _evidence_lines(emitted.stdout) == [f"{MARKER} head_sha={HEAD} merge_sha={MERGE} mode=pytest"], summary
-    else:
-        assert not junit.exists()
 
 
 def test_non_pull_request_and_invalid_sha_do_not_emit(tmp_path):

@@ -103,7 +103,6 @@ ENTRY_FILES = {
     ".github/actions/gate-aggregator/arbiter_release.py": "gate 槽裁决放行消费校验（仅标准库，由 aggregate.py 加载）",
     ".github/actions/review-ledger/arbiter_release_ledger.py": "ledger 槽 arbiter_release 校验（仅标准库，由 build_ledger.py 加载）",
     "scripts/install_result_telemetry.py": "quality 槽共享 install-result 遥测（标准库 + du）",
-    "scripts/legacy_python_pytest.py": "quality 槽 legacy Python 调用方 pytest 执行助手（纯标准库，不负责门禁运行时依赖安装）",
     # quality/primary 入口判定（review-expected / declared_only 分类）。
     "scripts/classify_pr_reviewable_paths.py": "quality/primary 入口分类",
     "scripts/verify_pure_revert.py": "classify_pr_paths 槽纯回滚密码学验真（纯标准库 + git merge-tree，gate#612）",

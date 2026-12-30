@@ -910,10 +910,7 @@ jobs:
           printf 'PREFLIGHT result=%s reason=%s\n' "$result" "$reason"
 
   # ── quality ──────────────────────────────────────────────────────────────
-  # Every legacy gate.yml step EXCEPT the model review chain (see "primary"
-  # below). Its ledger inputs are uploaded at the end of this job so the
-  # separate gate job can combine them with the primary audit without relying
-  # on job-local runner.temp state.
+  # Publish ledger inputs before this runner's temporary files disappear.
   quality:
     # Runs in parallel with primary after preflight succeeds (except
     # converted_to_draft and verified ready_for_review reuse).

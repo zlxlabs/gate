@@ -228,17 +228,14 @@ def test_every_gh_run_download_call_carries_repository_flag():
 def test_replay_pytest_goes_through_shared_runner_selection():
     # gate#404 canary run 43685935055: bare `python3 -m pytest` on the ci
     # slot host died with "No module named pytest" for both baseline and
-    # red, producing no junit.  Both invocations must route through one
-    # runner-selection function with the same ladder as legacy quality's
-    # pyproject branch (gate-v2.yml run-tests): uv (--frozen under
-    # uv.lock) > uv run > bare pytest > python3 -m pytest.
+    # red, producing no junit. Both invocations must route through one
+    # runner-selection function.
     run_text = _step(_job("replay"), "Replay counterevidence nodeid green then red")["run"]
     lines = run_text.splitlines()
     start = next(i for i, line in enumerate(lines) if line.rstrip().endswith("replay_pytest() {"))
     end = next(i for i in range(start + 1, len(lines)) if lines[i].strip() == "}")
     body = "\n".join(lines[start:end])
     outside = "\n".join(lines[:start] + lines[end + 1 :])
-    # Four branches, same ladder as legacy quality.
     assert "[ -f pyproject.toml ]" in body
     assert "command -v uv" in body
     assert "[ -f uv.lock ]" in body

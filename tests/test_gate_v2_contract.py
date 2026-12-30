@@ -436,7 +436,6 @@ def test_gate_v2_has_no_github_artifact_actions():
     ]
     assert uploads == [
         ("quality", "upload-quality-junit", "${{ runner.temp }}/gate-quality/junit/"),
-        ("quality", "upload-quality-junit-legacy", "${{ runner.temp }}/gate-tested-evidence-junit/"),
         ("quality", "upload-quality-reuse-receipt", "${{ runner.temp }}/gate-quality-reuse/quality-reuse-receipt.json"),
     ], "GitHub artifact uploads are quality junit retention and quality reuse receipt paths"
     assert raw.get("env", {}).get("SILO_ENDPOINT") == "https://zlx-vm-work-i5-infra.taile9071.ts.net:9000"
@@ -1128,10 +1127,9 @@ def _quality_result(**overrides):
 # 业务检查相：name → 记录步引用的 id。PR size preflight 单算一相；
 # Diff coverage advisory 是 advisory 性质（continue-on-error），不计入。
 CALLER_CHECKS_BUSINESS_STEPS = {
+    "Detect repository quality entry": "quality-entry",
     "Run scripts/gate-quality": "run-quality",
-    "Lint / format": "lint-format",
-    "Install dependencies": "install",
-    "Tests": "run-tests",
+    "Artifact retention lint": "artifact-retention-lint",
 }
 CALLER_CHECKS_PREFLIGHT_STEP = ("PR size preflight", "pr-size-preflight")
 

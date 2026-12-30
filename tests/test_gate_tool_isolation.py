@@ -27,7 +27,7 @@ def _run_blocks(workflow: dict):
 
 def test_v2_workflows_have_no_package_manager_silo_calls():
     gate_text = GATE_WORKFLOW.read_text(encoding="utf-8")
-    assert "uv run" not in gate_text, "gate-v2 must leave caller pytest to legacy_python_pytest.py"
+    assert "uv run" not in gate_text, "gate-v2 must leave caller pytest to scripts/gate-quality"
     # gate#404: only the credential-free disposition replay job may invoke
     # uv inline for caller pytest (--frozen under uv.lock, plus the bare
     # fallback). It cannot reach gate-owned tools.

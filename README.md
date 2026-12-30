@@ -33,9 +33,9 @@ jobs:
       SILO_SECRET_KEY: ${{ secrets.SILO_SECRET_KEY }}
 ```
 
-### 仓库自有质量入口（推荐）
+### 仓库自有质量入口（必需）
 
-接入仓库可以在仓库根目录提供固定入口 `scripts/gate-quality`，由业务仓库拥有完整的
+接入仓库必须在仓库根目录提供可执行的 `scripts/gate-quality`，由业务仓库拥有完整的
 质量流水线（依赖安装、lint、unit/integration/e2e 测试及其隔离方式）；gate 只负责
 调用、资源、权限、超时、聚合与审计。
 
@@ -45,16 +45,12 @@ chmod +x scripts/gate-quality
 
 gate checkout 后从仓库根目录以独立进程执行 `./scripts/gate-quality` 一次，并传入
 临时目录环境变量 `GATE_ARTIFACT_DIR`。入口把 junit XML 写到
-`$GATE_ARTIFACT_DIR/junit/*.xml` 即被上传保留 90 天。入口进程的退出码原样决定
-quality 结果：非零即失败，gate 不重试、不替换命令，也不接收任意测试命令输入。
+`$GATE_ARTIFACT_DIR/junit/*.xml` 供 `Upload gate-quality junit` 步骤上传。入口进程非零退出即失败，
+gate 不重试、不替换命令，也不接收任意测试命令输入。
 
-迁移期间，入口缺失会输出醒目的弃用告警并继续 legacy 自动探测；入口路径存在但不可
-执行会立即失败且不会回退。入口可执行后，legacy 的 install/lint/duplicate/test 猜测
-步骤全部跳过。未迁移仓库应尽快补上入口：legacy 依次选用根目录 `Makefile` 的 `test:`、
-`package.json` 的 `npm test` 或 `pyproject.toml` 的 pytest（优先 `uv`，其次直接调用
-`pytest`）。如果 `package.json` 没有非空字符串 `scripts.test`、Python 分支没有可用
-runner，或根目录没有匹配入口，测试步骤直接失败，不再跳过。`ready_for_review` 只
-接受 v2 质量复用凭据，旧版 v1 凭据不会跳过质量检查。
+入口缺失或不可执行时，`Detect repository quality entry` 步骤直接报错。JUnit 和测试证据契约见
+[测试证据文档](docs/gate-tested-evidence.md)。`ready_for_review` 只接受 v2 质量复用凭据，
+旧版 v1 凭据不会跳过质量检查。
 
 入口进程假定仓库自选的工具链已就绪；如果它用 [mise](https://mise.jdx.dev) 管理工具
 （如 `mise trust && mise install` 风格的入口脚本），在 caller 的 `with:` 里显式传
@@ -66,13 +62,13 @@ runner，或根目录没有匹配入口，测试步骤直接失败，不再跳�
       quality_prepare_mise: true
 ```
 
-该开关默认关闭，且只在入口模式生效。准备步骤保持上游默认「只装管理器、不跑
+该开关默认关闭。准备步骤保持上游默认「只装管理器、不跑
 `mise install`」（`install: false`），另锁两个导出口：`env: false`、
 `add_shims_to_path: false` 不把 caller 项目 env/shims 导出给后续平台 checkout/PR
 预检（`mise` 本体二进制仍在 PATH，入口脚本照常跑 `mise trust && mise install`）；
 `working_directory: runner.temp` 把 mise 子进程 cwd 留在 caller checkout 之外，
 `mise ls` 不再读 caller 配置。准备失败会直接阻断 quality，不会带着缺失的工具链
-进入入口。legacy 自动探测路径不受此开关影响。
+进入入口。
 
 两个上游行为不由本开关禁止，仍会照常发生，如实声明：官方 action 会把 caller
 workspace 写入 `MISE_TRUSTED_CONFIG_PATHS`（项目 mise 配置仍被上游自动信任），
@@ -101,7 +97,7 @@ caller 使用 `gate-v2.yml@v2`。预检通过后，符合条件的 `quality` 与
 | `timeout_minutes` | `45` | 仅 `quality` job 的硬超时 |
 | `primary_timeout_minutes` | `25` | `primary` job 自己的超时预算，与 `timeout_minutes` 解耦——需要给 `review-primary` 留出「GitHub 硬 SIGKILL 前写完并上传 canonical audit」的收尾余量 |
 | `control_runner` | `""` | `classify_pr_paths`、`gate` 和 `ledger` 的 runner 池：留空时跟随 `runner`，`github-hosted` 强制使用 GitHub-hosted。PR 来自 fork、Dependabot 或作者信息缺失/类型非法时，这三项也使用 GitHub-hosted。 |
-| `quality_prepare_mise` | `false` | 仅质量 job：`true` 且仓库存在可执行的 `scripts/gate-quality` 入口时，用 `jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db`（`v3.6.3`）准备 mise 管理器本身供入口使用（`install: false` 不跑 `mise install`；`env`/`add_shims_to_path: false` 不导出项目 env/shims；cwd 在项目外）；不装项目工具/依赖；上游 auto-trust 与缓存读取仍可能发生（详见质量入口段）；legacy 路径与不传该 input 的 caller 行为不变 |
+| `quality_prepare_mise` | `false` | 仅质量 job：为入口准备 mise 管理器，不装项目工具或依赖（见质量入口段） |
 
 ### caller 模板位置
 
