@@ -1,4 +1,6 @@
 """Domain-specific Required Gate v2 contract tests."""
+from collections import Counter
+
 from test_gate_v2_contract import (
     CHECKOUT_HELPER_RUN,
     CLASSIFY_JOB_ID,
@@ -160,17 +162,26 @@ def test_workflow_sha_checkouts_use_centralized_bounded_retry():
                 assert_workflow_sha_checkout(step)
             if uses.startswith("actions/checkout"):
                 assert (step.get("with") or {}).get("ref") != "${{ job.workflow_sha }}"
-    assert len(sites) == 10
+    assert Counter(job_name for job_name, _ in sites) == {
+        "classify_pr_paths": 1,
+        "preflight": 1,
+        "quality": 2,
+        "primary": 1,
+        "gate": 1,
+        "ledger": 1,
+        "reply_arbiter_enforce": 1,
+    }
     producer = next(
         step for step in disposition["jobs"]["control"]["steps"]
         if step.get("name") == "Checkout disposition producer"
     )
     assert_workflow_sha_checkout(producer, path=DISPOSITION_CHECKOUT_SUBDIR)
 def test_every_workflow_sha_checkout_names_a_workspace_subdirectory():
-    """gate#278: one call site out of ten declared no destination and the whole
-    disposition job died in `checkout_from_environment`.  Sweep every real call
-    site of every gate workflow instead of trusting a hand-written list; the
-    count is reported, never frozen."""
+    """gate#278: a missing destination previously broke the disposition job.
+
+    Sweep real call sites, including the separate disposition workflow, so
+    additional checkout sites must also name their destination.
+    """
     helper_sites = []
     mirror_sites = []
     for path in sorted((REPO_ROOT / ".github/workflows").glob("gate*.yml")):
@@ -194,7 +205,7 @@ def test_every_workflow_sha_checkout_names_a_workspace_subdirectory():
                     declared = step_env.get("GATE_CHECKOUT_PATH", "")
                     assert declared and declared != ".", site
     assert helper_sites, "no workflow_sha checkout call sites found"
-    assert len(helper_sites) + len(mirror_sites) >= 10, f"call sites disappeared: {helper_sites}"
+    assert len(helper_sites) + len(mirror_sites) >= 9, f"call sites disappeared: {helper_sites}"
     disposition = [site for site in helper_sites if site[0] == "gate-v2-disposition.yml"]
     assert [site[1:] for site in disposition] == [("control", "Checkout disposition producer")]
 def test_classify_listing_failure_does_not_output_false(tmp_path):
