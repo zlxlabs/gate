@@ -9,20 +9,17 @@ quality job 在测试**真跑且通过**后，由独立步骤 `Emit tested evide
 仅在 Emit 步骤 stdout 打印一行（两个 sha 均为 40 位小写 hex）：
 
 ```text
-GATE-TESTED-EVIDENCE-V1 head_sha=<pull_request.head.sha> merge_sha=<GITHUB_SHA> mode=<entry|pytest>
+GATE-TESTED-EVIDENCE-V1 head_sha=<pull_request.head.sha> merge_sha=<GITHUB_SHA> mode=entry
 ```
 
-- `mode=entry`：caller 走 `scripts/gate-quality`；junit 目录为 `$GATE_ARTIFACT_DIR/junit/`，且 `gate-quality-result.json` 为 `schema=gate-quality-result/v1`、`stage=tests`、`outcome=passed`、`evidence=junit`。
-- `mode=pytest`：legacy 模式且 gate **直接**调用 pytest（`uv run [--frozen] pytest -q --junitxml=...` 或 `pytest -q --junitxml=...`）。
+## 调用方约定
 
-## 判定（二者缺一不打）
+`mode=entry` 指可执行的 `scripts/gate-quality`。入口把 JUnit 写入 `$GATE_ARTIFACT_DIR/junit/`，
+并用 `gate-quality-result.json` 声明 `schema=gate-quality-result/v1`、`stage=tests`、
+`outcome=passed`、`evidence=junit`。JUnit 计数不能替代入口的成功退出。
 
-1. 测试步骤整体成功：entry 看 `steps.run-quality.outcome == success`，legacy 看 `steps.run-tests.outcome == success`。junit 计数**不能**替代退出状态。
-2. 解析本次专用目录下全部 `*.xml`：任一文件损坏或 suite 属性与 `<testcase>` 计数矛盾 → 不打。合计 `tests>=1`、`failures=0`、`errors=0`、`skipped<tests`。嵌套 `<testsuites>/<testsuite>` 按 `<testcase>` 元素计数，不按嵌套 suite 属性加总。
-
-测试步骤开始前清空本次专用 junit 目录；entry 同时删除旧的 `gate-quality-result.json`。不用 mtime 判新鲜度。
-
-legacy 仍支持根目录 `Makefile` 的 `test:`、有非空字符串 `scripts.test` 的 `package.json`，以及可用 `uv` 或 `pytest` 执行的 `pyproject.toml`。缺 npm 测试脚本、Python runner 或可识别入口时，`Tests` 步骤分别报 `GATE-LEGACY-NO-TEST-SCRIPT`、`GATE-LEGACY-NO-PYTHON-RUNNER`、`GATE-LEGACY-NO-TESTS` 并失败；证据记录为 `step_not_success`。这些是测试步骤失败，不是新增的证据硬闸。
+完整判定见 [gate-v2.yml](../.github/workflows/gate-v2.yml) 的 `Run scripts/gate-quality` 和
+`Emit tested evidence`，覆盖见 [test_gate_v2_tested_evidence.py](../tests/test_gate_v2_tested_evidence.py)。
 
 ## 不打的情形
 
@@ -34,7 +31,7 @@ legacy 仍支持根目录 `Makefile` 的 `test:`、有非空字符串 `scripts.t
 | `invalid_sha` | head 为空，或任一 sha 不是 40 位小写 hex |
 | `step_not_success` | 对应测试步骤 outcome 不是 success |
 | `result_unqualified` | entry 的 result JSON 缺失或不是 tests/passed/junit |
-| `junit_missing` | 专用目录没有 xml（例如成功的 legacy `make test` / `npm test`） |
+| `junit_missing` | 专用目录没有 xml |
 | `junit_invalid` | xml 损坏或计数矛盾 |
 | `junit_empty` | 合计 0 条用例 |
 | `junit_failed` | 存在 failure 或 error |
@@ -57,8 +54,6 @@ gate 侧保证：该 result 全部用既有枚举值（stage=setup / outcome=not
 ## 给 consumer
 
 只认 **Emit tested evidence 步骤日志内唯一一条整行**匹配上述格式。多条或冲突判 unknown。不要用整份 job 日志做前缀扫描：测试输出里出现 `GATE-TESTED-EVIDENCE-V1` 字样不让 quality 失败，也不构成证据。
-
-legacy 的 `make test` / `npm test` 不注入 reporter，不打证据行，consumer 侧 unknown 是预期。
 
 ## v2 抬升资格
 

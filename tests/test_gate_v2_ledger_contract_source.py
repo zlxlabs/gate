@@ -195,7 +195,7 @@ def _service_host(tmp_path: Path, head: str, missing_file: str | None) -> dict:
     """
     snapshot_files = sorted((set(CONSUMER_FILES) | {
         "scripts/gate_source.py", "scripts/gate_bounded_retry.py",
-        "scripts/install_result_telemetry.py", "scripts/legacy_python_pytest.py", "scripts/quality_reuse.py",
+        "scripts/install_result_telemetry.py", "scripts/quality_reuse.py",
         ".github/actions/artifact-retention-lint/action.yml",
     }) - {missing_file})
     work = tmp_path / "consumer-snapshot"

@@ -8,7 +8,7 @@ These tests read the REAL producer workflow callers consume via @v2 — never a
 hand-written fixture.
 
 改坏 .github/workflows/gate-v2.yml（input 缺失/类型/默认值漂移、entry guard 移除、
-install 漂移、步骤换位、吞错、legacy 路径误触）会红；对应卡面不变式：仅 entry
+install 漂移、步骤换位、吞错、未检测到入口仍触发 mise）会红；对应卡面不变式：仅 entry
 模式 + caller 显式 opt-in 才准备 mise；gate 只引导管理器本身（install: false），
 且不把 caller 项目 env/shims 导出给后续平台 checkout/PR 预检（env: false、
 add_shims_to_path: false），mise 子进程 cwd 留在 caller checkout 之外
@@ -107,9 +107,9 @@ def test_quality_prepare_mise_input_is_boolean_and_defaults_false():
         ("entry", True, True),
         ("entry", False, False),
         ("entry", None, False),
-        ("legacy", True, False),
-        ("legacy", False, False),
-        ("legacy", None, False),
+        ("", True, False),
+        ("", False, False),
+        ("", None, False),
     ],
 )
 def test_quality_mise_bootstrap_runs_only_for_entry_mode_with_explicit_opt_in(
@@ -195,23 +195,3 @@ def test_quality_mise_bootstrap_cannot_swallow_failure():
     assert step.get("if") != "always()", (
         f"{MISE_STEP_NAME} must not run unconditionally"
     )
-
-
-def test_legacy_quality_steps_stay_independent_of_mise_opt_in():
-    raw = _load_gate_v2()
-    steps = _quality_steps(raw)
-    legacy_names = ("Lint / format", "Install dependencies", "Tests",
-                    "Restore uv download cache")
-    legacy_steps = [s for s in steps if s.get("name") in legacy_names]
-    assert len(legacy_steps) == 4, (
-        "legacy quality steps must all stay present; "
-        f"found: {[s.get('name') for s in legacy_steps]}"
-    )
-    for step in legacy_steps:
-        guard = str(step.get("if", ""))
-        assert MISE_INPUT not in guard, (
-            f"legacy step {step.get('name')!r} must not depend on {MISE_INPUT}"
-        )
-        assert "mode == 'legacy'" in guard, (
-            f"legacy step {step.get('name')!r} keeps its legacy-only guard"
-        )

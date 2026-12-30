@@ -33,7 +33,6 @@ RESOLVER_MISSING_ERROR = "No matching required ledger input artifact found"
 ALL_SKIPPED = {
     "PREFLIGHT_OUTCOME": "skipped",
     "ENTRY_INSTALL_RESULT_OUTCOME": "skipped",
-    "INSTALL_OUTCOME": "skipped",
 }
 ONE_PRODUCER_RAN = {**ALL_SKIPPED, "PREFLIGHT_OUTCOME": "success"}
 
@@ -60,8 +59,7 @@ def _run_publish(tmp_path, *, producer_outcomes):
     github_output = tmp_path / "github_output"
     github_output.write_text("", encoding="utf-8")
     env = os.environ.copy()
-    for key in ("PREFLIGHT", "INSTALL", "PREFLIGHT_OUTCOME",
-                "ENTRY_INSTALL_RESULT_OUTCOME", "INSTALL_OUTCOME"):
+    for key in ("PREFLIGHT", "INSTALL", "PREFLIGHT_OUTCOME", "ENTRY_INSTALL_RESULT_OUTCOME"):
         env.pop(key, None)
     env.update({
         "PREFLIGHT": str(tmp_path / "pr-size-preflight.json"),
@@ -80,8 +78,7 @@ def _run_outcome_step(tmp_path, *, upload_outcome, bundle, producer_outcomes):
     github_output = tmp_path / "github_output"
     github_output.write_text("", encoding="utf-8")
     env = os.environ.copy()
-    for key in ("LEDGER_INPUT_UPLOAD", "LEDGER_INPUT_BUNDLE", "PREFLIGHT_OUTCOME",
-                "ENTRY_INSTALL_RESULT_OUTCOME", "INSTALL_OUTCOME"):
+    for key in ("LEDGER_INPUT_UPLOAD", "LEDGER_INPUT_BUNDLE", "PREFLIGHT_OUTCOME", "ENTRY_INSTALL_RESULT_OUTCOME"):
         env.pop(key, None)
     env.update({
         "LEDGER_INPUT_UPLOAD": upload_outcome,

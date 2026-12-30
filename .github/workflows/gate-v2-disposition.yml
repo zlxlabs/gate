@@ -437,12 +437,9 @@ jobs:
           with open(os.environ["REPLAY_PATCH_FILE"], "wb") as fh:
               fh.write(patch.encode("utf-8"))
           PY
-          # Same runner-selection ladder as legacy quality's pyproject branch
-          # (gate-v2.yml run-tests): uv (--frozen under uv.lock) > bare pytest
-          # > python3 -m pytest.  The ci slot host has no pytest installed
-          # (canary run 43685935055: both invocations died with "No module
-          # named pytest"), so the bare python3 fallback alone can never
-          # produce junit; baseline and red must go through this one function.
+          # The CI slot host has no pytest installed (canary run 43685935055),
+          # so baseline and red must share runner selection instead of invoking
+          # python3 -m pytest directly on the host.
           replay_pytest() {
             local junitxml="$1"
             if [ -f pyproject.toml ] && command -v uv >/dev/null 2>&1; then

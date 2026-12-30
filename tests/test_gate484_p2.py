@@ -277,7 +277,7 @@ def test_ledger_does_not_turn_unavailable_into_size_block(caller, preflight, wor
         bundle, dest = file.parent / "bundle", file.parent / "rehydrated"
         _run("bash", "-c", workflow["Publish v2 review ledger inputs"], cwd=repo, env={
             "PREFLIGHT": str(file), "INSTALL": str(file.parent / "missing-install"),
-            "PREFLIGHT_OUTCOME": "failure", "ENTRY_INSTALL_RESULT_OUTCOME": "skipped", "INSTALL_OUTCOME": "skipped",
+            "PREFLIGHT_OUTCOME": "failure", "ENTRY_INSTALL_RESULT_OUTCOME": "skipped",
             "GITHUB_OUTPUT": str(bundle),
         })
         header, payload, footer = bundle.read_bytes().splitlines()

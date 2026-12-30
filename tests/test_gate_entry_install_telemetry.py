@@ -29,7 +29,6 @@ def test_entry_mode_telemetry_brackets_quality_and_uses_ledger_upload_path():
     quality = steps[quality_index]
     source_checkout = next(step for step in steps if step.get("name") == "Checkout gate actions at this workflow's own commit")
     finish = steps[finish_index]
-    legacy = next(step for step in steps if step.get("id") == "install")
     publish = steps[publish_index]
 
     assert start["if"] == ENTRY
@@ -44,15 +43,13 @@ def test_entry_mode_telemetry_brackets_quality_and_uses_ledger_upload_path():
     assert 'python3 "${RUNNER_TEMP}/install_result_telemetry.py" finish "$status"' in finish["run"]
     assert "GATE-INSTALL-RESULT-DEGRADED" in start["run"]
     assert "GATE-INSTALL-RESULT-DEGRADED" in finish["run"]
-    assert legacy["if"] == "${{ steps.quality-entry.outputs.mode == 'legacy' }}"
-    assert "install_result_telemetry.py" in legacy["run"]
-    assert legacy["env"]["INSTALL_RESULT_PATH"] == start["env"]["INSTALL_RESULT_PATH"]
-    assert publish["env"]["INSTALL"] == "${{ runner.temp }}/install-result.json"
+    assert publish["env"]["INSTALL"] == finish["env"]["INSTALL_RESULT_PATH"]
+    assert publish["env"]["ENTRY_INSTALL_RESULT_OUTCOME"] == "${{ steps.entry-install-result-finish.outcome }}"
     assert "scripts/install_result_telemetry.py" in source_checkout["env"]["GATE_CHECKOUT_SPARSE"]
     assert 'cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py"' in source_checkout["run"]
 
 
-def test_telemetry_producer_writes_legacy_schema_bytes_for_entry_fixture(tmp_path):
+def test_telemetry_producer_writes_install_result_bytes_for_entry_fixture(tmp_path):
     cache = tmp_path / "uv-cache"
     cache.mkdir()
     (cache / "existing.bin").write_bytes(b"old")

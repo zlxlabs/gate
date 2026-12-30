@@ -70,18 +70,7 @@ def _install_helper(tmp_path: Path) -> None:
     assert (tmp_path / "gate_record_termination.sh").is_file()
 
 
-def _run_tests(tmp_path: Path, cwd: Path, env_extra=None):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    _install_helper(tmp_path)
-    output = tmp_path / "github-output"
-    env = {"GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp_path)}
-    if env_extra:
-        env.update(env_extra)
-    completed = _run_step_as_actions("run-tests", tmp_path, cwd=cwd, env_extra=env)
-    return completed, _output_map(output) if output.exists() else {}
-
-
-def _run_entry(tmp_path: Path, cwd: Path, env_extra=None):
+def _run_entry(tmp_path: Path, cwd: Path):
     tmp_path.mkdir(parents=True, exist_ok=True)
     _install_helper(tmp_path)
     output = tmp_path / "github-output"
@@ -92,18 +81,13 @@ def _run_entry(tmp_path: Path, cwd: Path, env_extra=None):
         "RUNNER_TEMP": str(tmp_path),
         "GATE_ARTIFACT_DIR": str(artifact),
     }
-    if env_extra:
-        env.update(env_extra)
     completed = _run_step_as_actions("run-quality", tmp_path, cwd=cwd, env_extra=env)
     return completed, _output_map(output) if output.exists() else {}
 
 
-def _run_record(tmp_path: Path, *, tests_outcome="success", tests_out=None,
-                quality_outcome="success", quality_out=None,
-                lint_outcome="success", install_outcome="success",
-                lint_retention_outcome="success"):
+def _run_record(tmp_path: Path, *, quality_outcome="success", quality_out=None,
+                entry_outcome="success", lint_retention_outcome="success"):
     tmp_path.mkdir(parents=True, exist_ok=True)
-    tests_out = tests_out or {}
     quality_out = quality_out or {}
     output = tmp_path / "github-output"
     completed = _run_step_as_actions(
@@ -115,13 +99,8 @@ def _run_record(tmp_path: Path, *, tests_outcome="success", tests_out=None,
             "RUN_QUALITY_TERMINATION": quality_out.get("termination", ""),
             "RUN_QUALITY_SIGNAL": quality_out.get("signal", ""),
             "RUN_QUALITY_EXIT_CODE": quality_out.get("exit_code", ""),
-            "LINT_FORMAT_OUTCOME": lint_outcome,
+            "QUALITY_ENTRY_OUTCOME": entry_outcome,
             "RETENTION_LINT_OUTCOME": lint_retention_outcome,
-            "INSTALL_OUTCOME": install_outcome,
-            "RUN_TESTS_OUTCOME": tests_outcome,
-            "RUN_TESTS_TERMINATION": tests_out.get("termination", ""),
-            "RUN_TESTS_SIGNAL": tests_out.get("signal", ""),
-            "RUN_TESTS_EXIT_CODE": tests_out.get("exit_code", ""),
         },
     )
     assert completed.returncode == 0, completed.stderr
@@ -172,16 +151,14 @@ def _aggregate(tmp_path: Path, caller_checks: str, caller_signal: str):
 
 # ── static guard: the gate#361 outage must not be reproducible ───────────
 
-@pytest.mark.parametrize("step_id", ["run-quality", "run-tests"])
-def test_test_steps_use_default_actions_shell(step_id):
+def test_quality_step_uses_default_actions_shell():
     # gate#361 set `shell: "bash --noprofile --norc -c '...'"` on run-quality;
     # Actions splits `shell:` on whitespace without honouring quotes, so the
     # command never parsed and the job failed with exit 2 before starting.
     # Only the default shell (no key) or the bare `bash` value may appear.
-    shell = _step(step_id).get("shell")
+    shell = _step("run-quality").get("shell")
     assert shell in (None, "bash"), (
-        f"step {step_id!r} must not carry a custom shell: template (gate#361 "
-        f"outage); got {shell!r}"
+        f"run-quality must not carry a custom shell: template (gate#361 outage); got {shell!r}"
     )
 
 
@@ -189,18 +166,17 @@ def test_workflow_wires_signal_terminated_outputs():
     raw = _load()
     text = WORKFLOW.read_text()
     helper = _step("install-termination-helper")
-    tests, record, quality = _step("run-tests"), _step("caller-checks-outcome"), _step("run-quality")
+    record, quality = _step("caller-checks-outcome"), _step("run-quality")
     assert text.count("SIGNAL_PREDICATE") == 1
     assert "SIGNAL_PREDICATE" in helper["run"] and "CI-SLOT-MEM:" in helper["run"]
     assert "Nested make" in helper["run"]
-    assert "gate_run_and_record run_tests" in tests["run"]
-    assert "SIGNAL_PREDICATE" not in tests["run"]
+    assert "SIGNAL_PREDICATE" not in quality["run"]
     assert '. "${RUNNER_TEMP}/gate_record_termination.sh"' in quality["run"]
     assert "gate_run_and_record ./scripts/gate-quality" in quality["run"]
-    assert record["env"]["RUN_TESTS_TERMINATION"] == "${{ steps.run-tests.outputs.termination }}"
     assert record["env"]["RUN_QUALITY_TERMINATION"] == "${{ steps.run-quality.outputs.termination }}"
+    assert record["env"]["RUN_QUALITY_SIGNAL"] == "${{ steps.run-quality.outputs.signal }}"
+    assert record["env"]["RUN_QUALITY_EXIT_CODE"] == "${{ steps.run-quality.outputs.exit_code }}"
     assert "caller_checks=signal_terminated" in record["run"]
-    assert "other_failed" in record["run"]
     step = next(s for s in raw["jobs"]["gate"]["steps"] if s.get("id") == "aggregate-required-verdict")
     assert '--caller-signal "$QUALITY_CALLER_SIGNAL"' in step["run"]
     assert step["env"]["QUALITY_CALLER_SIGNAL"] == "${{ needs.quality.outputs.caller_signal }}"
@@ -211,16 +187,11 @@ def test_workflow_wires_signal_terminated_outputs():
 
 # ── producer: the helper runs the real run: blocks under `bash -e` ────────
 
-@pytest.mark.parametrize("mode,runner_fn", [
-    ("legacy", _run_tests),
-    ("entry", _run_entry),
-])
-def test_sigterm_producer_writes_signal_terminated(tmp_path, mode, runner_fn):
+def test_sigterm_producer_writes_signal_terminated(tmp_path):
     cwd = tmp_path / "src"
-    if mode == "entry":
-        _write_entry(cwd)  # exec make test
+    _write_entry(cwd)
     _makefile(cwd, _SIGTERM_MAKE_RECIPE)
-    completed, outputs = runner_fn(tmp_path / "out", cwd)
+    completed, outputs = _run_entry(tmp_path / "out", cwd)
     assert completed.returncode != 0
     assert "Error 143" in completed.stdout + completed.stderr
     assert outputs["termination"] == "signal_terminated"
@@ -229,59 +200,44 @@ def test_sigterm_producer_writes_signal_terminated(tmp_path, mode, runner_fn):
 
 def test_direct_sigterm_producer_writes_signal_terminated(tmp_path):
     cwd = tmp_path / "src"
-    cwd.mkdir()
-    (cwd / "pyproject.toml").write_text("[project]\nname = \"sigterm-fixture\"\nversion = \"0\"\n")
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    pytest_bin = fake_bin / "pytest"
-    pytest_bin.write_text("#!/bin/sh\nkill -TERM $$\n")
-    pytest_bin.chmod(pytest_bin.stat().st_mode | stat.S_IEXEC)
-    completed, outputs = _run_tests(tmp_path / "out", cwd, {"PATH": f"{fake_bin}:/usr/bin:/bin"})
+    _write_entry(cwd, "kill -TERM $$")
+    completed, outputs = _run_entry(tmp_path / "out", cwd)
     assert completed.returncode == 143
-    assert outputs["termination"] == "signal_terminated"
-    assert outputs["signal"] == "15"
+    assert outputs == {"termination": "signal_terminated", "signal": "15", "exit_code": "143"}
 
 
-@pytest.mark.parametrize("mode,runner_fn", [
-    ("legacy", _run_tests),
-    ("entry", _run_entry),
-])
-def test_exit_1_producer_stays_failed(tmp_path, mode, runner_fn):
+def test_exit_1_producer_stays_failed(tmp_path):
     cwd = tmp_path / "src"
-    if mode == "entry":
-        _write_entry(cwd, "exit 1")
-    else:
-        _makefile(cwd, "sh -c 'exit 1'")
-    completed, outputs = runner_fn(tmp_path / "out", cwd)
-    assert completed.returncode != 0
-    assert outputs["termination"] == "failed" and outputs["signal"] == "0"
+    _write_entry(cwd, "exit 1")
+    completed, outputs = _run_entry(tmp_path / "out", cwd)
+    assert completed.returncode == 1
+    assert outputs == {"termination": "failed", "signal": "0", "exit_code": "1"}
 
 
-@pytest.mark.parametrize("mode,runner_fn", [
-    ("legacy", _run_tests),
-    ("entry", _run_entry),
-])
-def test_passing_producer_writes_passed(tmp_path, mode, runner_fn):
+@pytest.mark.parametrize("use_make", [False, True])
+def test_passing_producer_writes_passed(tmp_path, use_make):
     cwd = tmp_path / "src"
-    if mode == "entry":
-        _write_entry(cwd, "exit 0")
-    else:
+    if use_make:
+        _write_entry(cwd)
         _makefile(cwd, "true")
-    completed, outputs = runner_fn(tmp_path / "out", cwd)
+    else:
+        _write_entry(cwd, "exit 0")
+    completed, outputs = _run_entry(tmp_path / "out", cwd)
     assert completed.returncode == 0
-    assert outputs["termination"] == "passed" and outputs["signal"] == "0"
+    assert outputs == {"termination": "passed", "signal": "0", "exit_code": "0"}
 
 
 # ── record step: priority and counter-examples ────────────────────────────
 
 def test_make_error_1_stays_failed(tmp_path):
     cwd = tmp_path / "src"
+    _write_entry(cwd)
     _makefile(cwd, "sh -c 'exit 1'")
-    completed, outputs = _run_tests(tmp_path / "out", cwd)
+    completed, outputs = _run_entry(tmp_path / "out", cwd)
     assert completed.returncode != 0
     assert "Error 1" in completed.stdout + completed.stderr
     assert outputs["termination"] == "failed" and outputs["signal"] == "0"
-    record = _run_record(tmp_path / "record", tests_outcome="failure", tests_out=outputs)
+    record = _run_record(tmp_path / "record", quality_outcome="failure", quality_out=outputs)
     assert record["caller_checks"] == "failed"
     agg, summary, terminal = _aggregate(tmp_path / "agg", record["caller_checks"], "")
     assert agg.returncode == 1
@@ -289,13 +245,15 @@ def test_make_error_1_stays_failed(tmp_path):
     assert "quality_failure" in summary
 
 
-def test_lint_failure_outranks_test_signal(tmp_path):
-    cwd = tmp_path / "src"
-    _makefile(cwd, _SIGTERM_MAKE_RECIPE)
-    completed, outputs = _run_tests(tmp_path / "out", cwd)
-    assert outputs["termination"] == "signal_terminated"
+def test_missing_entry_is_a_caller_failure_not_infrastructure(tmp_path):
+    detect = _run_step_as_actions(
+        "quality-entry", tmp_path, cwd=tmp_path,
+        env_extra={"GITHUB_OUTPUT": str(tmp_path / "detect-output"), "GATE_ARTIFACT_DIR": str(tmp_path / "artifacts")},
+    )
+    assert detect.returncode == 1, detect.stdout + detect.stderr
+    assert _step("caller-checks-outcome")["env"]["QUALITY_ENTRY_OUTCOME"] == "${{ steps.quality-entry.outcome }}"
     record = _run_record(
-        tmp_path / "record", tests_outcome="failure", tests_out=outputs, lint_outcome="failure",
+        tmp_path / "record", entry_outcome="failure", quality_outcome="skipped", lint_retention_outcome="skipped",
     )
     assert record["caller_checks"] == "failed"
     agg, summary, terminal = _aggregate(tmp_path / "agg", record["caller_checks"], "")
@@ -310,7 +268,7 @@ def test_entry_failure_without_signal_stays_failed(tmp_path):
     completed, outputs = _run_entry(tmp_path / "entry", cwd)
     assert outputs["termination"] == "failed"
     record = _run_record(
-        tmp_path / "record", quality_outcome="failure", quality_out=outputs, tests_outcome="skipped",
+        tmp_path / "record", quality_outcome="failure", quality_out=outputs,
     )
     assert record["caller_checks"] == "failed"
 
@@ -336,8 +294,7 @@ def test_retention_lint_step_is_wired_into_caller_checks():
     assert step["with"]["scan-root"] == "${{ github.workspace }}"
     record = _step("caller-checks-outcome")
     assert record["env"]["RETENTION_LINT_OUTCOME"] == "${{ steps.artifact-retention-lint.outcome }}"
-    # The outcome must join BOTH the failed loop and the other_failed loop.
-    assert record["run"].count("$RETENTION_LINT_OUTCOME") == 2
+    assert "$RETENTION_LINT_OUTCOME" in record["run"]
 
 
 def test_retention_lint_failure_forces_caller_checks_failed(tmp_path):
@@ -347,11 +304,13 @@ def test_retention_lint_failure_forces_caller_checks_failed(tmp_path):
 
 def test_retention_lint_failure_outranks_test_signal(tmp_path):
     cwd = tmp_path / "src"
+    _write_entry(cwd)
     _makefile(cwd, _SIGTERM_MAKE_RECIPE)
-    completed, outputs = _run_tests(tmp_path / "out", cwd)
+    completed, outputs = _run_entry(tmp_path / "out", cwd)
+    assert completed.returncode != 0
     assert outputs["termination"] == "signal_terminated"
     record = _run_record(
-        tmp_path / "record", tests_outcome="failure", tests_out=outputs,
+        tmp_path / "record", quality_outcome="failure", quality_out=outputs,
         lint_retention_outcome="failure",
     )
     # A retention violation is other_failed: caller_checks must stay failed,
@@ -369,7 +328,7 @@ def test_retention_lint_step_uses_continue_on_error():
         "step; the author would never see their test results in the same run"
     )
     record = _step("caller-checks-outcome")
-    assert record["run"].count("$RETENTION_LINT_OUTCOME") == 2
+    assert "$RETENTION_LINT_OUTCOME" in record["run"]
 
 
 def test_caller_checks_enforcement_is_the_last_quality_step():
@@ -379,8 +338,7 @@ def test_caller_checks_enforcement_is_the_last_quality_step():
     assert steps[-2]["name"] == "Warn on quality reuse receipt upload failure"
     assert steps[-1] == enforce
     ids = [step.get("id") for step in steps]
-    for test_step in ("run-quality", "run-tests"):
-        assert ids.index("artifact-retention-lint") < ids.index(test_step) < ids.index("caller-checks-outcome")
+    assert ids.index("artifact-retention-lint") < ids.index("run-quality") < ids.index("caller-checks-outcome")
     assert enforce["if"] == "${{ !cancelled() && steps.caller-checks-outcome.outputs.caller_checks == 'failed' }}"
     assert enforce.get("continue-on-error", False) is False
     assert quality.get("continue-on-error", False) is False
@@ -388,6 +346,7 @@ def test_caller_checks_enforcement_is_the_last_quality_step():
 
 def test_retention_lint_failure_blocks_quality_after_passing_tests(tmp_path):
     cwd = tmp_path / "src"
+    _write_entry(cwd)
     _makefile(cwd, "true")
     workflows = cwd / ".github/workflows"
     workflows.mkdir(parents=True)
@@ -402,10 +361,10 @@ def test_retention_lint_failure_blocks_quality_after_passing_tests(tmp_path):
     )
     assert lint.returncode == 1, lint.stderr
     assert "retention-days" in lint.stdout + lint.stderr
-    tests, outputs = _run_tests(tmp_path / "tests", cwd)
+    tests, outputs = _run_entry(tmp_path / "tests", cwd)
     assert tests.returncode == 0 and outputs["termination"] == "passed"
     record = _run_record(
-        tmp_path / "record", quality_outcome="skipped", tests_out=outputs, lint_retention_outcome="failure",
+        tmp_path / "record", quality_out=outputs, lint_retention_outcome="failure",
     )
     assert record["caller_checks"] == "failed"
     enforce = _run_step_as_actions("enforce-caller-checks", tmp_path, cwd)
@@ -420,23 +379,6 @@ def test_retention_lint_failure_blocks_quality_after_passing_tests(tmp_path):
 
 # ── e2e: SIGTERM'd subprocess → GITHUB_OUTPUT bytes → aggregate.py ───────
 
-def test_e2e_sigterm_make_reaches_quality_infra(tmp_path):
-    cwd = tmp_path / "src"
-    _makefile(cwd, _SIGTERM_MAKE_RECIPE)
-    tests_run, tests_out = _run_tests(tmp_path / "tests", cwd)
-    assert tests_run.returncode != 0
-    assert tests_out["termination"] == "signal_terminated" and tests_out["signal"] == "15"
-    record = _run_record(tmp_path / "record", tests_outcome="failure", tests_out=tests_out)
-    assert record["caller_checks"] == "signal_terminated" and record["caller_signal"] == "15"
-    agg, summary, terminal = _aggregate(
-        tmp_path / "agg", record["caller_checks"], record["caller_signal"],
-    )
-    assert agg.returncode == 1
-    assert terminal["gate_result"] == "unavailable"
-    assert (terminal["classification"], terminal["reason_code"]) == ("review_unavailable", "quality_infra")
-    assert "signal 15" in summary and "not a code problem" in summary and "quality_infra" in summary
-
-
 def test_e2e_entry_sigterm_reaches_quality_infra(tmp_path):
     cwd = tmp_path / "src"
     _write_entry(cwd)
@@ -445,9 +387,10 @@ def test_e2e_entry_sigterm_reaches_quality_infra(tmp_path):
     assert entry_run.returncode != 0
     assert entry_out["termination"] == "signal_terminated" and entry_out["signal"] == "15"
     record = _run_record(
-        tmp_path / "record", quality_outcome="failure", quality_out=entry_out, tests_outcome="skipped",
+        tmp_path / "record", quality_outcome="failure", quality_out=entry_out,
     )
     assert record["caller_checks"] == "signal_terminated" and record["caller_signal"] == "15"
+    assert record["caller_exit_code"] == entry_out["exit_code"] == str(entry_run.returncode)
     agg, summary, terminal = _aggregate(
         tmp_path / "agg", record["caller_checks"], record["caller_signal"],
     )

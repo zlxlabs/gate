@@ -2,7 +2,6 @@
 from test_gate_v2_contract import (
     AGGREGATOR_SCRIPT,
     CALLER_CHECKS_BUSINESS_STEPS,
-    CALLER_CHECKS_PREFLIGHT_STEP,
     CALLER_TEMPLATE,
     CHECKOUT_ACTION,
     CHECKOUT_HELPER_RUN,
@@ -31,7 +30,6 @@ from test_gate_v2_contract import (
     re,
     retry,
     run_preflight_with_compare_stub,
-    shlex,
     subprocess,
     sys,
     yaml,
@@ -74,15 +72,7 @@ def test_quality_removes_gate_sources_before_any_caller_check():
     )
     cleanup = next(s for s in steps if s.get("name") == "Remove gate action source before caller checks")
     cleanup_index = names.index(cleanup["name"])
-    first_caller_check = min(
-        names.index(name)
-        for name in (
-            "Run scripts/gate-quality",
-            "Lint / format",
-            "Install dependencies",
-            "Tests",
-        )
-    )
+    first_caller_check = names.index("Run scripts/gate-quality")
 
     assert names.index(stale_cleanup["name"]) < names.index(source_checkout["name"])
     assert names.index(source_checkout["name"]) < cleanup_index < first_caller_check
@@ -100,25 +90,19 @@ def test_quality_removes_gate_sources_before_any_caller_check():
     assert "_gate-ledger-consumer-src" not in stale_cleanup["run"]
     assert 'if [ -e "$GITHUB_WORKSPACE/$path" ]; then' in stale_cleanup["run"]
 
-    for name in (
-        "Run scripts/gate-quality",
-        "Lint / format",
-        "Install dependencies",
-        "Tests",
-    ):
-        assert cleanup_index < names.index(name), f"gate source cleanup must precede {name}"
-def test_install_dependencies_and_tests_run_for_every_tier_in_legacy_mode():
-    raw, _ = _load_workflow()
-    steps = _quality_steps(raw)
-    install = next(step for step in steps if step.get("name") == "Install dependencies")
-    tests = next(step for step in steps if step.get("name") == "Tests")
-    install_if = str(install.get("if", ""))
-    tests_if = str(tests.get("if", ""))
 
-    assert "inputs.tier" not in install_if
-    assert "inputs.tier" not in tests_if
-    assert install_if == tests_if
-    assert f"{QUALITY_ENTRY_MODE} == 'legacy'" in install_if
+def test_quality_has_no_auto_detection_branch():
+    text = (REPO_ROOT / ".github/workflows/gate-v2.yml").read_text(encoding="utf-8")
+    assert not re.search(r"\blegacy_\w+\.py\b|\bmode\s*={1,2}\s*['\"]?legacy\b", text)
+    raw, _ = _load_workflow()
+    retired_steps = {
+        "Lint / format", "Install dependencies", "Tests", "Restore uv download cache",
+        "Point package manager caches at the VM201 local cache volume (self, personal canary)",
+        "Prune uv cache before persistence", "Upload gate-quality junit (legacy)",
+        "Warn on junit upload failure (legacy)",
+    }
+    assert retired_steps.isdisjoint(step.get("name") for step in _quality_steps(raw))
+
 def test_v2_aggregator_jobs_do_not_execute_caller_quality_code():
     raw, _ = _load_workflow()
     caller_markers = (
@@ -149,7 +133,7 @@ def test_quality_action_sparse_checkout_excludes_tests_tree():
     sparse_paths = _sparse_env_paths(checkout)
     assert ".github/actions" in sparse_paths
     assert "scripts/scrub_outbound.py" in sparse_paths
-    allowed_scripts = (*SHARED_ACTION_MODULES, "scripts/quality_reuse.py", "scripts/legacy_python_pytest.py")
+    allowed_scripts = (*SHARED_ACTION_MODULES, "scripts/quality_reuse.py")
     assert not any(
         path == "scripts" or path.startswith("scripts/") and path not in allowed_scripts
         for path in sparse_paths
@@ -376,21 +360,52 @@ def test_quality_result_render_step_order_and_fail_open_contract():
     assert render["env"]["GATE_ARTIFACT_DIR"] == "${{ runner.temp }}/gate-quality"
     assert "_gate-action-src" not in render["run"]
     assert "_gate-aggregator-src" not in render["run"]
-def test_quality_entry_contract_covers_missing_non_executable_and_executable_states():
+@pytest.mark.parametrize("state", ["missing", "non_executable", "directory", "executable"])
+def test_detect_quality_entry_uses_actual_file_and_publishes_only_on_success(tmp_path, state):
     raw, _ = _load_workflow()
-    steps = raw["jobs"]["quality"]["steps"]
-    detect = next(step for step in steps if step.get("name") == "Detect repository quality entry")
-    run = detect["run"]
-    assert detect["id"] == "quality-entry"
-    assert f"[ -e {QUALITY_ENTRY_PATH} ]" in run
-    assert "DEPRECATION: scripts/gate-quality is missing" in run
-    assert 'echo "mode=legacy" >> "$GITHUB_OUTPUT"' in run
-    assert "[ ! -x scripts/gate-quality ]" in run
-    assert "scripts/gate-quality exists but is not executable" in run
-    assert "exit 1" in run
+    detect = next(step for step in _quality_steps(raw) if step.get("id") == "quality-entry")
+    assert detect["name"] == "Detect repository quality entry"
+    assert not detect.get("continue-on-error", False)
+    entry = tmp_path / QUALITY_ENTRY_PATH
+    entry.parent.mkdir()
+    (tmp_path / "Makefile").write_text("test:\n\ttrue\n")
+    if state == "directory":
+        entry.mkdir()
+    elif state != "missing":
+        entry.write_text("#!/bin/sh\nexit 99\n")
+        entry.chmod(0o755 if state == "executable" else 0o644)
+    output = tmp_path / "github-output"
+    output.touch()
+    artifacts = tmp_path / "quality-artifacts"
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", detect["run"]],
+        cwd=tmp_path, env={**os.environ, "GITHUB_OUTPUT": str(output), "GATE_ARTIFACT_DIR": str(artifacts)},
+        capture_output=True, text=True,
+    )
+    if state == "executable":
+        assert result.returncode == 0, result.stderr
+        assert output.read_bytes() == b"mode=entry\n"
+        assert artifacts.is_dir()
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert output.read_bytes() == b""
+        assert not artifacts.exists()
+        if state == "missing":
+            assert result.stdout.splitlines() == [
+                "::error::GATE-MISSING-QUALITY-ENTRY: scripts/gate-quality is required "
+                "(legacy quality auto-detection has been retired)"
+            ]
+        else:
+            assert "::error::GATE-INVALID-QUALITY-ENTRY: scripts/gate-quality must be an executable file" in result.stdout
 
+
+def test_quality_entry_is_invoked_once_after_detection():
+    raw, _ = _load_workflow()
+    steps = _quality_steps(raw)
+    detect = next(step for step in steps if step.get("id") == "quality-entry")
     entry = next(step for step in steps if step.get("name") == "Run scripts/gate-quality")
-    assert entry["if"] == "${{ steps.quality-entry.outputs.mode == 'entry' }}"
+    assert steps.index(detect) < steps.index(entry)
+    assert entry["if"] == f"${{{{ {QUALITY_ENTRY_MODE} == 'entry' }}}}"
     assert entry["working-directory"] == "${{ github.workspace }}"
     # gate-hub#1696 redo: the bare run text became a helper-wrapped call
     # (no custom shell:) — the entry itself must still be invoked exactly once.
@@ -404,12 +419,7 @@ def test_quality_entry_contract_covers_missing_non_executable_and_executable_sta
     assert "PR size preflight" not in names
     assert "preflight" in raw["jobs"]["quality"]["needs"]
 
-    legacy_steps = [step for step in steps if step.get("name") in {
-        "Lint / format", "Install dependencies", "Tests",
-    }]
-    assert legacy_steps
-    for step in legacy_steps:
-        assert f"{QUALITY_ENTRY_MODE} == 'legacy'" in str(step.get("if", ""))
+
 def test_caller_declares_ready_for_review_and_converted_to_draft():
     _, trigger = _load_caller()
     types = trigger["pull_request"]["types"]
@@ -455,12 +465,11 @@ def test_diff_coverage_advisory_runs_after_caller_tests_with_continue_on_error()
     raw, _ = _load_workflow()
     steps = raw["jobs"]["quality"]["steps"]
     names = [step.get("name") for step in steps]
-    tests_index = names.index("Tests")
+    tests_index = names.index("Run scripts/gate-quality")
     checkout_index = names.index("Checkout gate actions for diff-coverage advisory")
     advisory_index = names.index("Diff coverage advisory")
-    prune_index = names.index("Prune uv cache before persistence")
 
-    assert tests_index < checkout_index < advisory_index < prune_index
+    assert tests_index < checkout_index < advisory_index
 
     checkout = steps[checkout_index]
     assert checkout["if"] == "always()"
@@ -568,9 +577,8 @@ def test_caller_checks_maps_action_payload_to_aggregator_state(tmp_path, outcome
         "GITHUB_OUTPUT": str(output),
         "PREFLIGHT_OUTCOME": outcome,
         "PREFLIGHT_STATUS": status,
-        "RUN_QUALITY_OUTCOME": "success",
-        "LINT_FORMAT_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success", "INSTALL_OUTCOME": "success",
-        "RUN_TESTS_OUTCOME": "success",
+        "RUN_QUALITY_OUTCOME": "success", "RUN_QUALITY_TERMINATION": "passed",
+        "QUALITY_ENTRY_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success",
     })
     subprocess.run(["bash", "-c", record["run"]], env=env, check=True)
     lines = dict(line.split("=", 1) for line in output.read_text().splitlines())
@@ -611,8 +619,8 @@ def test_real_preflight_payload_reaches_workflow_and_aggregator_cli(
     workflow_env.update({
         "GITHUB_OUTPUT": str(workflow_output), "PREFLIGHT_OUTCOME": "failure",
         "PREFLIGHT_STATUS": producer_lines["preflight-result"], "RUN_QUALITY_OUTCOME": "success",
-        "LINT_FORMAT_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success", "INSTALL_OUTCOME": "success",
-        "RUN_TESTS_OUTCOME": "success",
+        "RUN_QUALITY_TERMINATION": "passed",
+        "QUALITY_ENTRY_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success",
     })
     subprocess.run(["bash", "-c", record["run"]], env=workflow_env, check=True)
     workflow_lines = dict(line.split("=", 1) for line in workflow_output.read_text().splitlines())
@@ -668,9 +676,8 @@ def test_quality_publish_and_ledger_consume_roundtrip_fixture_bytes(tmp_path):
     quality = raw["jobs"]["quality"]
     publish = next(s for s in quality["steps"] if s.get("name") == "Publish v2 review ledger inputs")
     download = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Download v2 review ledger inputs")
-    install_step = next(s for s in quality["steps"] if s.get("id") == "install")
-    assert 'telemetry finish "$status"' in install_step["run"]
-    printf = "printf '{\"ecosystem\":\"%s\",\"status\":\"%s\",\"duration_s\":%s,\"cache_hit\":%s,\"cache_scope\":%s,\"runner_name\":\"%s\",\"cache_new_bytes\":%s}\\n'"
+    start, finish = (next(s for s in quality["steps"] if s.get("id") == step_id)
+                     for step_id in ("entry-install-result-start", "entry-install-result-finish"))
 
     repo, base, head = _repo(tmp_path, 1)
     (repo / "资料").mkdir()
@@ -698,14 +705,25 @@ def test_quality_publish_and_ledger_consume_roundtrip_fixture_bytes(tmp_path):
     assert {(item["path"], item["rule"]) for item in snap["excluded_files"]} == excluded
 
     live_install = tmp_path / "live-install.json"
-    subprocess.run(
-        ["bash", "-c", f'ecosystem=uv; status=ok; start=0; end=1; cache_hit=true; cache_scope=uv-per-slot; cache_scope_json="\\"uv-per-slot\\""; RUNNER_NAME=gatehub-a1b2c3d4e5f6-slot-3; cache_new_bytes=0; {printf} '
-         '"$ecosystem" "$status" "$((end - start))" "$cache_hit" "$cache_scope_json" "$RUNNER_NAME" "$cache_new_bytes" | tee "$INSTALL_RESULT_PATH"'],
-        env={**os.environ, "INSTALL_RESULT_PATH": str(live_install)},
-        check=True,
+    (repo / "uv.lock").touch()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (tmp_path / "install_result_telemetry.py").write_bytes(
+        (REPO_ROOT / "scripts/install_result_telemetry.py").read_bytes()
     )
+    telemetry_env = {
+        **os.environ, "RUNNER_TEMP": str(tmp_path), "INSTALL_RESULT_PATH": str(live_install),
+        "GATE_INSTALL_TELEMETRY_STATE": str(tmp_path / "telemetry-state.json"),
+        "GATE_RUNNER_LANE": "self", "UV_CACHE_DIR": str(cache), "QUALITY_OUTCOME": "success",
+        "RUNNER_NAME": "gatehub-a1b2c3d4e5f6-slot-3",
+    }
+    for step in (start, finish):
+        subprocess.run(["bash", "-e", "-c", step["run"]], cwd=repo, env=telemetry_env, check=True)
     install = live_install.read_text(encoding="utf-8")
-    assert install == (LEDGER_INPUT_FIXTURE / "install-result.json").read_text(encoding="utf-8")
+    install_payload = json.loads(install)
+    assert isinstance(install_payload["duration_s"], int) and install_payload["duration_s"] >= 0
+    expected_install = json.loads((LEDGER_INPUT_FIXTURE / "install-result.json").read_text(encoding="utf-8"))
+    assert {**install_payload, "duration_s": expected_install["duration_s"]} == expected_install
 
     src = tmp_path / "producer"
     src.mkdir()

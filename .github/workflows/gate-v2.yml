@@ -25,10 +25,7 @@
 #              agent-config#2283). Skip when
 #              every changed path is in {retro/acceptance-log.jsonl} ∪ the
 #              caller-declared review_exempt_paths input.
-#   quality  — lint / tests / PR-size preflight.
-#              Everything from legacy gate.yml's single job EXCEPT the model
-#              review itself. Runs on the same self-hosted/hosted pool legacy
-#              uses, with the same fork-PR → hosted-fallback guard.
+#   quality  — runs the repository's scripts/gate-quality on the selected runner.
 #   primary  — runs `review-primary` (gate-hub, already merged) when the PR is
 #              non-draft, same-repo (not a fork), `runner: self`, and
 #              classify_pr_paths did not output false. Skips the WHOLE job
@@ -94,8 +91,7 @@ on:
       # scripts/gate-quality entry, the quality job prepares the mise tool
       # manager (jdx/mise-action@v3, install: false — the mise binary only).
       # The business entry still owns mise trust, tool installs and every
-      # project dependency; legacy auto-detection never touches mise. Callers
-      # that omit this input keep today's behavior exactly.
+      # project dependency.
       quality_prepare_mise: { type: boolean, default: false }
       # gate-hub#1724 (canary receipt targeting): optional extra runner labels
       # split BY RUNNER CLASS. When non-empty, `extra_runner_label_ci`
@@ -914,10 +910,7 @@ jobs:
           printf 'PREFLIGHT result=%s reason=%s\n' "$result" "$reason"
 
   # ── quality ──────────────────────────────────────────────────────────────
-  # Every legacy gate.yml step EXCEPT the model review chain (see "primary"
-  # below). Its ledger inputs are uploaded at the end of this job so the
-  # separate gate job can combine them with the primary audit without relying
-  # on job-local runner.temp state.
+  # Publish ledger inputs before this runner's temporary files disappear.
   quality:
     # Runs in parallel with primary after preflight succeeds (except
     # converted_to_draft and verified ready_for_review reuse).
@@ -996,23 +989,21 @@ jobs:
         env:
           GATE_ARTIFACT_DIR: ${{ runner.temp }}/gate-quality
         run: |
-          mkdir -p "$GATE_ARTIFACT_DIR"
-          if [ -e scripts/gate-quality ]; then
-            if [ ! -x scripts/gate-quality ]; then
-              echo "::error::scripts/gate-quality exists but is not executable"
-              exit 1
-            fi
-            echo "mode=entry" >> "$GITHUB_OUTPUT"
-          else
-            echo "::warning::DEPRECATION: scripts/gate-quality is missing; using legacy quality auto-detection"
-            echo "mode=legacy" >> "$GITHUB_OUTPUT"
+          if [ ! -e scripts/gate-quality ]; then
+            echo "::error::GATE-MISSING-QUALITY-ENTRY: scripts/gate-quality is required (legacy quality auto-detection has been retired)"
+            exit 1
           fi
+          if [ ! -f scripts/gate-quality ] || [ ! -x scripts/gate-quality ]; then
+            echo "::error::GATE-INVALID-QUALITY-ENTRY: scripts/gate-quality must be an executable file"
+            exit 1
+          fi
+          mkdir -p "$GATE_ARTIFACT_DIR"
+          echo "mode=entry" >> "$GITHUB_OUTPUT"
 
       - name: Install test-termination helper
         id: install-termination-helper
         run: |
           cat > "${RUNNER_TEMP}/gate_record_termination.sh" <<'EOF'
-          # Shared by legacy Tests and entry run-quality (gate-hub#1696).
           # Phase 2 may emit `CI-SLOT-MEM: ... oom_kill=N`; this card does not parse it.
           # Nested make: the outer process prints `Error 2`, so tail -n 1 misses an
           # inner `Error 143` and we fall back to failed (pre-#1696 fail-closed).
@@ -1085,7 +1076,6 @@ jobs:
             scripts/gate_source.py
             scripts/scrub_outbound.py
             scripts/install_result_telemetry.py
-            scripts/legacy_python_pytest.py
             scripts/quality_reuse.py
           GATE_GITHUB_TOKEN: ${{ github.token }}
           QUALITY_ENTRY_MODE: ${{ steps.quality-entry.outputs.mode }}
@@ -1094,7 +1084,6 @@ jobs:
           bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
           python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/install_result_telemetry.py" "$RUNNER_TEMP/install_result_telemetry.py" || echo "::warning::GATE-INSTALL-RESULT-DEGRADED reason=helper-copy-failed"
-          cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/legacy_python_pytest.py" "$RUNNER_TEMP/legacy_python_pytest.py"
           cp "$GITHUB_WORKSPACE/_gate-action-src/scripts/quality_reuse.py" "$RUNNER_TEMP/quality_reuse.py"
           if [ "$QUALITY_ENTRY_MODE" = entry ]; then
             # Preserve only the review-ledger import closure before workspace cleanup.
@@ -1306,139 +1295,6 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: echo "::warning::JUNIT-UPLOAD-FAILED run=$RUN_ID attempt=$RUN_ATTEMPT"
 
-      - name: Lint / format
-        id: lint-format
-        if: ${{ steps.quality-entry.outputs.mode == 'legacy' }}
-        run: |
-          if [ -f Makefile ] && grep -qE '^lint:' Makefile; then make lint
-          else echo "no 'lint' make target — skipping"; fi
-
-      # L1 dependency-download cache — hosted-only path (uv cache mirrors legacy
-      # verbatim; see legacy gate.yml + docs/designs/ci-cache-strategy.md for the
-      # full historical rationale, unchanged here).
-      - name: Restore uv download cache
-        id: uv-cache
-        if: ${{ steps.quality-entry.outputs.mode == 'legacy' && inputs.runner == 'hosted' && hashFiles('uv.lock') != '' }}
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/uv
-          key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('uv.lock') }}
-          restore-keys: |
-            uv-${{ runner.os }}-${{ runner.arch }}-
-
-      # L1 dependency-download cache — self-hosted-only path (VM201 local
-      # volume). Canary ring, personal tier only — same condition and
-      # promotion path as legacy gate.yml (tests/test_gate_contract.py pins
-      # legacy's copy; this v2 copy carries the same restriction forward).
-      - name: Point package manager caches at the VM201 local cache volume (self, personal canary)
-        if: ${{ steps.quality-entry.outputs.mode == 'legacy' && inputs.runner == 'self' && inputs.tier == 'personal' }}
-        run: |
-          cache_root=/opt/gate-hub-cache
-          echo "UV_CACHE_DIR=$cache_root/uv" >> "$GITHUB_ENV"
-          echo "npm_config_cache=$cache_root/npm" >> "$GITHUB_ENV"
-          echo "pnpm_config_store_dir=$cache_root/pnpm" >> "$GITHUB_ENV"
-          echo "GOMODCACHE=$cache_root/go" >> "$GITHUB_ENV"
-
-      # Install dependencies for every tier in legacy mode; keep the step's
-      # existing continue-on-error behavior and report its structured result.
-      # Entry and legacy share scripts/install_result_telemetry.py for cache
-      # measurements and the install-result.json schema.
-      - name: Install dependencies
-        id: install
-        if: ${{ steps.quality-entry.outputs.mode == 'legacy' }}
-        continue-on-error: true
-        env:
-          UV_CACHE_HIT: ${{ steps.uv-cache.outputs.cache-hit }}
-          INSTALL_RESULT_PATH: ${{ runner.temp }}/install-result.json
-          GATE_INSTALL_TELEMETRY_STATE: ${{ runner.temp }}/install-result-telemetry-start.json
-          GATE_RUNNER_LANE: ${{ inputs.runner }}
-        run: |
-          telemetry() {
-            python3 "${RUNNER_TEMP}/install_result_telemetry.py" "$@" || echo "::warning::GATE-INSTALL-RESULT-DEGRADED reason=helper-failed"
-          }
-          telemetry start
-          status="skipped"
-          if [ -f uv.lock ]; then
-            if uv sync --frozen; then status="ok"; else status="failed"; fi
-          elif [ -f package-lock.json ]; then
-            if npm ci; then status="ok"; else status="failed"; fi
-          elif [ -f pnpm-lock.yaml ]; then
-            if pnpm install --frozen-lockfile; then status="ok"; else status="failed"; fi
-          elif [ -f go.sum ]; then
-            echo "go.sum detected but the only registered Go repo runs tests inside an isolated docker container (host module cache unreachable) — skipping host-side predownload, see legacy gate.yml"
-          else
-            echo "no supported lockfile at repo root — skipping predownload"
-          fi
-          telemetry finish "$status"
-          [ "$status" != "failed" ]
-
-      - name: Tests
-        id: run-tests
-        if: ${{ steps.quality-entry.outputs.mode == 'legacy' }}
-        run: |
-          rm -rf "${RUNNER_TEMP:?}/gate-tested-evidence-junit"
-          mkdir -p "${RUNNER_TEMP:?}/gate-tested-evidence-junit"
-          . "${RUNNER_TEMP}/gate_record_termination.sh"
-          run_tests() {
-            if   [ -f Makefile ] && grep -qE '^test:' Makefile; then make test
-            elif [ -f package.json ]; then
-              if ! python3 - <<'PY'
-          import json
-
-          with open("package.json", encoding="utf-8") as package_file:
-              package = json.load(package_file)
-          scripts = package.get("scripts") if isinstance(package, dict) else None
-          test = scripts.get("test") if isinstance(scripts, dict) else None
-          raise SystemExit(0 if isinstance(test, str) and test.strip() else 1)
-          PY
-              then
-                echo "::error::GATE-LEGACY-NO-TEST-SCRIPT: package.json must declare a non-empty scripts.test; or provide scripts/gate-quality"
-                return 1
-              fi
-              npm test
-            elif [ -f pyproject.toml ]; then
-              junitxml="${RUNNER_TEMP:?}/gate-tested-evidence-junit/pytest.xml"
-              if   command -v uv >/dev/null;     then
-                python3 "${RUNNER_TEMP}/legacy_python_pytest.py" --junitxml "$junitxml"
-              elif command -v pytest >/dev/null; then pytest -q --junitxml="$junitxml"
-              else
-                echo "::error::GATE-LEGACY-NO-PYTHON-RUNNER: pyproject.toml requires uv or pytest on PATH; or provide scripts/gate-quality"
-                return 1
-              fi
-            else
-              echo "::error::GATE-LEGACY-NO-TESTS: no supported root test entry; provide scripts/gate-quality or configure legacy tests"
-              return 1
-            fi
-          }
-          gate_run_and_record run_tests
-
-      # Legacy pyproject writes junit XML under runner temp
-      # gate-tested-evidence-junit/. Same artifact name as entry: a run
-      # is either entry or legacy, so the names cannot collide. make test
-      # / npm produce no junit; if-no-files-found: ignore is expected.
-      - name: Upload gate-quality junit (legacy)
-        id: upload-quality-junit-legacy
-        if: ${{ always() && steps.quality-entry.outputs.mode == 'legacy' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: gate-quality-junit-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/gate-tested-evidence-junit/
-          # retention: 14 — 消费方 disposition control 下载 canonical junit；理由 同一次申诉还须解析 Silo d14 层主审审计（gate-v2.yml:1866 --tier d14），短于 14 天会让合法申诉失败
-          retention-days: 14
-          if-no-files-found: ignore
-
-      - name: Warn on junit upload failure (legacy)
-        # always() && guards against GitHub's implicit success(): when
-        # run-tests is already red (tests failed) the warning must still
-        # fire, or exactly the interesting combination (test red + upload
-        # failed) stays silent.
-        if: ${{ always() && steps.upload-quality-junit-legacy.outcome == 'failure' }}
-        env:
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: echo "::warning::JUNIT-UPLOAD-FAILED run=$RUN_ID attempt=$RUN_ATTEMPT"
-
       - name: Emit tested evidence
         id: emit-tested-evidence
         if: always()
@@ -1446,11 +1302,8 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          QUALITY_MODE: ${{ steps.quality-entry.outputs.mode }}
           RUN_QUALITY_OUTCOME: ${{ steps.run-quality.outcome }}
-          RUN_TESTS_OUTCOME: ${{ steps.run-tests.outcome }}
           GATE_ARTIFACT_DIR: ${{ runner.temp }}/gate-quality
-          LEGACY_JUNIT_DIR: ${{ runner.temp }}/gate-tested-evidence-junit
         run: |
           python3 - <<'PY' || echo "::warning::GATE-TESTED-EVIDENCE-EMIT-FAILED"
           import json, os, re, sys, traceback, xml.etree.ElementTree as ET
@@ -1542,36 +1395,26 @@ jobs:
               merge = os.environ.get("GITHUB_SHA", "")
               if not SHA.fullmatch(head) or not SHA.fullmatch(merge):
                   return "invalid_sha"
-              mode = os.environ.get("QUALITY_MODE", "")
-              if mode == "entry":
-                  if os.environ.get("RUN_QUALITY_OUTCOME") != "success":
-                      return "step_not_success"
-                  artifact = os.environ.get("GATE_ARTIFACT_DIR", "")
-                  if not artifact:
-                      return "result_unqualified"
-                  path = Path(artifact) / "gate-quality-result.json"
-                  try:
-                      result = json.loads(path.read_text(encoding="utf-8"))
-                  except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-                      return "result_unqualified"
-                  if not isinstance(result, dict):
-                      return "result_unqualified"
-                  if (
-                      result.get("schema") != "gate-quality-result/v1"
-                      or result.get("stage") != "tests"
-                      or result.get("outcome") != "passed"
-                      or result.get("evidence") != "junit"
-                  ):
-                      return "result_unqualified"
-                  reason = _parse_dir(str(Path(artifact) / "junit"))
-                  evidence_mode = "entry"
-              elif mode == "legacy":
-                  if os.environ.get("RUN_TESTS_OUTCOME") != "success":
-                      return "step_not_success"
-                  reason = _parse_dir(os.environ.get("LEGACY_JUNIT_DIR", ""))
-                  evidence_mode = "pytest"
-              else:
+              if os.environ.get("RUN_QUALITY_OUTCOME") != "success":
                   return "step_not_success"
+              artifact = os.environ.get("GATE_ARTIFACT_DIR", "")
+              if not artifact:
+                  return "result_unqualified"
+              path = Path(artifact) / "gate-quality-result.json"
+              try:
+                  result = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                  return "result_unqualified"
+              if not isinstance(result, dict):
+                  return "result_unqualified"
+              if (
+                  result.get("schema") != "gate-quality-result/v1"
+                  or result.get("stage") != "tests"
+                  or result.get("outcome") != "passed"
+                  or result.get("evidence") != "junit"
+              ):
+                  return "result_unqualified"
+              reason = _parse_dir(str(Path(artifact) / "junit"))
               if reason:
                   return reason
               marker = "GATE-TESTED-" + "EVIDENCE-V1"
@@ -1581,9 +1424,7 @@ jobs:
                   + head
                   + " merge_sha="
                   + merge
-                  + " mode="
-                  + evidence_mode
-                  + "\n"
+                  + " mode=entry\n"
               )
               return None
 
@@ -1629,10 +1470,6 @@ jobs:
           head-sha: ${{ github.event.pull_request.head.sha }}
           token: ${{ github.token }}
 
-      - name: Prune uv cache before persistence
-        if: ${{ steps.quality-entry.outputs.mode == 'legacy' && inputs.runner == 'hosted' && hashFiles('uv.lock') != '' }}
-        run: uv cache prune --ci || true
-
       - name: Publish v2 review ledger inputs
         id: ledger-input-upload
         if: always()
@@ -1643,7 +1480,6 @@ jobs:
           INSTALL: ${{ runner.temp }}/install-result.json
           PREFLIGHT_OUTCOME: ${{ needs.preflight.outputs.preflight_json_b64 != '' && 'success' || 'skipped' }}
           ENTRY_INSTALL_RESULT_OUTCOME: ${{ steps.entry-install-result-finish.outcome }}
-          INSTALL_OUTCOME: ${{ steps.install.outcome }}
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -1652,7 +1488,6 @@ jobs:
           producer_outcomes = (
               os.environ.get("PREFLIGHT_OUTCOME", ""),
               os.environ.get("ENTRY_INSTALL_RESULT_OUTCOME", ""),
-              os.environ.get("INSTALL_OUTCOME", ""),
           )
           bundle = {}
           for key, env_name in (("preflight", "PREFLIGHT"), ("install", "INSTALL")):
@@ -1686,7 +1521,6 @@ jobs:
           LEDGER_INPUT_BUNDLE: ${{ steps.ledger-input-upload.outputs.bundle }}
           PREFLIGHT_OUTCOME: ${{ needs.preflight.outputs.preflight_json_b64 != '' && 'success' || 'skipped' }}
           ENTRY_INSTALL_RESULT_OUTCOME: ${{ steps.entry-install-result-finish.outcome }}
-          INSTALL_OUTCOME: ${{ steps.install.outcome }}
         run: |
           set -euo pipefail
           # Published bundle + successful step = real publish. Step success with
@@ -1694,22 +1528,16 @@ jobs:
           # ledger-input-upload (gate-hub#2498). Everything else stays failure.
           if [ "$LEDGER_INPUT_UPLOAD" = "success" ] && [ -n "$LEDGER_INPUT_BUNDLE" ]; then
             echo "ledger_input_upload=success" >> "$GITHUB_OUTPUT"
-          elif [ "${PREFLIGHT_OUTCOME:-}" = "skipped" ] && [ "${ENTRY_INSTALL_RESULT_OUTCOME:-}" = "skipped" ] && [ "${INSTALL_OUTCOME:-}" = "skipped" ]; then
+          elif [ "${PREFLIGHT_OUTCOME:-}" = "skipped" ] && [ "${ENTRY_INSTALL_RESULT_OUTCOME:-}" = "skipped" ]; then
             echo "ledger_input_upload=upstream_skipped" >> "$GITHUB_OUTPUT"
           else
             echo "ledger_input_upload=failure" >> "$GITHUB_OUTPUT"
             echo "::error::review ledger input publish failed; gate / ledger will report the input missing"
           fi
 
-      # gate#199 根治：业务检查证据记录步。只读各业务步骤的原生 outcome
-      # 与 Tests/run-quality 写出的 termination/signal（不解析日志文本）。
-      # signal_terminated 仅当测试命令是唯一失败的业务步骤；其它步骤
-      # （lint/install 等）只要有 failure，仍记 failed。PR size preflight
-      # 单算一相（仍走 fail）；Diff coverage advisory 不计入业务相。
-      # gate-hub#2419: artifact retention lint is a business step too — its
-      # failure joins both the failed and other_failed loops below so it
-      # propagates as caller_checks=failed and cannot hide behind a
-      # signal_terminated test run.
+      # gate#199: signal termination is infrastructure only when it is the
+      # sole caller check failure. Missing caller configuration and artifact
+      # retention violations are caller failures, not test infrastructure.
       - name: Record caller checks outcome
         id: caller-checks-outcome
         if: always()
@@ -1720,13 +1548,8 @@ jobs:
           RUN_QUALITY_TERMINATION: ${{ steps.run-quality.outputs.termination }}
           RUN_QUALITY_SIGNAL: ${{ steps.run-quality.outputs.signal }}
           RUN_QUALITY_EXIT_CODE: ${{ steps.run-quality.outputs.exit_code }}
-          LINT_FORMAT_OUTCOME: ${{ steps.lint-format.outcome }}
+          QUALITY_ENTRY_OUTCOME: ${{ steps.quality-entry.outcome }}
           RETENTION_LINT_OUTCOME: ${{ steps.artifact-retention-lint.outcome }}
-          INSTALL_OUTCOME: ${{ steps.install.outcome }}
-          RUN_TESTS_OUTCOME: ${{ steps.run-tests.outcome }}
-          RUN_TESTS_TERMINATION: ${{ steps.run-tests.outputs.termination }}
-          RUN_TESTS_SIGNAL: ${{ steps.run-tests.outputs.signal }}
-          RUN_TESTS_EXIT_CODE: ${{ steps.run-tests.outputs.exit_code }}
         run: |
           set -euo pipefail
           # The composite action publishes a structured producer result. The
@@ -1740,46 +1563,17 @@ jobs:
             *) preflight_result=unavailable ;;
           esac
           echo "preflight_result=$preflight_result" >> "$GITHUB_OUTPUT"
-          failed=0
-          passed=0
-          for outcome in "$RUN_QUALITY_OUTCOME" "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$INSTALL_OUTCOME" "$RUN_TESTS_OUTCOME"; do
-            case "$outcome" in
-              failure) failed=1 ;;
-              success) passed=1 ;;
-            esac
-          done
-          other_failed=0
-          for outcome in "$LINT_FORMAT_OUTCOME" "$RETENTION_LINT_OUTCOME" "$INSTALL_OUTCOME"; do
-            case "$outcome" in
-              failure) other_failed=1 ;;
-            esac
-          done
-          if [ "${RUN_QUALITY_OUTCOME:-}" = "failure" ] && [ "${RUN_QUALITY_TERMINATION:-}" != "signal_terminated" ]; then
-            other_failed=1
-          fi
-          if [ "${RUN_TESTS_OUTCOME:-}" = "failure" ] && [ "${RUN_TESTS_TERMINATION:-}" != "signal_terminated" ]; then
-            other_failed=1
-          fi
-          test_signal=0
-          test_signal_n=""
-          test_signal_exit=""
-          if [ "${RUN_TESTS_TERMINATION:-}" = "signal_terminated" ]; then
-            test_signal=1
-            test_signal_n="${RUN_TESTS_SIGNAL:-}"
-            test_signal_exit="${RUN_TESTS_EXIT_CODE:-}"
-          fi
-          if [ "${RUN_QUALITY_TERMINATION:-}" = "signal_terminated" ]; then
-            test_signal=1
-            test_signal_n="${RUN_QUALITY_SIGNAL:-}"
-            test_signal_exit="${RUN_QUALITY_EXIT_CODE:-}"
-          fi
-          if [ "$test_signal" -eq 1 ] && [ "$other_failed" -eq 0 ]; then
-            echo "caller_checks=signal_terminated" >> "$GITHUB_OUTPUT"
-            echo "caller_signal=$test_signal_n" >> "$GITHUB_OUTPUT"
-            echo "caller_exit_code=$test_signal_exit" >> "$GITHUB_OUTPUT"
-          elif [ "$failed" -eq 1 ]; then
+          if [ "$QUALITY_ENTRY_OUTCOME" = "failure" ] || [ "$RETENTION_LINT_OUTCOME" = "failure" ]; then
             echo "caller_checks=failed" >> "$GITHUB_OUTPUT"
-          elif [ "$passed" -eq 1 ]; then
+          elif [ "$RUN_QUALITY_TERMINATION" = "signal_terminated" ]; then
+            {
+              echo "caller_checks=signal_terminated"
+              echo "caller_signal=$RUN_QUALITY_SIGNAL"
+              echo "caller_exit_code=$RUN_QUALITY_EXIT_CODE"
+            } >> "$GITHUB_OUTPUT"
+          elif [ "$RUN_QUALITY_OUTCOME" = "failure" ]; then
+            echo "caller_checks=failed" >> "$GITHUB_OUTPUT"
+          elif [ "$RUN_QUALITY_OUTCOME" = "success" ] || [ "$RETENTION_LINT_OUTCOME" = "success" ]; then
             echo "caller_checks=passed" >> "$GITHUB_OUTPUT"
           else
             echo "caller_checks=not_started" >> "$GITHUB_OUTPUT"
@@ -1824,7 +1618,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: gate-quality-reuse-v2-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: gate-quality-reuse-v3-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: ${{ runner.temp }}/gate-quality-reuse/quality-reuse-receipt.json
           # retention: 7 — 消费方仅在 ready_for_review 同 merge tree 时查询 quality 收据，过期后重新运行检查即可
           retention-days: 7
