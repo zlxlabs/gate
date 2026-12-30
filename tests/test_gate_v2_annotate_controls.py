@@ -86,9 +86,8 @@ def _run_annotate_step(tmp_path, *, target: str, audit: dict | None = None,
     step = _annotate_step()
     workspace = tmp_path / "step-workspace"
     runner_temp = workspace / "runner-temp"
-    aggregator_parent = workspace / "_gate-silo-src" / ".github" / "actions"
+    aggregator_parent = runner_temp / "_gate-silo-src" / ".github" / "actions"
     aggregator_parent.mkdir(parents=True)
-    runner_temp.mkdir()
     os.symlink(ROOT / ".github" / "actions" / "gate-aggregator", aggregator_parent / "gate-aggregator")
     script = step["run"].replace("${{ runner.temp }}", str(runner_temp))
     assert "${{" not in script, script

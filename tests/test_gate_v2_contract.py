@@ -404,7 +404,7 @@ def test_silo_touching_jobs_resolve_magicdns_before_s3():
     assert "needs.primary.result != 'skipped'" not in str(gate_dns.get("if", ""))
 
     primary_dns = next(s for s in raw["jobs"]["primary"]["steps"] if s.get("name") == "Resolve Silo hostname via MagicDNS")
-    assert primary_dns["if"] == "always()"
+    assert primary_dns["if"] == "${{ always() && steps.primary-silo-source.outcome == 'success' }}"
     ledger_dns = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Resolve Silo hostname via MagicDNS")
     assert ledger_dns["if"] == "always()"
 
@@ -412,14 +412,12 @@ def test_silo_touching_jobs_resolve_magicdns_before_s3():
 def test_silo_store_env_aligns_with_job_checkout_path():
     raw, _ = _load_workflow()
     checkout_dirs = {
-        "primary": "_gate-silo-src",
         "gate": "_gate-aggregator-src",
         "ledger": "_gate-aggregator-src",
     }
-    for job_name in ("primary", "gate", "ledger"):
+    for job_name, checkout_dir in checkout_dirs.items():
         job = raw["jobs"][job_name]
         silo_store_env = job.get("env", {}).get("SILO_STORE", "")
-        checkout_dir = checkout_dirs[job_name]
         assert silo_store_env == f"${{{{ github.workspace }}}}/{checkout_dir}/scripts/silo_store.py", (
             f"{job_name}: SILO_STORE must point to an absolute scripts/silo_store.py"
         )
@@ -436,6 +434,18 @@ def test_silo_store_env_aligns_with_job_checkout_path():
         )
         assert checkout_step is not None, f"{job_name}: no checkout step for {checkout_dir}"
         assert_workflow_sha_checkout(checkout_step, path=checkout_dir)
+
+    primary = raw["jobs"]["primary"]
+    checkouts = [s for s in primary["steps"] if CHECKOUT_HELPER_RUN in s.get("run", "")]
+    assert len(checkouts) == 1
+    checkout = checkouts[0]
+    assert checkout["id"] == "primary-silo-source"
+    assert_workflow_sha_checkout(checkout, path="_gate-silo-src")
+    assert 'export GITHUB_WORKSPACE="$RUNNER_TEMP"' in checkout["run"]
+    assert {"scripts/silo_store.py", "scripts/silo_exec.sh", "scripts/archive_failure_reason.py"}.issubset(
+        _sparse_env_paths(checkout)
+    )
+    assert {"SILO_EXEC", "SILO_STORE"}.isdisjoint(primary["env"])
 
 
 def test_control_runner_input_defaults_to_follow_runner():

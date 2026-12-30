@@ -403,7 +403,7 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     step = _inject_step()
     run = step["run"]
     assert WORKFLOW.read_text(encoding="utf-8").count("GATE-FOLLOWUP-SKIPPED") >= 1
-    assert 'python3 _gate-silo-src/.github/actions/gate-aggregator/followup_round.py' in run
+    assert 'python3 "${RUNNER_TEMP}/_gate-silo-src/.github/actions/gate-aggregator/followup_round.py"' in run
     assert f'--previous-json "{PREVIOUS_JSON_EXPR}"' in run
     # The ledger snapshot stays on previous-findings.json for followup and
     # annotate. review-primary reads the projection file only.
@@ -418,7 +418,9 @@ def test_inject_step_wires_followup_env_and_skipped_line():
     assert 'echo "REVIEW_PREV_HEAD_SHA=${followup_line#*prev_head_sha=}" >> "$GITHUB_ENV"' in run
     assert 'echo "GATE-FOLLOWUP-SKIPPED reason=${followup_line#action=skip reason=}"' in run
     assert "REVIEW_FOLLOWUP_MODE" not in (step.get("env") or {})
-    sparse = step["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
+    steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["primary"]["steps"]
+    checkout = next(s for s in steps if s.get("id") == "primary-silo-source")
+    sparse = checkout["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
     assert any(
         path == ".github/actions/gate-aggregator/followup_round.py"
         or path.rstrip("/") == ".github/actions/gate-aggregator"
@@ -431,10 +433,7 @@ def test_inject_step_wires_followup_env_and_skipped_line():
         ("TIER", "${{ inputs.tier }}"),
     ):
         assert step["env"][key] == expr
-    review = next(
-        s for s in yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["primary"]["steps"]
-        if s.get("name") == "Run review-primary"
-    )
+    review = next(s for s in steps if s.get("name") == "Run review-primary")
     assert "REVIEW_FOLLOWUP_MODE" not in (review.get("env") or {})
     assert "REVIEW_PREV_HEAD_SHA" not in (review.get("env") or {})
 
@@ -454,7 +453,8 @@ def test_producer_bytes_flow_through_one_path_expression(tmp_path, monkeypatch):
 
 def _run_shell_block(tmp_path, *, fake_line, stub_exit=0, name="case"):
     workspace = tmp_path / name
-    stub_dir = workspace / "_gate-silo-src" / ".github" / "actions" / "gate-aggregator"
+    runner_temp = workspace / "runner temp"
+    stub_dir = runner_temp / "_gate-silo-src" / ".github" / "actions" / "gate-aggregator"
     stub_dir.mkdir(parents=True, exist_ok=True)
     (stub_dir / "followup_round.py").write_text(
         "import os, sys\n"
@@ -463,8 +463,6 @@ def _run_shell_block(tmp_path, *, fake_line, stub_exit=0, name="case"):
         encoding="utf-8",
     )
     github_env = workspace / "github-env.txt"
-    runner_temp = workspace / "runner-temp"
-    runner_temp.mkdir(exist_ok=True)
     script = workspace / "block.sh"
     script.write_text(
         "set -euo pipefail\n" + "\n".join(_followup_shell_lines()) + "\n", encoding="utf-8",

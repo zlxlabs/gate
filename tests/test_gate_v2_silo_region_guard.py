@@ -52,6 +52,9 @@ DEFERRED_LINE = "GATE-ARCHIVE-DEFERRED"
 def _silo_touchpoint(block: str) -> bool:
     if "$SILO_EXEC" in block or 'gate_bounded_retry.py" magicdns --silo-store' in block:
         return True
+    # The previous-round renderer reads Silo indirectly through the aggregator.
+    if "--render-previous-context" in block:
+        return True
     # Direct invocation of the Silo client without $SILO_EXEC (G1-verdict P2):
     # `python3 "$SILO_STORE" put …` / `python3 scripts/silo_store.py put …`.
     if SILO_STORE_INVOKE_RE.search(block):
@@ -239,6 +242,7 @@ def test_guard_counts_every_expected_touchpoint():
         labels.append((header.group(1) or header.group(2) or "?").strip())
     # 判定区消失（gate resolve/download 删除后）——触点全集即记账区 + 判定通道准备。
     for expected in (
+        "Inject previous-round findings into primary review context",
         "Publish canonical primary audit to job output",
         "Upload canonical primary audit",
         "Upload primary review diagnostics",

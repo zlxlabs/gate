@@ -88,8 +88,8 @@ def test_quality_removes_gate_sources_before_any_caller_check():
     assert names.index(source_checkout["name"]) < cleanup_index < first_caller_check
     assert names.index(source_checkout["name"]) < names.index("Artifact retention lint") < cleanup_index
     assert "PR size preflight" not in names
-    assert names[cleanup_index + 1] == "Checkout review-ledger consumer source at this workflow's own commit"
-    assert names[cleanup_index + 2:cleanup_index + 4] == ["Start entry install-result telemetry", "Run scripts/gate-quality"]
+    assert names[cleanup_index + 1:cleanup_index + 3] == ["Start entry install-result telemetry", "Run scripts/gate-quality"]
+    assert [s for s in steps[:first_caller_check] if "GATE_CHECKOUT_PATH" in s.get("env", {})] == [source_checkout]
     assert stale_cleanup["if"] == "always()"
     assert cleanup["if"] == "always()"
     assert 'rm -rf "$GITHUB_WORKSPACE/_gate-action-src"' in cleanup["run"]

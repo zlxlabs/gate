@@ -1,6 +1,5 @@
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -62,28 +61,30 @@ def _produce_record(tmp_path: Path, audit: dict):
 
 def test_sparse_consumer_checkout_builds_ledger_without_repository_root(tmp_path):
     workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "gate-v2.yml").read_text(encoding="utf-8"))
-    consumer_steps = [
-        step
-        for job in workflow["jobs"].values()
-        for step in job.get("steps", [])
-        if step.get("env", {}).get("GATE_CHECKOUT_PATH") == "_gate-ledger-consumer-src"
-    ]
-    assert len(consumer_steps) == 1
-    sparse_files = consumer_steps[0]["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
-    assert sparse_files == [
+    quality_steps = workflow["jobs"]["quality"]["steps"]
+    checkout = next(s for s in quality_steps if s.get("name") == "Checkout gate actions at this workflow's own commit")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / checkout["env"]["GATE_CHECKOUT_PATH"]).symlink_to(ROOT, target_is_directory=True)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    # The service-mirror contract covers the checkout itself; exercise the real copy.
+    (runner_temp / "gate_bounded_retry.py").touch()
+    provision = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", checkout["run"]], cwd=workspace,
+        env={**os.environ, "RUNNER_TEMP": str(runner_temp), "GITHUB_WORKSPACE": str(workspace),
+             "GATE_SOURCE_BOOTSTRAP_SCRIPT": ":", "QUALITY_ENTRY_MODE": "entry"},
+        capture_output=True, text=True, timeout=30,
+    )
+    assert provision.returncode == 0, provision.stderr
+    sparse_root = runner_temp / "_gate-ledger-consumer-src"
+    assert {p.relative_to(sparse_root).as_posix() for p in sparse_root.rglob("*") if p.is_file()} == {
         ".github/workflows/gate-v2.yml",
         ".github/actions/review-ledger/action.yml",
         ".github/actions/review-ledger/build_ledger.py",
         ".github/actions/review-ledger/arbiter_release_ledger.py",
         "scripts/scrub_outbound.py",
-    ]
-
-    sparse_root = tmp_path / "_gate-ledger-consumer-src"
-    for relative_path in sparse_files:
-        source = ROOT / relative_path
-        destination = sparse_root / relative_path
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, destination)
+    }
     sparse_script = sparse_root / ".github" / "actions" / "review-ledger" / "build_ledger.py"
 
     audits = (

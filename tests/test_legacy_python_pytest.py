@@ -212,7 +212,7 @@ def test_legacy_workflow_records_uv_exit_after_copy_and_cleanup(tmp_path, uv_stu
     env = {
         **uv_stub, "UV_STUB_STATUS": str(uv_status),
         "GATE_SOURCE_BOOTSTRAP_SCRIPT": ":", "GITHUB_WORKSPACE": str(workspace),
-        "RUNNER_TEMP": str(runner_temp), "GITHUB_OUTPUT": str(output),
+        "RUNNER_TEMP": str(runner_temp), "GITHUB_OUTPUT": str(output), "QUALITY_ENTRY_MODE": "legacy",
     }
     for step in (
         "Install test-termination helper",
@@ -222,6 +222,8 @@ def test_legacy_workflow_records_uv_exit_after_copy_and_cleanup(tmp_path, uv_stu
         subprocess.run(["bash", "-euo", "pipefail", "-c", steps[step]["run"]],
                        cwd=workspace, env=env, check=True, timeout=15)
     assert (runner_temp / HELPER.name).read_bytes() == HELPER.read_bytes()
+    assert not (runner_temp / "_gate-ledger-consumer-src").exists()
+    assert not (workspace / "_gate-action-src").exists()
 
     result = subprocess.run(["bash", "-euo", "pipefail", "-c", steps["Tests"]["run"]],
                             cwd=workspace, env=env, capture_output=True, timeout=15)
