@@ -28,8 +28,7 @@ gate-hub 的 `AGENTS.md`「附属仓库」节。
   由 `.github/workflows/v2-tag-sync.yml`（push main / 每小时 cron）在 canary 绿后自动
   把 v2 抬到最新的、canary 实测绿过的 main 提交。**没有 caller pin bump 这一步**——
   旧批量换钉工具已退役（gate-hub `scripts/bump_caller_pins.py` 头注释、`registry.yaml`）。
-  runner-group 白名单（org runner group 按文件名 admit `gate-v2.yml` / `gate-shadow-v2.yml`）
-  只在**新仓接入（onboarding）**时涉及；workflow 版本合并不改变仓的 runner-group 成员关系。
+  runner-group 白名单只在**新仓接入（onboarding）**时涉及；workflow 版本合并不改变仓的 runner-group 成员关系。
 
 ## 发布完成与关单
 

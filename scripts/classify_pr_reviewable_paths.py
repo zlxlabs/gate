@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Classify whether a pull request's changed paths warrant a model review.
 
-Single source of truth for `.github/workflows/gate-v2.yml` and
-`.github/workflows/gate-shadow-v2.yml`.
+Single source of truth for `.github/workflows/gate-v2.yml`.
 
 Reads GitHub compare API JSON (`{ "files": [ { "filename": ... }, ... ] }`,
 with an optional `truncated` boolean) or Pull Request Files API JSON (an array

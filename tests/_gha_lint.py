@@ -1,19 +1,7 @@
-"""Shared GitHub-Actions-workflow lint helpers, reused across the gate-v2 (D1) and
-gate-shadow-v2 (D2) contract test suites.
+"""GitHub Actions workflow lint helpers used by the gate-v2 contract tests.
 
-Not a test module itself — a plain helper `import`ed BY test_gate_v2_contract.py and
-test_gate_shadow_v2_contract.py (pytest's default collection only picks up
-`test_*.py`/`*_test.py`, so this filename is deliberately outside that pattern and is
-never collected/run directly).
-
-Extracted (2026-07-26, D2 task) from test_gate_v2_contract.py's own original P1
-regression guard (see that test's own history: an earlier draft of gate-v2.yml used
-`${{ (inputs.primary_timeout_minutes - 5) * 60 }}`, which fails GitHub Actions workflow
-parsing outright — GHA expression syntax has NO arithmetic operators, only
-`() [] . ! < <= > >= == != && ||` per the official Operators reference) — the same guard
-now covers gate-shadow-v2.yml too, since that file was hand-written against the same
-constraint and deserves the same regression lock, without duplicating the regex/scan
-logic a second time.
+GitHub Actions expressions do not support arithmetic operators; these helpers
+also detect malformed expression tokens inside run blocks.
 """
 from __future__ import annotations
 

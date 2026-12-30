@@ -85,9 +85,7 @@ Required Gate 的入口是 [`.github/workflows/gate-v2.yml`](.github/workflows/g
 caller 使用 `gate-v2.yml@v2`。预检通过后，符合条件的 `quality` 与 `primary` 并行；
 `gate` 汇总必需裁决，`ledger` 独立记账。具体 job 依赖与条件以 workflow 为准。
 
-[`.github/workflows/gate-shadow-v2.yml`](.github/workflows/gate-shadow-v2.yml) 已退役；
-仅保留 `workflow_call` 兼容空壳，不调度 runner、不产生必需检查。钉在旧版本 SHA 的 caller
-仍执行旧版本，建议迁到 `@v2` 或移除 shadow caller。
+旧 shadow caller 应移除；钉在旧版本 SHA 的 caller 仍执行旧版本。
 
 ### `gate-v2.yml` inputs(`workflow_call`)
 
