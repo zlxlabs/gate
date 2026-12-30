@@ -1618,7 +1618,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: gate-quality-reuse-v2-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+          name: gate-quality-reuse-v3-${{ github.repository_id }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
           path: ${{ runner.temp }}/gate-quality-reuse/quality-reuse-receipt.json
           # retention: 7 — 消费方仅在 ready_for_review 同 merge tree 时查询 quality 收据，过期后重新运行检查即可
           retention-days: 7
