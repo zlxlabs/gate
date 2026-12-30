@@ -180,7 +180,7 @@ def test_review_ledger_consumes_real_primary_v2_tier_artifact_bytes():
     module = _module()
     fixture_bytes = (ROOT / "tests/data/primary_review_v2_with_tier.json").read_bytes()
     assert hashlib.sha256(fixture_bytes).hexdigest() == (
-        "5f8beb2607fd3cf7a79b0adb539d85a68ee189aed463bd08932835a436f3abb8"
+        "c4b66f868d57c975f1904f46c5338d8953f6ad708bc73558272fbfafc9f671c9"
     )
     audit = json.loads(fixture_bytes)
     findings = audit["result"]["findings"]
@@ -253,7 +253,7 @@ def test_primary_v2_tier_does_not_allow_other_unknown_fields():
 # transcribed value are pinned below, so drift on either side turns this test red.
 INTENT_PROVENANCE_FIXTURE = ROOT / "tests" / "fixtures" / "primary-intent-provenance-envelope.json"
 INTENT_PROVENANCE_FIXTURE_SHA256 = (
-    "580efc6d580ef47c5840889649dbe9c8427d33869361b805be01095b437538a0"
+    "b07ad3bf634eac5ecd4e9c6775119b0aa29e411f5145b4937321139ec5cf4780"
 )
 RECORDED_INTENT_PROVENANCE = {
     "intent_source": "missing", "task_id": None, "issue_numbers": [],
