@@ -605,7 +605,17 @@ def test_silent_round_carries_open_finding_through_ledger_jsonl(
         or (anchor_case in {"changed", "shift-delete"} and report_case == "new") else "success"
     )
     gate_args = _cli_args(audit_dir, summary, identity=identity, primary_result=primary_result)
+    empty_silo_store = round_dir / "empty_silo_store.py"
+    empty_silo_store.write_text(
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        f"expected = ['list', '--prefix', 'd30/{identity.repository_id}/gate-disposition-receipt-v3-', '--dest']\n"
+        "if len(args) != 5 or args[:4] != expected:\n"
+        "    raise SystemExit(2)\n",
+        encoding="utf-8",
+    )
     gate_env = {key: value for key, value in clean_env.items() if key != "GH_TOKEN"}
+    gate_env.update(SILO_ENDPOINT="local-test", SILO_STORE=str(empty_silo_store))
     gate = subprocess.run(
         [sys.executable, str(MODULE_PATH), *gate_args], cwd=ROOT, env=gate_env,
         capture_output=True, text=True, check=False,
