@@ -45,7 +45,9 @@ def _module(name, path):
 
 if str(AGGREGATOR_DIR) not in sys.path:
     sys.path.insert(0, str(AGGREGATOR_DIR))
-CONV = _module("gate_convergence_from_aggregate", AGGREGATOR_DIR / "convergence.py")
+
+import convergence as CONV
+
 FUP = _module("gate_followup_round", AGGREGATOR_DIR / "followup_round.py")
 
 
