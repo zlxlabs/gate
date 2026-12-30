@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import ast
 import importlib.util
-import json
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-AGGREGATOR = ROOT / ".github" / "actions" / "gate-aggregator"
+import pytest
+
+from _gate_aggregator_support import AGGREGATOR, ROOT, imported_modules, sibling_imports
 NEW_MODULES = (
     "aggregate_models.py",
     "disposition_projection.py",
@@ -29,9 +30,9 @@ def _load(name: str, path: Path):
 
 def test_pure_split_uses_one_model_and_contextvar_identity():
     aggregate = _load("aggregate_pure_split_contract_aggregate", AGGREGATOR / "aggregate.py")
-    models = sys.modules["gate_aggregate_models"]
-    decision = sys.modules["gate_aggregate_decision"]
-    finding_relations = sys.modules["gate_finding_relations"]
+    models = importlib.import_module("aggregate_models")
+    decision = importlib.import_module("decision")
+    finding_relations = importlib.import_module("finding_relations")
 
     assert aggregate.Identity is models.Identity is decision.Identity
     assert aggregate.Outcome is models.Outcome is decision.Outcome
@@ -42,56 +43,14 @@ def test_pure_split_uses_one_model_and_contextvar_identity():
 
 def test_pure_modules_have_downward_dag_and_no_network_or_process_io_imports():
     forbidden = {"http", "socket", "subprocess", "urllib", "requests"}
-    imports: dict[str, set[str]] = {}
     for filename in NEW_MODULES:
-        tree = ast.parse((AGGREGATOR / filename).read_text(encoding="utf-8"))
-        imported = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imported.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.add(node.module.split(".")[0])
-        imports[filename] = imported
+        imported = imported_modules(AGGREGATOR / filename)
         assert not imported & forbidden, f"{filename} imported I/O modules: {imported & forbidden}"
 
-    canonical_files = {
-        "gate_aggregate_models": "aggregate_models.py",
-        "gate_disposition_projection": "disposition_projection.py",
-        "gate_finding_relations": "finding_relations.py",
-        "gate_aggregate_decision": "decision.py",
-        "gate_convergence_from_aggregate": "convergence.py",
-        "gate_action_from_aggregate": "gate_action.py",
+    edges = {
+        filename: sibling_imports(AGGREGATOR / filename) & set(NEW_MODULES)
+        for filename in NEW_MODULES
     }
-    edges = {filename: set() for filename in NEW_MODULES}
-    for filename in NEW_MODULES:
-        tree = ast.parse((AGGREGATOR / filename).read_text(encoding="utf-8"))
-        string_names = {
-            target.id: node.value
-            for node in tree.body
-            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
-            and isinstance(node.value.value, str)
-            for target in node.targets if isinstance(target, ast.Name)
-        }
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module in canonical_files:
-                dependency = canonical_files[node.module]
-                if dependency in edges:
-                    edges[filename].add(dependency)
-            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-                continue
-            if node.func.attr != "spec_from_file_location" or len(node.args) < 2:
-                continue
-            module_name = node.args[0]
-            module_name = string_names.get(module_name.id) if isinstance(module_name, ast.Name) else None
-            path = node.args[1]
-            if not isinstance(path, ast.Call) or not isinstance(path.func, ast.Attribute):
-                continue
-            if path.func.attr != "with_name" or not path.args or not isinstance(path.args[0], ast.Constant):
-                continue
-            dependency = path.args[0].value
-            assert canonical_files.get(module_name, dependency) == dependency
-            if dependency in edges:
-                edges[filename].add(dependency)
 
     assert edges == {
         "aggregate_models.py": set(),
@@ -116,25 +75,29 @@ def test_pure_modules_have_downward_dag_and_no_network_or_process_io_imports():
         visit(filename)
 
 
-def test_aggregate_has_literal_loaders_for_all_split_modules():
-    source = (AGGREGATOR / "aggregate.py").read_text(encoding="utf-8")
-    canonical_names = {
-        "aggregate_models.py": "gate_aggregate_models",
-        "disposition_projection.py": "gate_disposition_projection",
-        "finding_relations.py": "gate_finding_relations",
-        "decision.py": "gate_aggregate_decision",
-    }
-    for filename in NEW_MODULES:
-        literal = f'Path(__file__).with_name("{filename}")'
-        assert literal in source
-        path_at = source.index(literal)
-        loader_start = source.rfind("sys.modules.get(", 0, path_at)
-        loader_end = source.find("_SPEC.loader.exec_module(", path_at)
-        loader = source[loader_start:loader_end]
-        canonical = canonical_names[filename]
-        assert f'sys.modules.get(_' in loader
-        assert f'_NAME = "{canonical}"' in source[:path_at]
-        assert f'sys.modules[_' in loader
+def test_aggregate_imports_all_pure_split_modules():
+    assert set(NEW_MODULES) <= sibling_imports(AGGREGATOR / "aggregate.py")
+
+
+def test_only_cross_directory_gate_source_uses_spec_loading():
+    spec_calls = []
+    for path in sorted(AGGREGATOR.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if node.func.attr == "spec_from_file_location":
+                    spec_calls.append((path.name, ast.unparse(node.args[0])))
+    assert spec_calls == [("previous_context.py", "'gate_source'")]
+
+
+@pytest.mark.parametrize("entry", ["aggregate.py", "followup_round.py"])
+def test_cli_help_outside_checkout_without_pythonpath(entry, tmp_path):
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    result = subprocess.run(
+        [sys.executable, str(AGGREGATOR / entry), "--help"],
+        cwd=tmp_path, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"usage: {entry}" in result.stdout
 
 
 def test_isolated_aggregate_and_direct_decision_loads_are_equivalent(tmp_path: Path):
@@ -161,7 +124,23 @@ spec = importlib.util.spec_from_file_location("aggregate_entry", base / "aggrega
 aggregate = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = aggregate
 spec.loader.exec_module(aggregate)
-models = sys.modules["gate_aggregate_models"]
+import aggregate as canonical_aggregate
+import aggregate_models as models
+import convergence
+import convergence_contract
+import followup_round
+import gate_action
+assert followup_round._load_aggregate() is canonical_aggregate
+assert canonical_aggregate._CARRY is aggregate._CARRY
+assert aggregate._CONVERGENCE is direct._CONVERGENCE is convergence
+assert aggregate._GATE_ACTION is direct._GATE_ACTION is convergence_contract._GATE_ACTION is gate_action
+assert convergence.ReceiptValidationError is convergence_contract.ReceiptValidationError
+assert sys.path.count(str(base)) == 1
+# The two explicit file-path entries are caller-owned; their dependencies are not.
+for name, module in tuple(sys.modules.items()):
+    file = getattr(module, "__file__", None)
+    if file and Path(file).parent == base and name not in {"direct_decision_entry", "aggregate_entry"}:
+        assert name == Path(file).stem, (name, file)
 assert direct.Identity is aggregate.Identity is models.Identity
 assert direct.Outcome is aggregate.Outcome is models.Outcome
 assert aggregate._ACTIVE_PUBLISH_BUDGET is models._ACTIVE_PUBLISH_BUDGET
@@ -185,6 +164,6 @@ decision_terminal = direct.build_terminal_envelope(outcome=from_decision, **term
 assert json.dumps(aggregate_terminal, sort_keys=True, separators=(",", ":")).encode() == json.dumps(decision_terminal, sort_keys=True, separators=(",", ":")).encode()
 '''
     completed = subprocess.run(
-        [sys.executable, "-c", check], cwd=isolated, text=True, capture_output=True,
+        [sys.executable, "-I", "-c", check], cwd=isolated, text=True, capture_output=True,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr

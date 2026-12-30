@@ -7,7 +7,6 @@ Hand-written XML is forbidden here; @type strings are locked from pytest output.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 import os
 import subprocess
@@ -20,27 +19,17 @@ import pytest
 
 from test_gate_disposition_issue_receipt import PRODUCER, REPOSITORY, ROOT, SCOPE, _audit
 
-MODULE_PATH = ROOT / ".github" / "actions" / "gate-aggregator" / "convergence.py"
-BEHAVIOR_PATH = ROOT / ".github" / "actions" / "gate-aggregator" / "behavior_counterevidence.py"
+AGGREGATOR = ROOT / ".github" / "actions" / "gate-aggregator"
 VALID_HEAD = "a" * 40
 LOCK_NODEID = "tests/test_lock.py::test_locked_behavior"
 PARAM_NODEID = "tests/test_lock.py::test_t[case]"
 
 
-def _load(path, name):
-    existing = sys.modules.get(name)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+if str(AGGREGATOR) not in sys.path:
+    sys.path.insert(0, str(AGGREGATOR))
 
-
-CONV = _load(MODULE_PATH, "gate_convergence_from_aggregate")
-BEHAVIOR = _load(BEHAVIOR_PATH, "gate_behavior_verdict_tests")
+import behavior_counterevidence as BEHAVIOR
+import convergence as CONV
 
 SOURCES = {
     "passed": "def test_locked_behavior():\n    assert True\n",

@@ -2,31 +2,18 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-def _load_sibling(canonical_name: str, filename: str) -> Any:
-    module = sys.modules.get(canonical_name)
-    if module is None:
-        spec = importlib.util.spec_from_file_location(
-            canonical_name, Path(__file__).with_name(filename)
-        )
-        if spec is None or spec.loader is None:
-            raise ImportError(f"{filename} contract is unavailable")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[canonical_name] = module
-        spec.loader.exec_module(module)
-    return module
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
 
-
-_GATE_ACTION = _load_sibling("gate_action_from_convergence", "gate_action.py")
-_COUNTEREVIDENCE_ARGV = _load_sibling(
-    "gate_counterevidence_argv_contract", "counterevidence_argv.py"
-)
+import counterevidence_argv as _COUNTEREVIDENCE_ARGV
+import gate_action as _GATE_ACTION
 
 P1_SEVERITIES = _GATE_ACTION.P1_SEVERITIES
 KNOWN_SEVERITIES = _GATE_ACTION.KNOWN_SEVERITIES

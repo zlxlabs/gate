@@ -1,54 +1,18 @@
 """Pure gate decision, audit validation, and terminal envelope construction."""
 from __future__ import annotations
 
-import importlib.util
 import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-_MODELS_NAME = "gate_aggregate_models"
-_MODELS = sys.modules.get(_MODELS_NAME)
-if _MODELS is None:
-    _MODELS_SPEC = importlib.util.spec_from_file_location(
-        _MODELS_NAME, Path(__file__).with_name("aggregate_models.py")
-    )
-    assert _MODELS_SPEC and _MODELS_SPEC.loader
-    _MODELS = importlib.util.module_from_spec(_MODELS_SPEC)
-    sys.modules[_MODELS_NAME] = _MODELS
-    _MODELS_SPEC.loader.exec_module(_MODELS)
-_PROJECTION_NAME = "gate_disposition_projection"
-_PROJECTION = sys.modules.get(_PROJECTION_NAME)
-if _PROJECTION is None:
-    _PROJECTION_SPEC = importlib.util.spec_from_file_location(
-        _PROJECTION_NAME, Path(__file__).with_name("disposition_projection.py")
-    )
-    assert _PROJECTION_SPEC and _PROJECTION_SPEC.loader
-    _PROJECTION = importlib.util.module_from_spec(_PROJECTION_SPEC)
-    sys.modules[_PROJECTION_NAME] = _PROJECTION
-    _PROJECTION_SPEC.loader.exec_module(_PROJECTION)
-_CONVERGENCE_NAME = "gate_convergence_from_aggregate"
-_CONVERGENCE = sys.modules.get(_CONVERGENCE_NAME)
-if _CONVERGENCE is None:
-    _CONVERGENCE_SPEC = importlib.util.spec_from_file_location(
-        _CONVERGENCE_NAME, Path(__file__).with_name("convergence.py")
-    )
-    assert _CONVERGENCE_SPEC and _CONVERGENCE_SPEC.loader
-    _CONVERGENCE = importlib.util.module_from_spec(_CONVERGENCE_SPEC)
-    sys.modules[_CONVERGENCE_NAME] = _CONVERGENCE
-    _CONVERGENCE_SPEC.loader.exec_module(_CONVERGENCE)
-_GATE_ACTION_NAME = "gate_action_from_aggregate"
-_GATE_ACTION = sys.modules.get(_GATE_ACTION_NAME)
-if _GATE_ACTION is None:
-    _GATE_ACTION_SPEC = importlib.util.spec_from_file_location(
-        _GATE_ACTION_NAME, Path(__file__).with_name("gate_action.py")
-    )
-    assert _GATE_ACTION_SPEC and _GATE_ACTION_SPEC.loader
-    _GATE_ACTION = importlib.util.module_from_spec(_GATE_ACTION_SPEC)
-    sys.modules[_GATE_ACTION_NAME] = _GATE_ACTION
-    _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
 
-from gate_aggregate_models import (  # noqa: E402
+import convergence as _CONVERGENCE
+import gate_action as _GATE_ACTION
+from aggregate_models import (
     CALLER_CHECKS_DOMAIN, GATE_RESULT_DOMAIN, IDENTITY_QUINTUPLE,
     PRIMARY_RESULT_DOMAIN, PRIMARY_SKIP_REASON_DOMAIN, PRIMARY_VERDICT_DOMAIN,
     PREFLIGHT_RESULT_DOMAIN, QUALITY_RESULT_DOMAIN, RUNNER_DOMAIN,
@@ -57,7 +21,7 @@ from gate_aggregate_models import (  # noqa: E402
     TERMINAL_REASON_DOMAIN, Identity, Outcome, _IDENTITY_INT_FIELDS,
     _is_strict_int,
 )
-from gate_disposition_projection import (  # noqa: E402
+from disposition_projection import (
     empty_disposition_receipt_audit, project_disposition_receipt_audit,
 )
 

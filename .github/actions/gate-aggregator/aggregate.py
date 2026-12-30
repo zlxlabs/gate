@@ -99,7 +99,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.util
 import json
 import os
 import re
@@ -110,83 +109,27 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional, Sequence
 
-GATE_ROOT = Path(__file__).resolve().parents[3]
-if str(GATE_ROOT) not in sys.path:
-    sys.path.insert(0, str(GATE_ROOT))
+# File-path loading does not add the entry's directory to the import path.
+_MODULE_DIR = Path(__file__).resolve().parent
+GATE_ROOT = _MODULE_DIR.parents[2]
+for _path in (GATE_ROOT, _MODULE_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
-from scripts.scrub_outbound import runtime_values_from_environment, scrub_for_publish
-
-
-_CONVERGENCE_NAME = "gate_convergence_from_aggregate"
-_CONVERGENCE = sys.modules.get(_CONVERGENCE_NAME)
-if _CONVERGENCE is None:
-    _CONVERGENCE_SPEC = importlib.util.spec_from_file_location(
-        _CONVERGENCE_NAME, Path(__file__).with_name("convergence.py")
-    )
-    assert _CONVERGENCE_SPEC and _CONVERGENCE_SPEC.loader
-    _CONVERGENCE = importlib.util.module_from_spec(_CONVERGENCE_SPEC)
-    sys.modules[_CONVERGENCE_NAME] = _CONVERGENCE
-    _CONVERGENCE_SPEC.loader.exec_module(_CONVERGENCE)
-_GATE_ACTION_NAME = "gate_action_from_aggregate"
-_GATE_ACTION = sys.modules.get(_GATE_ACTION_NAME)
-if _GATE_ACTION is None:
-    _GATE_ACTION_SPEC = importlib.util.spec_from_file_location(
-        _GATE_ACTION_NAME, Path(__file__).with_name("gate_action.py")
-    )
-    assert _GATE_ACTION_SPEC and _GATE_ACTION_SPEC.loader
-    _GATE_ACTION = importlib.util.module_from_spec(_GATE_ACTION_SPEC)
-    sys.modules[_GATE_ACTION_NAME] = _GATE_ACTION
-    _GATE_ACTION_SPEC.loader.exec_module(_GATE_ACTION)
-
-_CARRY_SPEC = importlib.util.spec_from_file_location(
-    "gate_carry_findings_from_aggregate", Path(__file__).with_name("carry_findings.py"))
-_CARRY = importlib.util.module_from_spec(_CARRY_SPEC)
-sys.modules[_CARRY_SPEC.name] = _CARRY
-_CARRY_SPEC.loader.exec_module(_CARRY)
-_MODELS_NAME = "gate_aggregate_models"
-_MODELS = sys.modules.get(_MODELS_NAME)
-if _MODELS is None:
-    _MODELS_SPEC = importlib.util.spec_from_file_location(
-        _MODELS_NAME, Path(__file__).with_name("aggregate_models.py")
-    )
-    assert _MODELS_SPEC and _MODELS_SPEC.loader
-    _MODELS = importlib.util.module_from_spec(_MODELS_SPEC)
-    sys.modules[_MODELS_NAME] = _MODELS
-    _MODELS_SPEC.loader.exec_module(_MODELS)
-_PROJECTION_NAME = "gate_disposition_projection"
-_PROJECTION = sys.modules.get(_PROJECTION_NAME)
-if _PROJECTION is None:
-    _PROJECTION_SPEC = importlib.util.spec_from_file_location(
-        _PROJECTION_NAME, Path(__file__).with_name("disposition_projection.py")
-    )
-    assert _PROJECTION_SPEC and _PROJECTION_SPEC.loader
-    _PROJECTION = importlib.util.module_from_spec(_PROJECTION_SPEC)
-    sys.modules[_PROJECTION_NAME] = _PROJECTION
-    _PROJECTION_SPEC.loader.exec_module(_PROJECTION)
-_FINDING_RELATIONS_NAME = "gate_finding_relations"
-_FINDING_RELATIONS = sys.modules.get(_FINDING_RELATIONS_NAME)
-if _FINDING_RELATIONS is None:
-    _FINDING_RELATIONS_SPEC = importlib.util.spec_from_file_location(
-        _FINDING_RELATIONS_NAME, Path(__file__).with_name("finding_relations.py")
-    )
-    assert _FINDING_RELATIONS_SPEC and _FINDING_RELATIONS_SPEC.loader
-    _FINDING_RELATIONS = importlib.util.module_from_spec(_FINDING_RELATIONS_SPEC)
-    sys.modules[_FINDING_RELATIONS_NAME] = _FINDING_RELATIONS
-    _FINDING_RELATIONS_SPEC.loader.exec_module(_FINDING_RELATIONS)
-_DECISION_NAME = "gate_aggregate_decision"
-_DECISION = sys.modules.get(_DECISION_NAME)
-if _DECISION is None:
-    _DECISION_SPEC = importlib.util.spec_from_file_location(
-        _DECISION_NAME, Path(__file__).with_name("decision.py")
-    )
-    assert _DECISION_SPEC and _DECISION_SPEC.loader
-    _DECISION = importlib.util.module_from_spec(_DECISION_SPEC)
-    sys.modules[_DECISION_NAME] = _DECISION
-    _DECISION_SPEC.loader.exec_module(_DECISION)
-
-from gate_aggregate_models import (  # noqa: E402
+import arbiter_release as _RELEASE
+import carry_findings as _CARRY
+import convergence as _CONVERGENCE
+import finding_relations as _FINDING_RELATIONS
+import gate_action as _GATE_ACTION
+import gate_io as _GATE_IO
+import panel_publish as _PANEL_PUBLISH
+import previous_context as _PREVIOUS_CONTEXT
+import rendering as _RENDERING
+import terminal_history as _TERMINAL_HISTORY
+from aggregate_models import (
     ACTIONS_BOT_ID, ACTIONS_BOT_LOGIN, CALLER_CHECKS_DOMAIN,
     CONVERGENCE_ENVELOPE_KIND, CONVERGENCE_ENVELOPE_SCHEMA_VERSION,
     DEFAULT_HISTORY_RECONSTRUCTION_BUDGET_SECONDS, DEFAULT_PUBLISH_BUDGET_SECONDS,
@@ -209,10 +152,16 @@ from gate_aggregate_models import (  # noqa: E402
     Identity, Outcome, _PublishBudget, _PublishBudgetExhausted, as_bool,
     _is_strict_int,
 )
-from gate_disposition_projection import (  # noqa: E402
+from decision import (
+    _CONVERGENCE_SCOPE_FIELDS, _canonical_p1_findings,
+    _convergence_scope_from_audit,
+    build_synthetic_audit, build_terminal_envelope, evaluate,
+    validate_audit_identity,
+)
+from disposition_projection import (
     empty_disposition_receipt_audit, project_disposition_receipt_audit,
 )
-from gate_finding_relations import (  # noqa: E402
+from finding_relations import (
     FINDING_TEXT_MAX, PREVIOUS_FINDING_LIMIT, RELATION_DEGRADED,
     RELATION_UNKNOWN, RELATION_VALUES, FindingRelationError,
     _LATEST_LEDGER_DEGRADE, _LEDGER_LATEST_OBJECT, _LEDGER_LATEST_PREFIX,
@@ -222,59 +171,8 @@ from gate_finding_relations import (  # noqa: E402
     build_finding_relation, project_finding, relate_findings,
     validate_finding_relation_block,
 )
-_GATE_IO_NAME = "gate_aggregate_io"
-_GATE_IO = sys.modules.get(_GATE_IO_NAME)
-if _GATE_IO is None:
-    _GATE_IO_SPEC = importlib.util.spec_from_file_location(
-        _GATE_IO_NAME, Path(__file__).with_name("gate_io.py")
-    )
-    assert _GATE_IO_SPEC and _GATE_IO_SPEC.loader
-    _GATE_IO = importlib.util.module_from_spec(_GATE_IO_SPEC)
-    sys.modules[_GATE_IO_NAME] = _GATE_IO
-    _GATE_IO_SPEC.loader.exec_module(_GATE_IO)
+from scripts.scrub_outbound import runtime_values_from_environment, scrub_for_publish
 
-_TERMINAL_HISTORY_NAME = "gate_terminal_history"
-_TERMINAL_HISTORY = sys.modules.get(_TERMINAL_HISTORY_NAME)
-if _TERMINAL_HISTORY is None:
-    _TERMINAL_HISTORY_SPEC = importlib.util.spec_from_file_location(
-        _TERMINAL_HISTORY_NAME, Path(__file__).with_name("terminal_history.py")
-    )
-    assert _TERMINAL_HISTORY_SPEC and _TERMINAL_HISTORY_SPEC.loader
-    _TERMINAL_HISTORY = importlib.util.module_from_spec(_TERMINAL_HISTORY_SPEC)
-    sys.modules[_TERMINAL_HISTORY_NAME] = _TERMINAL_HISTORY
-    _TERMINAL_HISTORY_SPEC.loader.exec_module(_TERMINAL_HISTORY)
-
-_PREVIOUS_CONTEXT_NAME = "gate_previous_context"
-_PREVIOUS_CONTEXT = sys.modules.get(_PREVIOUS_CONTEXT_NAME)
-if _PREVIOUS_CONTEXT is None:
-    _PREVIOUS_CONTEXT_SPEC = importlib.util.spec_from_file_location(
-        _PREVIOUS_CONTEXT_NAME, Path(__file__).with_name("previous_context.py")
-    )
-    assert _PREVIOUS_CONTEXT_SPEC and _PREVIOUS_CONTEXT_SPEC.loader
-    _PREVIOUS_CONTEXT = importlib.util.module_from_spec(_PREVIOUS_CONTEXT_SPEC)
-    sys.modules[_PREVIOUS_CONTEXT_NAME] = _PREVIOUS_CONTEXT
-    _PREVIOUS_CONTEXT_SPEC.loader.exec_module(_PREVIOUS_CONTEXT)
-_RELEASE_NAME = "gate_arbiter_release"
-_RELEASE = sys.modules.get(_RELEASE_NAME)
-if _RELEASE is None:
-    _RELEASE_SPEC = importlib.util.spec_from_file_location(
-        _RELEASE_NAME, Path(__file__).with_name("arbiter_release.py")
-    )
-    assert _RELEASE_SPEC and _RELEASE_SPEC.loader
-    _RELEASE = importlib.util.module_from_spec(_RELEASE_SPEC)
-    sys.modules[_RELEASE_NAME] = _RELEASE
-    _RELEASE_SPEC.loader.exec_module(_RELEASE)
-
-from gate_aggregate_decision import (  # noqa: E402
-    _CONVERGENCE_SCOPE_FIELDS, _canonical_p1_findings,
-    _convergence_scope_from_audit,
-    build_synthetic_audit, build_terminal_envelope, evaluate,
-    validate_audit_identity,
-)
-
-
-
-from types import SimpleNamespace
 
 def _gate_io_ports() -> SimpleNamespace:
     return SimpleNamespace(
@@ -336,19 +234,6 @@ def _render_previous_context_cli(argv: list[str]) -> int:
 
 def _annotate_primary_audit_cli(argv: list[str]) -> int:
     return _PREVIOUS_CONTEXT._annotate_primary_audit_cli(argv=argv, _ports=_previous_context_ports())
-
-
-
-_RENDERING_NAME = "gate_aggregate_rendering"
-_RENDERING = sys.modules.get(_RENDERING_NAME)
-if _RENDERING is None:
-    _RENDERING_SPEC = importlib.util.spec_from_file_location(
-        _RENDERING_NAME, Path(__file__).with_name("rendering.py")
-    )
-    assert _RENDERING_SPEC and _RENDERING_SPEC.loader
-    _RENDERING = importlib.util.module_from_spec(_RENDERING_SPEC)
-    sys.modules[_RENDERING_NAME] = _RENDERING
-    _RENDERING_SPEC.loader.exec_module(_RENDERING)
 
 _FindingsSummaryUnavailable = _RENDERING._FindingsSummaryUnavailable
 _summary_cell = _RENDERING._summary_cell
@@ -510,19 +395,6 @@ def _fetch_disposition_receipts(*, repository_id: int, pr_number: int) -> Dispos
         print(f"::warning::Disposition receipt scan incomplete reason={issue}")
         return DispositionScan(issues=(issue,))
     return _fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
-
-
-
-_PANEL_PUBLISH_NAME = "gate_panel_publish"
-_PANEL_PUBLISH = sys.modules.get(_PANEL_PUBLISH_NAME)
-if _PANEL_PUBLISH is None:
-    _PANEL_PUBLISH_SPEC = importlib.util.spec_from_file_location(
-        _PANEL_PUBLISH_NAME, Path(__file__).with_name("panel_publish.py")
-    )
-    assert _PANEL_PUBLISH_SPEC and _PANEL_PUBLISH_SPEC.loader
-    _PANEL_PUBLISH = importlib.util.module_from_spec(_PANEL_PUBLISH_SPEC)
-    sys.modules[_PANEL_PUBLISH_NAME] = _PANEL_PUBLISH
-    _PANEL_PUBLISH_SPEC.loader.exec_module(_PANEL_PUBLISH)
 
 _find_panel_comments = _PANEL_PUBLISH._find_panel_comments
 _warn = _PANEL_PUBLISH._warn

@@ -1,33 +1,17 @@
 """Pure cross-round finding relation and carry decisions."""
 from __future__ import annotations
 
-import importlib.util
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
-_MODELS_NAME = "gate_aggregate_models"
-_MODELS = sys.modules.get(_MODELS_NAME)
-if _MODELS is None:
-    _MODELS_SPEC = importlib.util.spec_from_file_location(
-        _MODELS_NAME, Path(__file__).with_name("aggregate_models.py")
-    )
-    assert _MODELS_SPEC and _MODELS_SPEC.loader
-    _MODELS = importlib.util.module_from_spec(_MODELS_SPEC)
-    sys.modules[_MODELS_NAME] = _MODELS
-    _MODELS_SPEC.loader.exec_module(_MODELS)
-_CONVERGENCE_NAME = "gate_convergence_from_aggregate"
-_CONVERGENCE = sys.modules.get(_CONVERGENCE_NAME)
-if _CONVERGENCE is None:
-    _CONVERGENCE_SPEC = importlib.util.spec_from_file_location(
-        _CONVERGENCE_NAME, Path(__file__).with_name("convergence.py")
-    )
-    assert _CONVERGENCE_SPEC and _CONVERGENCE_SPEC.loader
-    _CONVERGENCE = importlib.util.module_from_spec(_CONVERGENCE_SPEC)
-    sys.modules[_CONVERGENCE_NAME] = _CONVERGENCE
-    _CONVERGENCE_SPEC.loader.exec_module(_CONVERGENCE)
-from gate_aggregate_models import Outcome, _is_strict_int  # noqa: E402
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
+import convergence as _CONVERGENCE
+from aggregate_models import Outcome, _is_strict_int
 
 RELATION_VALUES = frozenset({"new", "repeat", "conflict"})
 
