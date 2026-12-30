@@ -407,8 +407,9 @@ def test_missing_access_key_stderr(monkeypatch, capsys):
 
 
 class _FakeDNS:
-    def __init__(self, *, fail=False):
+    def __init__(self, *, fail=False, answers=1):
         self.fail = fail
+        self.answers = answers
         self.packet = b""
 
     def __enter__(self):
@@ -427,8 +428,10 @@ class _FakeDNS:
             raise OSError("Network is unreachable")
 
     def recvfrom(self, size):
-        header = self.packet[:2] + struct.pack("!HHHHH", 0x8180, 1, 1, 0, 0)
-        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("100.64.1.2")
+        header = self.packet[:2] + struct.pack("!HHHHH", 0x8180, 1, self.answers, 0, 0)
+        answer = b""
+        if self.answers:
+            answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("100.64.1.2")
         return header + self.packet[12:] + answer, ("100.100.100.100", 53)
 
 
@@ -446,6 +449,13 @@ def test_magicdns_prints_ip_or_lookup_error(monkeypatch, capsys):
     assert "Silo MagicDNS lookup failed" in err
     assert "silo.example.test" not in err
     assert "OSError" in err
+    monkeypatch.setattr(socket, "socket", lambda *args, **kwargs: _FakeDNS(answers=0))
+    with pytest.raises(SystemExit) as caught:
+        store.main(["magicdns", "--endpoint", "https://silo.example.test:9000", "--nameserver", "100.100.100.100"])
+    assert caught.value.code == store.EXIT_ERROR
+    err = capsys.readouterr().err
+    assert err.strip() == "no A record returned for configured Silo endpoint"
+    assert "silo.example.test" not in err
 
 
 @pytest.mark.parametrize(

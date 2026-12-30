@@ -736,7 +736,7 @@ def resolve_magicdns(endpoint: str, nameserver: str = "100.100.100.100", timeout
         offset += record_length
         if record_type == 1 and record_class == 1 and record_length == 4:
             return socket.inet_ntoa(record), host
-    fail(f"MagicDNS returned no A record for {host}")
+    fail("no A record returned for configured Silo endpoint")
     raise AssertionError("unreachable")
 
 

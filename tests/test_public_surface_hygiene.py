@@ -54,9 +54,18 @@ def _tracked_paths() -> list[str]:
     return [item.decode("utf-8") for item in raw.split(b"\0") if item]
 
 
+def _path_markers(rel: str) -> list[str]:
+    found: list[str] = []
+    for match in _FORBIDDEN.finditer(rel.encode("utf-8")):
+        snippet = match.group().decode("ascii", "replace")
+        found.append(f"{rel}:path:{snippet}")
+    return found
+
+
 def _forbidden_hits() -> list[str]:
     found: list[str] = []
     for rel in _tracked_paths():
+        found.extend(_path_markers(rel))
         path = ROOT / rel
         if not path.is_file():
             continue
@@ -71,8 +80,11 @@ def _forbidden_hits() -> list[str]:
 def test_forbidden_pattern_matches_private_markers_and_ignores_public_lookalikes():
     for probe in _PROBES:
         assert _FORBIDDEN.search(probe.encode("ascii")), probe
+    path_hit = _path_markers("cache/" + _PROBES[3] + "/volume")
+    assert path_hit == ["cache/" + _PROBES[3] + "/volume:path:" + _PROBES[3]]
     for sample in _BENIGN:
         assert _FORBIDDEN.search(sample.encode("ascii")) is None, sample
+        assert _path_markers("docs/" + sample) == []
 
 
 def test_docs_sessions_is_not_in_the_public_tree():
