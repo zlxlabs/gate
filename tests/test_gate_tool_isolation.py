@@ -117,7 +117,6 @@ def _run_with_python_stub(tmp_path: Path, exit_code: int = 0):
         "set -eu\n"
         "printf 'PWD=%s\\n' \"$PWD\" > \"$STUB_OUTPUT\"\n"
         "for arg in \"$@\"; do printf 'ARG=%s\\n' \"$arg\" >> \"$STUB_OUTPUT\"; done\n"
-        "if [ \"${2:-}\" = magicdns ]; then printf '127.0.0.1 localhost\\n'; fi\n"
         "exit \"${STUB_EXIT:-0}\"\n",
         encoding="utf-8",
     )

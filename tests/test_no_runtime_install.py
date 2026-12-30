@@ -95,8 +95,8 @@ ENTRY_FILES = {
     "scripts/silo_store.py": "Silo 标准库客户端（SigV4 自签）",
     "scripts/archive_failure_reason.py": "Silo 上传失败告警 reason 解析器（标准库）",
     "scripts/silo_exec.sh": "Silo 包装器（exec python3 + 仓内脚本）",
-    # 各槽共享：checkout / MagicDNS（仅调 git、curl 固定 SHA 脚本、系统 DNS）。
-    "scripts/gate_bounded_retry.py": "各槽 checkout 与 MagicDNS",
+    # Shared workflow checkout helper.
+    "scripts/gate_bounded_retry.py": "各槽 workflow checkout",
     # 被多个入口导入的发布脱敏。
     "scripts/scrub_outbound.py": "被入口导入的脱敏库",
     "scripts/reply_arbiter_enforce.py": "reply_arbiter_enforce 实权放行作业 preflight/记录入口（review 槽，仅标准库+scrub_outbound）",

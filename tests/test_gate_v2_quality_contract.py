@@ -665,7 +665,6 @@ def test_quality_job_has_no_private_storage_secrets_or_silo_calls():
     assert "silo_exec.sh" not in blob
     names = [step.get("name") for step in quality["steps"]]
     assert "Checkout silo store at this workflow's own commit" not in names
-    assert "Resolve Silo hostname via MagicDNS" not in names
     assert "Diagnose silo network after job failure" not in names
     assert "Publish v2 review ledger inputs" in names
     publish = next(s for s in quality["steps"] if s.get("name") == "Publish v2 review ledger inputs")

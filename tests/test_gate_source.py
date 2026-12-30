@@ -1492,8 +1492,8 @@ def test_disposition_shares_the_gate_v2_declaration_scripts(source_host):
 
 def test_every_workflow_bootstrap_shares_the_one_script():
     # The quality and primary consumers each share one checkout on the happy path;
-    # primary adds one conditional bookkeeping recovery checkout skipped when both
-    # early checkout and MagicDNS succeed.
+    # primary adds one conditional bookkeeping recovery checkout skipped when
+    # the early checkout succeeds.
     for path, expected in ((WORKFLOW, 9), (DISPOSITION_WORKFLOW, 1)):
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         runs = [

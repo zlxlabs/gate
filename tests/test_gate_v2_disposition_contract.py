@@ -1,5 +1,5 @@
 """Domain-specific Required Gate v2 contract tests."""
-from test_gate_v2_contract import BOUNDED_RETRY_HELPER, DISPOSITION_CALLER_PIN, DISPOSITION_CALLER_TEMPLATE, DISPOSITION_CHECKOUT_SUBDIR, DISPOSITION_PREFLIGHT_ERROR, DISPOSITION_PRODUCER_SPARSE, DISPOSITION_WORKFLOW, EVIDENCE_INPUT_ENV, LEGACY_FIVE_INPUTS, MAGICDNS_HELPER_RUN, PREFLIGHT_STEP_NAME, REPO_ROOT, VALID_COUNTEREVIDENCE, _checkout_shaped_workspace, _disposition_checkout_step, _disposition_scope_python, _disposition_step, _input_env, _load_disposition_caller, _load_disposition_workflow, _load_workflow, _preflight_step, _run_preflight, _run_receipt_step, _seed_caller_head, _sparse_env_paths, assert_workflow_sha_checkout, json, os, pytest, re, subprocess, sys
+from test_gate_v2_contract import BOUNDED_RETRY_HELPER, DISPOSITION_CALLER_PIN, DISPOSITION_CALLER_TEMPLATE, DISPOSITION_CHECKOUT_SUBDIR, DISPOSITION_PREFLIGHT_ERROR, DISPOSITION_PRODUCER_SPARSE, DISPOSITION_WORKFLOW, EVIDENCE_INPUT_ENV, LEGACY_FIVE_INPUTS, PREFLIGHT_STEP_NAME, REPO_ROOT, VALID_COUNTEREVIDENCE, _checkout_shaped_workspace, _disposition_checkout_step, _disposition_scope_python, _disposition_step, _input_env, _load_disposition_caller, _load_disposition_workflow, _load_workflow, _preflight_step, _run_preflight, _run_receipt_step, _seed_caller_head, _sparse_env_paths, assert_workflow_sha_checkout, json, os, pytest, re, subprocess, sys
 
 def test_disposition_workflow_is_protected_and_cannot_publish_gate_result():
     raw, trigger = _load_disposition_workflow()
@@ -253,8 +253,8 @@ def test_disposition_workflow_call_declares_optional_silo_secret_pair():
 def test_disposition_silo_and_script_consumers_read_from_the_checkout_subdirectory(tmp_path):
     """The four root-relative consumers of the disposition job.
 
-    `SILO_STORE` / `SILO_EXEC` are the Silo helpers the MagicDNS and audit steps
-    invoke; the other two are the inline script invocations.  Each is resolved
+    `SILO_STORE` / `SILO_EXEC` are the Silo helpers used for storage transfers;
+    the other two are the inline script invocations. Each is resolved
     against a workspace that contains the tools ONLY below the declared
     subdirectory, so a consumer left addressing the workspace root resolves to
     nothing instead of quietly working in the source tree.

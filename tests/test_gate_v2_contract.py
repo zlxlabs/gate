@@ -102,7 +102,6 @@ BOUNDED_RETRY_HELPER = REPO_ROOT / "scripts" / "gate_bounded_retry.py"
 CHECKOUT_HELPER_RUN = 'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout'
 BOOTSTRAP_CALL = 'bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"'
 GATE_CHECKOUT_MIRROR_CALL = 'bash -euo pipefail -c "$GATE_CHECKOUT_MIRROR_SCRIPT"'
-MAGICDNS_HELPER_RUN = 'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns'
 UPLOAD_ARTIFACT_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 EXPECTED_ACTION_REFS = {
     "actions/checkout": "11d5960a326750d5838078e36cf38b85af677262",
@@ -355,32 +354,19 @@ def _self_hosted_label_set(runs_on: str) -> set[str]:
 # ── reusable workflow shape ──────────────────────────────────────────────────
 
 
-def test_disposition_workflow_resolves_magicdns_before_s3_and_has_no_upload_artifact():
+def test_disposition_workflow_checks_out_silo_source_before_reading_audit():
     raw, _ = _load_disposition_workflow()
-    text = DISPOSITION_WORKFLOW.read_text(encoding="utf-8")
-    assert text.count("100.100.100.100") >= 1
     assert "SILO_ENDPOINT" not in (raw.get("env") or {})
     assert raw.get("env", {}).get("SILO_BUCKET") == "ci-artifacts"
     control = raw["jobs"]["control"]
     assert control["env"]["SILO_STORE"].endswith("scripts/silo_store.py")
     assert control["runs-on"] == ["self-hosted", "linux", "ci", "git-source-service"]
-    names = [step.get("name") for step in control["steps"]]
-    dns_index = names.index("Resolve Silo hostname via MagicDNS")
-    first_s3 = next(
-        index
-        for index, step in enumerate(control["steps"])
-        if "$SILO_EXEC" in str(step.get("run", ""))
-        and any(token in str(step.get("run", "")) for token in (" put ", " put-dir ", " get "))
-    )
-    assert dns_index < first_s3
-    dns = control["steps"][dns_index]
-    assert "id -u" in dns["run"]
-    assert "100.100.100.100" in dns["run"]
-    assert MAGICDNS_HELPER_RUN in dns["run"]
-    download_run = next(
-        step["run"] for step in control["steps"]
-        if step.get("name") == "Resolve current PR head and canonical primary audit"
-    )
+    steps = control["steps"]
+    checkout = _disposition_checkout_step()
+    download = next(step for step in steps if step.get("name") == "Resolve current PR head and canonical primary audit")
+    assert_workflow_sha_checkout(checkout, path=DISPOSITION_CHECKOUT_SUBDIR)
+    assert steps.index(checkout) < steps.index(download)
+    download_run = download["run"]
     fallback_at = download_run.index("gh run download")
     silo_get_at = download_run.index("get --key")
     assert silo_get_at < fallback_at
@@ -390,35 +376,14 @@ def test_disposition_workflow_resolves_magicdns_before_s3_and_has_no_upload_arti
     assert "gh run download" not in before_fallback
 
 
-_MISSING_SILO_ENDPOINT = "SILO_ENDPOINT is not set in runner environment"
-_MISSING_SILO_ENDPOINT_GUARD = (
-    'if [ -z "${SILO_ENDPOINT:-}" ]; then '
-    'echo "::error::SILO_ENDPOINT is not set in runner environment" >&2; exit 1; fi'
-)
-
-
-def test_magicdns_failure_messages_point_to_underlying_retry_reason():
-    for workflow_name, loader in (
-        ("gate-v2.yml", _load_workflow),
-        ("gate-v2-disposition.yml", _load_disposition_workflow),
-    ):
-        raw, _ = loader()
-        for job_name, job in raw["jobs"].items():
-            for step in job.get("steps", []):
-                run = str(step.get("run", ""))
-                if MAGICDNS_HELPER_RUN not in run:
-                    continue
-                assert _MISSING_SILO_ENDPOINT_GUARD in run, (workflow_name, job_name, step.get("name"))
-                messages = re.findall(r'echo "::error::([^"\n]+)" >&2', run)
-                assert _MISSING_SILO_ENDPOINT in messages, (workflow_name, job_name, step.get("name"))
-                lookup_messages = [message for message in messages if message != _MISSING_SILO_ENDPOINT]
-                assert len(lookup_messages) == 2, (workflow_name, job_name, step.get("name"), messages)
-                for message in lookup_messages:
-                    assert "Silo MagicDNS lookup failed" in message
-                    assert "MagicDNS attempt N/M failed:" in message
-                    assert "SILO_ENDPOINT" not in message
-                    assert "tailnet" not in message
-                    assert "100.100.100.100" not in message
+@pytest.mark.parametrize("workflow", [WORKFLOW, DISPOSITION_WORKFLOW], ids=["gate", "disposition"])
+def test_silo_workflows_use_system_resolution_without_dns_patches(workflow):
+    text = workflow.read_text(encoding="utf-8")
+    assert "Resolve Silo hostname via MagicDNS" not in text
+    assert "magicdns" not in text.lower()
+    assert "/etc/hosts" not in text
+    for retired in ("primary-silo-dns", "SILO_DNS_OUTCOME", "EARLY_DNS_OUTCOME"):
+        assert retired not in text
 
 
 def test_production_v2_official_actions_are_exactly_sha_pinned():
@@ -454,52 +419,15 @@ def test_gate_v2_has_no_github_artifact_actions():
     assert not hold.exists()
 
 
-def test_silo_touching_jobs_resolve_magicdns_before_s3():
+def test_gate_terminal_archive_still_runs_when_primary_is_skipped():
     raw, _ = _load_workflow()
-    text = WORKFLOW.read_text(encoding="utf-8")
-    assert text.count("100.100.100.100") >= 4
-    for job_name in ("primary", "gate", "ledger"):
-        steps = raw["jobs"][job_name]["steps"]
-        names = [step.get("name") for step in steps]
-        assert "Resolve Silo hostname via MagicDNS" in names
-        dns_index = names.index("Resolve Silo hostname via MagicDNS")
-        first_transfer = None
-        for index, step in enumerate(steps):
-            run = str(step.get("run", ""))
-            if "$SILO_EXEC" not in run:
-                continue
-            if any(token in run for token in (" put ", " put-dir ", " get ", " resolve")):
-                first_transfer = index
-                break
-        assert first_transfer is not None, job_name
-        assert dns_index < first_transfer, job_name
-        dns = steps[dns_index]
-        assert "id -u" in dns["run"]
-        assert "100.100.100.100" in dns["run"]
-        assert MAGICDNS_HELPER_RUN in dns["run"]
-        assert "--silo-store \"$SILO_STORE\"" in dns["run"]
-
-    # gate#185: Upload terminal is if: always() and needs /etc/hosts. Skipping
-    # MagicDNS whenever primary is skipped made exempt PRs fail ledger.
-    # Self-hosted same-repo still has tailnet; hosted/fork stay off.
-    gate_dns = next(s for s in raw["jobs"]["gate"]["steps"] if s.get("name") == "Resolve Silo hostname via MagicDNS")
-    gate_runs_on = str(raw["jobs"]["gate"]["runs-on"])
-    self_hosted_cond = gate_runs_on.split("&& fromJSON", 1)[0]
-    for token in (RUNNER_GUARD, CONTROL_RUNNER_GUARD):
+    gate = raw["jobs"]["gate"]
+    self_hosted_cond = gate["runs-on"].split("&& fromJSON", 1)[0]
+    for token in (RUNNER_GUARD, CONTROL_RUNNER_GUARD, FORK_GUARD):
         assert token in self_hosted_cond, token
-        assert token in gate_dns["if"], token
-    assert gate_dns["if"] == (
-        "${{ always() && inputs.runner == 'self' && "
-        "inputs.control_runner != 'github-hosted' && "
-        "github.event.pull_request.head.repo.full_name == github.repository }}"
-    )
-    assert FORK_GUARD in gate_dns["if"]
-    assert "needs.primary.result != 'skipped'" not in str(gate_dns.get("if", ""))
-
-    primary_dns = next(s for s in raw["jobs"]["primary"]["steps"] if s.get("name") == "Resolve Silo hostname via MagicDNS")
-    assert primary_dns["if"] == "${{ always() && steps.primary-silo-source.outcome == 'success' }}"
-    ledger_dns = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Resolve Silo hostname via MagicDNS")
-    assert ledger_dns["if"] == "always()"
+    steps = {step.get("id"): step for step in gate["steps"]}
+    assert steps["upload-gate-terminal"]["if"] == "always()"
+    assert steps["retry-upload-gate-terminal"]["if"] == "always() && steps.upload-gate-terminal.outcome == 'failure'"
 
 
 def test_silo_store_env_aligns_with_job_checkout_path():
@@ -537,10 +465,7 @@ def test_silo_store_env_aligns_with_job_checkout_path():
         assert {"scripts/silo_store.py", "scripts/silo_exec.sh", "scripts/archive_failure_reason.py"}.issubset(
             _sparse_env_paths(checkout)
         )
-    assert checkouts[1]["if"] == (
-        "${{ always() && (steps.primary-silo-source.outcome != 'success' "
-        "|| steps.primary-silo-dns.outcome != 'success') }}"
-    )
+    assert checkouts[1]["if"] == "${{ always() && steps.primary-silo-source.outcome != 'success' }}"
     assert {"SILO_EXEC", "SILO_STORE"}.isdisjoint(primary["env"])
 
 
