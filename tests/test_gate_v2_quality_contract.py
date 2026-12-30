@@ -30,7 +30,6 @@ from test_gate_v2_contract import (
     re,
     retry,
     run_preflight_with_compare_stub,
-    shlex,
     subprocess,
     sys,
     yaml,
@@ -578,7 +577,7 @@ def test_caller_checks_maps_action_payload_to_aggregator_state(tmp_path, outcome
         "GITHUB_OUTPUT": str(output),
         "PREFLIGHT_OUTCOME": outcome,
         "PREFLIGHT_STATUS": status,
-        "RUN_QUALITY_OUTCOME": "success",
+        "RUN_QUALITY_OUTCOME": "success", "RUN_QUALITY_TERMINATION": "passed",
         "QUALITY_ENTRY_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success",
     })
     subprocess.run(["bash", "-c", record["run"]], env=env, check=True)
@@ -620,6 +619,7 @@ def test_real_preflight_payload_reaches_workflow_and_aggregator_cli(
     workflow_env.update({
         "GITHUB_OUTPUT": str(workflow_output), "PREFLIGHT_OUTCOME": "failure",
         "PREFLIGHT_STATUS": producer_lines["preflight-result"], "RUN_QUALITY_OUTCOME": "success",
+        "RUN_QUALITY_TERMINATION": "passed",
         "QUALITY_ENTRY_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success",
     })
     subprocess.run(["bash", "-c", record["run"]], env=workflow_env, check=True)
@@ -676,9 +676,8 @@ def test_quality_publish_and_ledger_consume_roundtrip_fixture_bytes(tmp_path):
     quality = raw["jobs"]["quality"]
     publish = next(s for s in quality["steps"] if s.get("name") == "Publish v2 review ledger inputs")
     download = next(s for s in raw["jobs"]["ledger"]["steps"] if s.get("name") == "Download v2 review ledger inputs")
-    install_step = next(s for s in quality["steps"] if s.get("id") == "install")
-    assert 'telemetry finish "$status"' in install_step["run"]
-    printf = "printf '{\"ecosystem\":\"%s\",\"status\":\"%s\",\"duration_s\":%s,\"cache_hit\":%s,\"cache_scope\":%s,\"runner_name\":\"%s\",\"cache_new_bytes\":%s}\\n'"
+    start, finish = (next(s for s in quality["steps"] if s.get("id") == step_id)
+                     for step_id in ("entry-install-result-start", "entry-install-result-finish"))
 
     repo, base, head = _repo(tmp_path, 1)
     (repo / "资料").mkdir()
@@ -706,14 +705,25 @@ def test_quality_publish_and_ledger_consume_roundtrip_fixture_bytes(tmp_path):
     assert {(item["path"], item["rule"]) for item in snap["excluded_files"]} == excluded
 
     live_install = tmp_path / "live-install.json"
-    subprocess.run(
-        ["bash", "-c", f'ecosystem=uv; status=ok; start=0; end=1; cache_hit=true; cache_scope=uv-per-slot; cache_scope_json="\\"uv-per-slot\\""; RUNNER_NAME=gatehub-a1b2c3d4e5f6-slot-3; cache_new_bytes=0; {printf} '
-         '"$ecosystem" "$status" "$((end - start))" "$cache_hit" "$cache_scope_json" "$RUNNER_NAME" "$cache_new_bytes" | tee "$INSTALL_RESULT_PATH"'],
-        env={**os.environ, "INSTALL_RESULT_PATH": str(live_install)},
-        check=True,
+    (repo / "uv.lock").touch()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (tmp_path / "install_result_telemetry.py").write_bytes(
+        (REPO_ROOT / "scripts/install_result_telemetry.py").read_bytes()
     )
+    telemetry_env = {
+        **os.environ, "RUNNER_TEMP": str(tmp_path), "INSTALL_RESULT_PATH": str(live_install),
+        "GATE_INSTALL_TELEMETRY_STATE": str(tmp_path / "telemetry-state.json"),
+        "GATE_RUNNER_LANE": "self", "UV_CACHE_DIR": str(cache), "QUALITY_OUTCOME": "success",
+        "RUNNER_NAME": "gatehub-a1b2c3d4e5f6-slot-3",
+    }
+    for step in (start, finish):
+        subprocess.run(["bash", "-e", "-c", step["run"]], cwd=repo, env=telemetry_env, check=True)
     install = live_install.read_text(encoding="utf-8")
-    assert install == (LEDGER_INPUT_FIXTURE / "install-result.json").read_text(encoding="utf-8")
+    install_payload = json.loads(install)
+    assert isinstance(install_payload["duration_s"], int) and install_payload["duration_s"] >= 0
+    expected_install = json.loads((LEDGER_INPUT_FIXTURE / "install-result.json").read_text(encoding="utf-8"))
+    assert {**install_payload, "duration_s": expected_install["duration_s"]} == expected_install
 
     src = tmp_path / "producer"
     src.mkdir()

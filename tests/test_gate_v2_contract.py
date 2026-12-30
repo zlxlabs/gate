@@ -106,7 +106,6 @@ MAGICDNS_HELPER_RUN = 'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns'
 UPLOAD_ARTIFACT_ACTION = "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
 EXPECTED_ACTION_REFS = {
     "actions/checkout": "11d5960a326750d5838078e36cf38b85af677262",
-    "actions/cache": "0057852bfaa89a56745cba8c7296529d2fc39830",
     "actions/upload-artifact": "ea165f8d65b6e75b540449e92b4886f43607fa02",
 }
 # fromJSON('["self-hosted","linux","ci"]') — capture each array literal in runs-on.

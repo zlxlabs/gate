@@ -1566,9 +1566,11 @@ jobs:
           if [ "$QUALITY_ENTRY_OUTCOME" = "failure" ] || [ "$RETENTION_LINT_OUTCOME" = "failure" ]; then
             echo "caller_checks=failed" >> "$GITHUB_OUTPUT"
           elif [ "$RUN_QUALITY_TERMINATION" = "signal_terminated" ]; then
-            echo "caller_checks=signal_terminated" >> "$GITHUB_OUTPUT"
-            echo "caller_signal=$RUN_QUALITY_SIGNAL" >> "$GITHUB_OUTPUT"
-            echo "caller_exit_code=$RUN_QUALITY_EXIT_CODE" >> "$GITHUB_OUTPUT"
+            {
+              echo "caller_checks=signal_terminated"
+              echo "caller_signal=$RUN_QUALITY_SIGNAL"
+              echo "caller_exit_code=$RUN_QUALITY_EXIT_CODE"
+            } >> "$GITHUB_OUTPUT"
           elif [ "$RUN_QUALITY_OUTCOME" = "failure" ]; then
             echo "caller_checks=failed" >> "$GITHUB_OUTPUT"
           elif [ "$RUN_QUALITY_OUTCOME" = "success" ] || [ "$RETENTION_LINT_OUTCOME" = "success" ]; then
