@@ -144,7 +144,8 @@ def test_cli_non_draft_missing_primary_remains_fail_closed(
     assert terminal["reason_code"] == expected_reason
     assert terminal["gate_result"] == "unavailable"
 @pytest.mark.parametrize("verdict", ["fail", "unavailable"])
-def test_cli_exit_nonzero_for_red_or_unavailable_round(tmp_path, verdict):
+def test_cli_exit_nonzero_for_red_or_unavailable_round(tmp_path, monkeypatch, verdict):
+    _install_silo_read(monkeypatch, silo_objects=[])
     audit = _valid_scoped_primary_record(
         verdict=verdict,
         result={"findings": [{
