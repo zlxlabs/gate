@@ -78,7 +78,10 @@ def test_sparse_consumer_checkout_builds_ledger_without_repository_root(tmp_path
     )
     assert provision.returncode == 0, provision.stderr
     sparse_root = runner_temp / "_gate-ledger-consumer-src"
-    assert {p.relative_to(sparse_root).as_posix() for p in sparse_root.rglob("*") if p.is_file()} == {
+    assert {
+        p.relative_to(sparse_root).as_posix() for p in sparse_root.rglob("*")
+        if p.is_file() and p.relative_to(sparse_root).parts[0] != ".git"
+    } == {
         ".github/workflows/gate-v2.yml",
         ".github/actions/review-ledger/action.yml",
         ".github/actions/review-ledger/build_ledger.py",

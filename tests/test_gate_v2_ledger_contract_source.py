@@ -241,7 +241,7 @@ def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path
     """E2E: the workflow's REAL step body (its own env and run are the producer)
     materializes the consumer files from this repo's actual HEAD through
     the service mirror. The payload is the released consumer — bytes equal
-    `git show HEAD:<file>`, nothing else survives, runner.temp residue is
+    `git show HEAD:<file>`, no other working-tree files survive, runner.temp residue is
     cleared, the caller tree is untouched, no credential is persisted, and no
     network is used. An incomplete closure fails before the caller can run.
     """
@@ -349,9 +349,24 @@ def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path
         check=True, capture_output=True, text=True,
     )
     assert received.stdout.splitlines() == [str(workspace), str(dest)]
-    # The consumer receives just the file closure, not a Git checkout or other actions.
-    materialized = sorted(str(path.relative_to(dest)) for path in dest.rglob("*") if path.is_file())
+    # The consumer receives the file closure and its checkout metadata.
+    materialized = sorted(
+        str(path.relative_to(dest)) for path in dest.rglob("*")
+        if path.is_file() and ".git" not in path.relative_to(dest).parts
+    )
     assert materialized == sorted(CONSUMER_FILES)
-    assert not (dest / ".git").exists()
+    git_dir = dest / ".git"
+    assert (git_dir / "config").is_file()
+    for path in git_dir.rglob("*"):
+        if path.is_file():
+            contents = path.read_bytes().lower()
+            for credential in (b"fixture-token", b"extraheader", b"authorization"):
+                assert credential not in contents, (path, credential)
+    sha = _git("rev-parse", "HEAD", cwd=dest)
+    assert len(sha) == 40 and sha == snapshot_sha
     for relative in CONSUMER_FILES:
-        assert (dest / relative).read_bytes() == _git_blob("show", f"{head}:{relative}"), relative
+        blob = subprocess.run(
+            ["git", "-C", str(dest), "show", f"{sha}:{relative}"],
+            env={**os.environ, **GIT_ENV}, check=True, capture_output=True,
+        ).stdout
+        assert (dest / relative).read_bytes() == blob == _git_blob("show", f"{head}:{relative}"), relative

@@ -1091,6 +1091,7 @@ jobs:
             rm -rf -- "$consumer_dir"
             mkdir -p -- "$consumer_dir"
             cd "$GITHUB_WORKSPACE/_gate-action-src"
+            cp -a .git "$consumer_dir/.git"
             cp --parents -- \
               .github/workflows/gate-v2.yml \
               .github/actions/review-ledger/action.yml \
