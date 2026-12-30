@@ -19,7 +19,6 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github/workflows/gate-v2.yml"
-SHADOW_WORKFLOW = REPO_ROOT / ".github/workflows/gate-shadow-v2.yml"
 CHECKOUT_ACTION = "actions/checkout@"
 SCRIPT_ENV_KEY = "GATE_POLICY_TIP_FETCH_SCRIPT"
 RUN_LINE = 'bash -euo pipefail -c "$GATE_POLICY_TIP_FETCH_SCRIPT"'
@@ -132,14 +131,6 @@ def test_tip_step_sits_between_checkout_and_review_primary_in_primary_job():
     assert "[!A-Za-z0-9._/-]" in script and "*..*" in script and "[!A-Za-z0-9]*" in script
 
 
-def test_retired_shadow_shell_has_no_policy_tip_consumer_or_review_primary():
-    # gate-shadow-v2.yml is a zero-slot shell: no workflow env and no review step.
-    shadow = yaml.safe_load(SHADOW_WORKFLOW.read_text(encoding="utf-8"))
-    assert "env" not in shadow
-    text = SHADOW_WORKFLOW.read_text(encoding="utf-8")
-    assert SCRIPT_ENV_KEY not in text
-    assert "review/review-primary" not in text
-    assert "self-hosted" not in text
 
 
 def test_tip_step_writes_default_tracking_ref_on_real_fixture(tmp_path):

@@ -161,6 +161,91 @@ def _sparse_env_paths(step: dict) -> list[str]:
     return [line.strip() for line in raw.splitlines() if line.strip()]
 
 
+def test_required_gate_classifier_routing_and_outputs():
+    required_text = WORKFLOW.read_text(encoding="utf-8")
+    required_raw = yaml.safe_load(required_text)
+    assert "concurrency" not in required_raw
+    assert "--require-resolved-policy" not in required_text
+    assert "REVIEW_RESOLVED_POLICY_JSON" not in required_text
+
+    required_job = required_raw["jobs"]["classify_pr_paths"]
+    assert required_job.get("if") == "${{ always() && !(github.event_name == 'pull_request' && github.event.action == 'converted_to_draft') }}"
+    assert "needs" not in required_job
+    assert required_job["runs-on"] == required_raw["jobs"]["gate"]["runs-on"]
+    assert required_job["outputs"] == {
+        "review_expected": "${{ (steps.classify.outputs.review_expected == 'false' || steps.classify-pure-revert.outputs.pure_revert == 'true') && 'false' || 'true' }}",
+        "declared_only": "${{ steps.classify-declared.outputs.declared_only }}",
+        "quality_reusable": "${{ steps.quality-reuse-lookup.outputs.quality_reusable || steps.quality-reuse-defaults.outputs.quality_reusable }}",
+        "reuse_source_run_id": "${{ steps.quality-reuse-lookup.outputs.reuse_source_run_id || steps.quality-reuse-defaults.outputs.reuse_source_run_id }}",
+        "reuse_caller_checks": "${{ steps.quality-reuse-lookup.outputs.reuse_caller_checks || steps.quality-reuse-defaults.outputs.reuse_caller_checks }}",
+        "reuse_preflight_result": "${{ steps.quality-reuse-lookup.outputs.reuse_preflight_result || steps.quality-reuse-defaults.outputs.reuse_preflight_result }}",
+        "reuse_reason": "${{ steps.quality-reuse-lookup.outputs.reuse_reason || steps.quality-reuse-defaults.outputs.reuse_reason }}",
+    }
+
+    primary_job = required_raw["jobs"]["primary"]
+    assert primary_job["needs"] == ["classify_pr_paths", "preflight"]
+    assert primary_job["if"] == (
+        "${{ needs.preflight.result == 'success' && "
+        "needs.preflight.outputs.preflight_result == 'success' && "
+        "github.event.pull_request.draft != true && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "inputs.runner == 'self' && "
+        "needs.classify_pr_paths.outputs.review_expected != 'false' && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"' }}"
+    )
+    assert primary_job["runs-on"] == (
+        "${{ (inputs.runner == 'self' && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "startsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "endsWith(toJSON(github.event.pull_request.user.login), '\"') && "
+        "toJSON(github.event.pull_request.user.login) != '\"\"' && "
+        "toJSON(github.event.pull_request.user.login) != '\"dependabot[bot]\"') && "
+        "(inputs.extra_runner_label_review != '' && "
+        "fromJSON(format('[\"self-hosted\",\"linux\",{0}]', toJSON(inputs.extra_runner_label_review))) || "
+        "fromJSON('[\"self-hosted\",\"linux\",\"codex\"]')) || "
+        "fromJSON('[\"ubuntu-latest\"]') }}"
+    )
+
+    steps = required_job["steps"]
+    checkout_idx = next(
+        index for index, step in enumerate(steps)
+        if step.get("name") == "Checkout classify script at this workflow's own commit"
+    )
+    classify_idx = next(index for index, step in enumerate(steps) if step.get("id") == "classify")
+    defaults_step = next(step for step in steps if step.get("id") == "quality-reuse-defaults")
+    lookup_step = next(step for step in steps if step.get("id") == "quality-reuse-lookup")
+    assert checkout_idx < classify_idx
+    assert_workflow_sha_checkout(steps[checkout_idx], path="_gate-classify-src", sparse=[])
+    assert steps[checkout_idx]["env"] == {
+        "GATE_CHECKOUT_REPOSITORY": "${{ job.workflow_repository }}",
+        "GATE_CHECKOUT_REF": "${{ job.workflow_sha }}",
+        "GATE_CHECKOUT_PATH": "_gate-classify-src",
+        "GATE_GITHUB_TOKEN": "${{ github.token }}",
+    }
+    classify_step = steps[classify_idx]
+    assert classify_step["env"] == {
+        "GH_TOKEN": "${{ github.token }}",
+        "REPOSITORY": "${{ github.repository }}",
+        "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
+        "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+        "REVIEW_EXEMPT_PATHS": "${{ inputs.review_exempt_paths }}",
+    }
+    run = classify_step["run"]
+    assert "_gate-classify-src/scripts/classify_pr_reviewable_paths.py" in run
+    assert 'echo "review_expected=true" >> "$GITHUB_OUTPUT"' in run
+    assert "exit 0" in run
+    assert "compare/" in run
+    assert "review_expected=false" not in run
+    assert "pulls/" not in run
+    assert "${{ inputs.review_exempt_paths }}" not in run
+    assert defaults_step.get("if") == "always()"
+    assert "quality_reusable=false" in defaults_step["run"]
+    assert lookup_step.get("continue-on-error") is True
+
+
 def assert_workflow_sha_checkout(step: dict, *, path: str | None = None, sparse: list[str] | str | None = None) -> None:
     """Lock reusable-workflow identity + helper invocation without weakening fields.
 
