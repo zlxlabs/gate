@@ -297,7 +297,7 @@ class S3Client:
         parsed = urlparse(endpoint)
         if parsed.scheme not in ("http", "https"):
             authority = parsed.netloc.rsplit("@", 1)[-1]
-            fail(f"SILO_ENDPOINT scheme must be http or https: {parsed.scheme}://{authority}")
+            fail("SILO_ENDPOINT scheme must be http or https")
         if not parsed.hostname:
             fail("SILO_ENDPOINT must contain a hostname")
         self.tls = parsed.scheme == "https"
@@ -711,10 +711,7 @@ def resolve_magicdns(endpoint: str, nameserver: str = "100.100.100.100", timeout
             dns.sendto(packet, (nameserver, 53))
             response, _ = dns.recvfrom(4096)
     except OSError as err:
-        fail(
-            f"Silo MagicDNS lookup failed; SILO_ENDPOINT={endpoint}; "
-            f"nameserver={nameserver} ({err})"
-        )
+        fail(f"Silo MagicDNS lookup failed; error category={type(err).__name__}")
 
     if len(response) < 12 or response[:2] != query_id:
         fail("MagicDNS returned an invalid response")
