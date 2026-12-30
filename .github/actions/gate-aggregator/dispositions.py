@@ -1,37 +1,16 @@
 """Validate and consume dispositions against the exact current audit."""
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-_CONTRACT_NAME = "gate_convergence_contract"
-_CONTRACT = sys.modules.get(_CONTRACT_NAME)
-if _CONTRACT is None:
-    _CONTRACT_SPEC = importlib.util.spec_from_file_location(
-        _CONTRACT_NAME, Path(__file__).with_name("convergence_contract.py")
-    )
-    if _CONTRACT_SPEC is None or _CONTRACT_SPEC.loader is None:
-        raise ImportError("convergence contract is unavailable")
-    _CONTRACT = importlib.util.module_from_spec(_CONTRACT_SPEC)
-    sys.modules[_CONTRACT_NAME] = _CONTRACT
-    _CONTRACT_SPEC.loader.exec_module(_CONTRACT)
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
 
-_RECEIPTS_NAME = "gate_disposition_receipts"
-_RECEIPTS = sys.modules.get(_RECEIPTS_NAME)
-if _RECEIPTS is None:
-    _RECEIPTS_SPEC = importlib.util.spec_from_file_location(
-        _RECEIPTS_NAME, Path(__file__).with_name("disposition_receipts.py")
-    )
-    if _RECEIPTS_SPEC is None or _RECEIPTS_SPEC.loader is None:
-        raise ImportError("disposition receipt contract is unavailable")
-    _RECEIPTS = importlib.util.module_from_spec(_RECEIPTS_SPEC)
-    sys.modules[_RECEIPTS_NAME] = _RECEIPTS
-    _RECEIPTS_SPEC.loader.exec_module(_RECEIPTS)
-
-from gate_convergence_contract import (
+from convergence_contract import (
     DEFERRED_RECEIPT_REJECT_REASON, DISPOSITION_KINDS, DISPOSITION_RECEIPT_SCHEMA_VERSION,
     P1_SEVERITIES, SUPPORTED_TIERS,
     CanonicalPrimary, DispositionAudit, DispositionReceipt, DispositionStatus,
@@ -41,7 +20,7 @@ from gate_convergence_contract import (
     _sha256, _stable_primary_matches, canonical_finding_key,
     counterevidence_argv_reason, narrow_stable_key_matches_by_id,
 )
-from gate_disposition_receipts import _counterevidence_reason, _tracking_issue_reason
+from disposition_receipts import _counterevidence_reason, _tracking_issue_reason
 
 
 def _scope_errors(scope: Scope) -> list[str]:

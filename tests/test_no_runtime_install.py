@@ -10,7 +10,7 @@ grep 永远追不上下一个取包工具。本文件用四层锁：
 
 1. test_entry_set_is_closed — 入口清单本身是闭集（glob 发现 == 允许列表）。
 2. test_entries_import_only_stdlib_and_repo — 每个入口只许导入标准库与
-   仓内 scripts 包；任何第三方 SDK 导入（含 S3 SDK）在 diff 期变红。
+   仓内模块；任何第三方 SDK 导入（含 S3 SDK）在 diff 期变红。
 3. test_entries_contain_no_runtime_fetch — 入口文本不得出现取包启动器。
 4. test_silo_cli_never_consults_package_manager / test_stdlib_client_end_to_end
    — 动态层：断言聚合器实际发出的 argv，并在“缓存为空 + 假 uv 在 PATH
@@ -58,8 +58,8 @@ ENTRY_FILES = {
     ".github/actions/gate-aggregator/disposition_receipts.py": "被处置裁决模块加载的回执句法模块",
     ".github/actions/gate-aggregator/dispositions.py": "收敛状态机调用的处置裁决与消费模块",
     ".github/actions/gate-aggregator/gate_action.py": "gate_action 判定与覆盖规则模块（聚合器/convergence/签发器共享，file-size ratchet 拆分，dlg-20261120-180704-d7a06b seq=3）",
-    ".github/actions/gate-aggregator/followup_round.py": "primary 槽 follow-up 决策 CLI（gate-v2 注入步骤 python3 直执行，仅标准库+spec 加载仓内聚合器，dlg-20261121-105548-30ad72）",
-    ".github/actions/gate-aggregator/carry_findings.py": "被聚合器 spec 加载的 previous-context open_findings 投影模块（非独立入口，仅标准库，dlg-20261121-113103-7af1cd）",
+    ".github/actions/gate-aggregator/followup_round.py": "primary 槽 follow-up 决策 CLI（gate-v2 注入步骤）",
+    ".github/actions/gate-aggregator/carry_findings.py": "previous-context open_findings projection",
     ".github/actions/gate-aggregator/counterevidence_argv.py": "被聚合器与回执签发器共享的 argv 契约",
     ".github/actions/gate-aggregator/behavior_counterevidence.py": "G1 并行 behavior_replay 句法契约（尚未接入 workflow，被 actions glob 发现）",
     # quality 槽：非门禁 advisory（缺包时退化，不取包）。
@@ -141,15 +141,6 @@ IMPORT_ALLOWLIST_EXTRA = frozenset({
     "__future__",
     "scripts",
     "scrub_outbound",
-    "gate_convergence_contract",
-    "gate_disposition_receipts",
-    "gate_dispositions",
-    "gate_aggregate_models",
-    "gate_disposition_projection",
-    "gate_finding_relations",
-    "gate_aggregate_decision",
-    "gate_aggregate_rendering",
-    "gate_arbiter_release",
     "review_ledger_arbiter_release",
 })
 
@@ -190,11 +181,15 @@ def _imports_of(path: Path) -> set[str]:
 
 def test_entries_import_only_stdlib_and_repo():
     allowed = set(sys.stdlib_module_names) | IMPORT_ALLOWLIST_EXTRA
+    aggregator_dir = Path(".github/actions/gate-aggregator")
+    siblings = {Path(rel).stem for rel in ENTRY_FILES if Path(rel).parent == aggregator_dir}
     violations: dict[str, list[str]] = {}
     for rel in sorted(ENTRY_FILES):
-        if not rel.endswith(".py"):
+        path = Path(rel)
+        if path.suffix != ".py":
             continue
-        foreign = sorted(_imports_of(ROOT / rel) - allowed)
+        local = siblings if path.parent == aggregator_dir else set()
+        foreign = sorted(_imports_of(ROOT / rel) - allowed - local)
         if foreign:
             violations[rel] = foreign
     assert not violations, (

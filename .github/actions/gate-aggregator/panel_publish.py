@@ -8,12 +8,17 @@ import json
 import os
 import re
 import socket
+import sys
 import time
 import urllib.error
 from pathlib import Path
 from typing import Any, Optional
 
-from gate_aggregate_models import (
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
+from aggregate_models import (
     GATE_RESULT_DOMAIN, PANEL_DELIVERY_KIND, PANEL_DELIVERY_SCHEMA_VERSION,
     PANEL_MARKER, TERMINAL_CLASSIFICATION_DOMAIN, TERMINAL_REASON_DOMAIN,
     Identity, Outcome, _ACTIVE_PUBLISH_BUDGET, _PublishBudget, _PublishBudgetExhausted,

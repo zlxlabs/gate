@@ -714,7 +714,7 @@ def test_effective_remaining_is_what_the_gate_adjudicates():
 
 def test_release_stays_bound_to_audit_digest():
     """A different audit byte digest (new head's audit) does not consume the old release."""
-    from gate_aggregate_decision import _applied_arbiter_release
+    from decision import _applied_arbiter_release
 
     audit = _audit()
     other = copy.deepcopy(audit)

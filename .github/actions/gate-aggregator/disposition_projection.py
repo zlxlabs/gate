@@ -1,21 +1,16 @@
 """Pure projection of the disposition-receipt audit into terminal data."""
 from __future__ import annotations
 
-import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
 
-_CONVERGENCE_NAME = "gate_convergence_from_aggregate"
-_CONVERGENCE = sys.modules.get(_CONVERGENCE_NAME)
-if _CONVERGENCE is None:
-    _CONVERGENCE_SPEC = importlib.util.spec_from_file_location(
-        _CONVERGENCE_NAME, Path(__file__).with_name("convergence.py")
-    )
-    assert _CONVERGENCE_SPEC and _CONVERGENCE_SPEC.loader
-    _CONVERGENCE = importlib.util.module_from_spec(_CONVERGENCE_SPEC)
-    sys.modules[_CONVERGENCE_NAME] = _CONVERGENCE
-    _CONVERGENCE_SPEC.loader.exec_module(_CONVERGENCE)
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
+import convergence as _CONVERGENCE
+
 
 def empty_disposition_receipt_audit() -> dict[str, Any]:
     """Default receipt-consumption block for a run without current receipts."""

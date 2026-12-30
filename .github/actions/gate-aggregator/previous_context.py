@@ -16,81 +16,20 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from gate_aggregate_decision import _convergence_scope_from_audit
-from gate_aggregate_models import Identity, Outcome, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_TERMINAL_TIER
-from gate_finding_relations import (
+_MODULE_DIR = Path(__file__).resolve().parent
+GATE_ROOT = _MODULE_DIR.parents[2]
+if str(_MODULE_DIR) not in sys.path:
+    sys.path.insert(0, str(_MODULE_DIR))
+
+import convergence as _CONVERGENCE
+from aggregate_models import Identity, Outcome, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_TERMINAL_TIER
+from decision import _convergence_scope_from_audit
+from finding_relations import (
     PREVIOUS_FINDING_LIMIT, _LATEST_LEDGER_DEGRADE, _LEDGER_LATEST_OBJECT,
     _LEDGER_LATEST_PREFIX, _clip_text, _consume_explicit_withdrawals,
     _degrade_previous_round, apply_finding_relation,
 )
 
-_MODELS_NAME = "gate_aggregate_models"
-_MODELS = sys.modules.get(_MODELS_NAME)
-if _MODELS is None:
-    _MODELS_SPEC = importlib.util.spec_from_file_location(
-        _MODELS_NAME, Path(__file__).with_name("aggregate_models.py")
-    )
-    assert _MODELS_SPEC and _MODELS_SPEC.loader
-    _MODELS = importlib.util.module_from_spec(_MODELS_SPEC)
-    sys.modules[_MODELS_NAME] = _MODELS
-    _MODELS_SPEC.loader.exec_module(_MODELS)
-
-_FINDING_RELATIONS_NAME = "gate_finding_relations"
-_FINDING_RELATIONS = sys.modules.get(_FINDING_RELATIONS_NAME)
-if _FINDING_RELATIONS is None:
-    _FINDING_RELATIONS_SPEC = importlib.util.spec_from_file_location(
-        _FINDING_RELATIONS_NAME, Path(__file__).with_name("finding_relations.py")
-    )
-    assert _FINDING_RELATIONS_SPEC and _FINDING_RELATIONS_SPEC.loader
-    _FINDING_RELATIONS = importlib.util.module_from_spec(_FINDING_RELATIONS_SPEC)
-    sys.modules[_FINDING_RELATIONS_NAME] = _FINDING_RELATIONS
-    _FINDING_RELATIONS_SPEC.loader.exec_module(_FINDING_RELATIONS)
-
-_CONVERGENCE_NAME = "gate_convergence_from_aggregate"
-_CONVERGENCE = sys.modules.get(_CONVERGENCE_NAME)
-if _CONVERGENCE is None:
-    _CONVERGENCE_SPEC = importlib.util.spec_from_file_location(
-        _CONVERGENCE_NAME, Path(__file__).with_name("convergence.py")
-    )
-    assert _CONVERGENCE_SPEC and _CONVERGENCE_SPEC.loader
-    _CONVERGENCE = importlib.util.module_from_spec(_CONVERGENCE_SPEC)
-    sys.modules[_CONVERGENCE_NAME] = _CONVERGENCE
-    _CONVERGENCE_SPEC.loader.exec_module(_CONVERGENCE)
-
-_GATE_IO_NAME = "gate_aggregate_io"
-_GATE_IO = sys.modules.get(_GATE_IO_NAME)
-if _GATE_IO is None:
-    _GATE_IO_SPEC = importlib.util.spec_from_file_location(
-        _GATE_IO_NAME, Path(__file__).with_name("gate_io.py")
-    )
-    assert _GATE_IO_SPEC and _GATE_IO_SPEC.loader
-    _GATE_IO = importlib.util.module_from_spec(_GATE_IO_SPEC)
-    sys.modules[_GATE_IO_NAME] = _GATE_IO
-    _GATE_IO_SPEC.loader.exec_module(_GATE_IO)
-
-_TERMINAL_HISTORY_NAME = "gate_terminal_history"
-_TERMINAL_HISTORY = sys.modules.get(_TERMINAL_HISTORY_NAME)
-if _TERMINAL_HISTORY is None:
-    _TERMINAL_HISTORY_SPEC = importlib.util.spec_from_file_location(
-        _TERMINAL_HISTORY_NAME, Path(__file__).with_name("terminal_history.py")
-    )
-    assert _TERMINAL_HISTORY_SPEC and _TERMINAL_HISTORY_SPEC.loader
-    _TERMINAL_HISTORY = importlib.util.module_from_spec(_TERMINAL_HISTORY_SPEC)
-    sys.modules[_TERMINAL_HISTORY_NAME] = _TERMINAL_HISTORY
-    _TERMINAL_HISTORY_SPEC.loader.exec_module(_TERMINAL_HISTORY)
-
-_CARRY_FINDINGS_NAME = "gate_carry_findings_from_aggregate"
-_CARRY_FINDINGS = sys.modules.get(_CARRY_FINDINGS_NAME)
-if _CARRY_FINDINGS is None:
-    _CARRY_FINDINGS_SPEC = importlib.util.spec_from_file_location(
-        _CARRY_FINDINGS_NAME, Path(__file__).with_name("carry_findings.py")
-    )
-    assert _CARRY_FINDINGS_SPEC and _CARRY_FINDINGS_SPEC.loader
-    _CARRY_FINDINGS = importlib.util.module_from_spec(_CARRY_FINDINGS_SPEC)
-    sys.modules[_CARRY_FINDINGS_NAME] = _CARRY_FINDINGS
-    _CARRY_FINDINGS_SPEC.loader.exec_module(_CARRY_FINDINGS)
-
-GATE_ROOT = Path(__file__).resolve().parents[3]
 _ANCHOR_TIMEOUT_S = 30
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@", re.MULTILINE)
 

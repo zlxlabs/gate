@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import ast
 import base64
 import importlib.util
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -14,8 +12,7 @@ from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1]
-AGGREGATOR = ROOT / ".github/actions/gate-aggregator"
+from _gate_aggregator_support import AGGREGATOR, ROOT, sibling_imports
 SPLIT_MODULES = {
     "aggregate_models.py",
     "disposition_projection.py",
@@ -51,31 +48,6 @@ def _aggregate_module():
 AGG = _aggregate_module()
 
 
-def _local_dependencies(path: Path) -> set[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    dependencies = set()
-    canonical_to_file = {
-        "gate_aggregate_models": "aggregate_models.py",
-        "gate_disposition_projection": "disposition_projection.py",
-        "gate_finding_relations": "finding_relations.py",
-        "gate_aggregate_decision": "decision.py",
-        "gate_aggregate_io": "gate_io.py",
-        "gate_terminal_history": "terminal_history.py",
-        "gate_previous_context": "previous_context.py",
-        "gate_aggregate_rendering": "rendering.py",
-        "gate_panel_publish": "panel_publish.py",
-    }
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in canonical_to_file:
-            dependencies.add(canonical_to_file[node.module])
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr == "with_name" and node.args and isinstance(node.args[0], ast.Constant):
-                target = node.args[0].value
-                if target in canonical_to_file.values():
-                    dependencies.add(target)
-    return dependencies
-
-
 def test_exceptions_are_test_only_and_nine_split_modules_form_a_dag():
     exceptions = json.loads((ROOT / ".file-size-exceptions.json").read_text(encoding="utf-8"))
     exception_paths = {item["path"] for item in exceptions}
@@ -84,7 +56,7 @@ def test_exceptions_are_test_only_and_nine_split_modules_form_a_dag():
     assert exception_paths == set()
 
     paths = {name: AGGREGATOR / name for name in SPLIT_MODULES}
-    graph = {name: _local_dependencies(path) & SPLIT_MODULES for name, path in paths.items()}
+    graph = {name: sibling_imports(path) & SPLIT_MODULES for name, path in paths.items()}
     visiting: set[str] = set()
     visited: set[str] = set()
 
@@ -101,7 +73,7 @@ def test_exceptions_are_test_only_and_nine_split_modules_form_a_dag():
     for name in SPLIT_MODULES:
         visit(name)
 
-    rendering_dependencies = _local_dependencies(paths["rendering.py"])
+    rendering_dependencies = sibling_imports(paths["rendering.py"])
     assert not (rendering_dependencies & FORBIDDEN_RENDER_IMPORTS)
 
 
@@ -126,7 +98,7 @@ def _publish_only_argv(tmp_path: Path) -> list[str]:
 
 
 def test_main_keeps_aggregate_monkeypatch_ports_live(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    assert AGG._PANEL_PUBLISH.__name__ == "gate_panel_publish"
+    assert AGG._PANEL_PUBLISH is importlib.import_module("panel_publish")
     calls: list[str] = []
     panel_path = tmp_path / "panel.json"
     argv = _publish_only_argv(tmp_path) + ["--panel-delivery-path", str(panel_path)]
@@ -156,7 +128,7 @@ def test_main_keeps_aggregate_monkeypatch_ports_live(monkeypatch: pytest.MonkeyP
 def test_main_uses_aggregate_post_status_and_delivery_write_patches(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ):
-    assert AGG._PANEL_PUBLISH.__name__ == "gate_panel_publish"
+    assert AGG._PANEL_PUBLISH is importlib.import_module("panel_publish")
     calls: list[str] = []
     argv = _publish_only_argv(tmp_path) + ["--panel-delivery-path", str(tmp_path / "receipt.json")]
 
@@ -235,7 +207,8 @@ spec = importlib.util.spec_from_file_location("isolated_aggregate", path)
 agg = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = agg
 spec.loader.exec_module(agg)
-rendering = sys.modules["gate_aggregate_rendering"]
+import rendering
+assert agg._RENDERING is rendering
 outcome = agg.Outcome(ok=True)
 summary_path = Path(tempfile.mkdtemp()) / "summary.md"
 agg._finish(outcome, str(summary_path))
@@ -280,7 +253,5 @@ print(json.dumps({"summary": base64.b64encode(summary).decode(),
     assert base64.b64decode(payload["receipt_aggregate"]) == base64.b64decode(payload["receipt_panel"])
 
 
-def test_aggregate_canonical_loader_names_every_split_module():
-    text = (AGGREGATOR / "aggregate.py").read_text(encoding="utf-8")
-    loaded = set(re.findall(r'Path\(__file__\)\.with_name\("([^"]+\.py)"\)', text))
-    assert SPLIT_MODULES <= loaded
+def test_aggregate_imports_every_split_module():
+    assert SPLIT_MODULES <= sibling_imports(AGGREGATOR / "aggregate.py")

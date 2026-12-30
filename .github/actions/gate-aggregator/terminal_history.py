@@ -5,13 +5,18 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Optional
 
-from gate_aggregate_models import (
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
+from aggregate_models import (
     GATE_RESULT_DOMAIN, HistoryLoad, Identity,
     MAX_TARGETED_HISTORY_RUNS, Outcome, PANEL_HISTORY_ROW_SCHEMA_VERSION,
     PRIMARY_SKIP_REASON_DOMAIN, SILO_CLI_CALL_TIMEOUT_SECONDS, SILO_TERMINAL_TIER,

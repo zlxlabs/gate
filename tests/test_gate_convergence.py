@@ -11,26 +11,14 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / ".github" / "actions" / "gate-aggregator" / "convergence.py"
-ARGV_MODULE_PATH = ROOT / ".github" / "actions" / "gate-aggregator" / "counterevidence_argv.py"
-ARGV_VECTORS_PATH = ROOT / ".github" / "actions" / "gate-aggregator" / "counterevidence_argv_v1_vectors.json"
-# Match the aggregate loader so both consumers share the Scope class.
-_CONV_MODULE_NAME = "gate_convergence_from_aggregate"
+AGGREGATOR = ROOT / ".github" / "actions" / "gate-aggregator"
+ARGV_MODULE_PATH = AGGREGATOR / "counterevidence_argv.py"
+ARGV_VECTORS_PATH = AGGREGATOR / "counterevidence_argv_v1_vectors.json"
 
+if str(AGGREGATOR) not in sys.path:
+    sys.path.insert(0, str(AGGREGATOR))
 
-def _module():
-    existing = sys.modules.get(_CONV_MODULE_NAME)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(_CONV_MODULE_NAME, MODULE_PATH)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-CONV = _module()
+import convergence as CONV
 
 
 def _scope(*, tier="personal", **changes):

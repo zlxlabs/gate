@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any, Optional
 
-from scripts.scrub_outbound import runtime_values_from_environment, scrub_for_publish
+_MODULE_DIR = Path(__file__).resolve().parent
+for _path in (_MODULE_DIR.parents[2], _MODULE_DIR):
+    if str(_path) not in sys.path:
+        sys.path.insert(0, str(_path))
 
-from gate_aggregate_models import (
+from aggregate_models import (
     FINDING_SUMMARY_MAX_FINDINGS, FINDING_SUMMARY_MAX_TITLE_CHARS,
     FINDING_SUMMARY_UNAVAILABLE, PANEL_BUCKET_BY_GATE_RESULT, PANEL_MARKER,
     PRIMARY_BUDGET_EXHAUSTED_EXIT_CODE, PRIMARY_BUDGET_EXHAUSTED_REASON,
@@ -17,6 +21,7 @@ from gate_aggregate_models import (
     _FINDING_SUMMARY_COLUMNS,
     Identity, Outcome, _is_strict_int,
 )
+from scripts.scrub_outbound import runtime_values_from_environment, scrub_for_publish
 
 REASON_CODE_EXPLANATIONS = {
     "disposition_resolved": (

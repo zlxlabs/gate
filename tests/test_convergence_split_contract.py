@@ -30,9 +30,9 @@ def _load_convergence(name: str):
 
 def test_split_modules_share_single_dataclass_identity():
     convergence = _load_convergence("gate_convergence_split_identity_test")
-    contract = sys.modules["gate_convergence_contract"]
-    receipts = sys.modules["gate_disposition_receipts"]
-    dispositions = sys.modules["gate_dispositions"]
+    contract = importlib.import_module("convergence_contract")
+    receipts = importlib.import_module("disposition_receipts")
+    dispositions = importlib.import_module("dispositions")
 
     assert convergence.Scope is contract.Scope
     assert convergence.DispositionReceipt is contract.DispositionReceipt
@@ -95,13 +95,13 @@ receipt = convergence.DispositionReceipt(
     tracking_issue="#453",
 )
 parsed = convergence.parse_disposition_receipt(receipt.as_dict())
-contract = sys.modules["gate_convergence_contract"]
+import convergence_contract as contract
 assert isinstance(parsed, contract.DispositionReceipt)
 assert second.DispositionReceipt is contract.DispositionReceipt
 print(json.dumps({"receipt": parsed.as_dict(), "single_class_identity": True}))
 '''
     completed = subprocess.run(
-        [sys.executable, "-c", script],
+        [sys.executable, "-I", "-c", script],
         cwd=tmp_path,
         check=False,
         capture_output=True,

@@ -1,25 +1,16 @@
 """Disposition receipt parsing and evidence syntax validation."""
 from __future__ import annotations
 
-import importlib.util
 import re
 import sys
 from pathlib import Path
 from typing import Any
 
-_CONTRACT_NAME = "gate_convergence_contract"
-_CONTRACT = sys.modules.get(_CONTRACT_NAME)
-if _CONTRACT is None:
-    _CONTRACT_SPEC = importlib.util.spec_from_file_location(
-        _CONTRACT_NAME, Path(__file__).with_name("convergence_contract.py")
-    )
-    if _CONTRACT_SPEC is None or _CONTRACT_SPEC.loader is None:
-        raise ImportError("convergence contract is unavailable")
-    _CONTRACT = importlib.util.module_from_spec(_CONTRACT_SPEC)
-    sys.modules[_CONTRACT_NAME] = _CONTRACT
-    _CONTRACT_SPEC.loader.exec_module(_CONTRACT)
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
 
-from gate_convergence_contract import (  # noqa: E402
+from convergence_contract import (
     DISPOSITION_RECEIPT_KIND, DispositionReceipt, ReceiptValidationError,
     _nonempty_text, counterevidence_argv_reason,
 )
@@ -60,16 +51,9 @@ def parse_disposition_receipt(payload: Any) -> DispositionReceipt:
 
 
 def _behavior_gate_replay_reason(evidence: dict[str, Any]) -> str | None:
-    name = "gate_behavior_counterevidence"
-    module = sys.modules.get(name)
-    if module is None:
-        spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name("behavior_counterevidence.py"))
-        if spec is None or spec.loader is None:
-            raise ImportError("behavior counterevidence contract is unavailable")
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[name] = module
-        spec.loader.exec_module(module)
-    return module.behavior_gate_replay_reason(evidence)
+    from behavior_counterevidence import behavior_gate_replay_reason
+
+    return behavior_gate_replay_reason(evidence)
 
 
 def _counterevidence_reason(receipt: DispositionReceipt) -> str | None:

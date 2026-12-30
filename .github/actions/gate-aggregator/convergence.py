@@ -2,48 +2,16 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-_CONTRACT_NAME = "gate_convergence_contract"
-_CONTRACT = sys.modules.get(_CONTRACT_NAME)
-if _CONTRACT is None:
-    _CONTRACT_SPEC = importlib.util.spec_from_file_location(
-        _CONTRACT_NAME, Path(__file__).with_name("convergence_contract.py")
-    )
-    if _CONTRACT_SPEC is None or _CONTRACT_SPEC.loader is None:
-        raise ImportError("convergence contract is unavailable")
-    _CONTRACT = importlib.util.module_from_spec(_CONTRACT_SPEC)
-    sys.modules[_CONTRACT_NAME] = _CONTRACT
-    _CONTRACT_SPEC.loader.exec_module(_CONTRACT)
+# The disposition workflow also loads this file by path from a sparse checkout.
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
 
-_RECEIPTS_NAME = "gate_disposition_receipts"
-_RECEIPTS = sys.modules.get(_RECEIPTS_NAME)
-if _RECEIPTS is None:
-    _RECEIPTS_SPEC = importlib.util.spec_from_file_location(
-        _RECEIPTS_NAME, Path(__file__).with_name("disposition_receipts.py")
-    )
-    if _RECEIPTS_SPEC is None or _RECEIPTS_SPEC.loader is None:
-        raise ImportError("disposition receipt contract is unavailable")
-    _RECEIPTS = importlib.util.module_from_spec(_RECEIPTS_SPEC)
-    sys.modules[_RECEIPTS_NAME] = _RECEIPTS
-    _RECEIPTS_SPEC.loader.exec_module(_RECEIPTS)
-
-_DISPOSITIONS_NAME = "gate_dispositions"
-_DISPOSITIONS = sys.modules.get(_DISPOSITIONS_NAME)
-if _DISPOSITIONS is None:
-    _DISPOSITIONS_SPEC = importlib.util.spec_from_file_location(
-        _DISPOSITIONS_NAME, Path(__file__).with_name("dispositions.py")
-    )
-    if _DISPOSITIONS_SPEC is None or _DISPOSITIONS_SPEC.loader is None:
-        raise ImportError("disposition decision module is unavailable")
-    _DISPOSITIONS = importlib.util.module_from_spec(_DISPOSITIONS_SPEC)
-    sys.modules[_DISPOSITIONS_NAME] = _DISPOSITIONS
-    _DISPOSITIONS_SPEC.loader.exec_module(_DISPOSITIONS)
-
-from gate_convergence_contract import (
+from convergence_contract import (
     CANONICAL_AUDIT_DIGEST_FINDING_FIELDS, CANONICAL_AUDIT_DIGEST_SCOPE_FIELDS,
     COUNTEREVIDENCE_ARGV_CONTRACT_VERSION, COUNTEREVIDENCE_ARGV_TEMPLATE,
     COUNTEREVIDENCE_RERUN_TIMEOUT_S, DEFERRED_RECEIPT_REJECT_REASON,
@@ -61,11 +29,11 @@ from gate_convergence_contract import (
     coverable_matches, counterevidence_argv_reason, deferred_gate_rejected,
     gate_coverable, gate_coverable_error, narrow_stable_key_matches_by_id,
 )
-from gate_disposition_receipts import (
+from disposition_receipts import (
     _behavior_gate_replay_reason, _counterevidence_reason, _tracking_issue_reason,
     parse_disposition_receipt,
 )
-from gate_dispositions import (
+from dispositions import (
     _actionable_disposition_reason, _ambiguous_finding_key_status,
     _disposition_status, _legacy_disposition_stub,
     _scope_errors, disposition_status, record_dispositions, validate_disposition_receipt,

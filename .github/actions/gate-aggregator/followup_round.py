@@ -25,31 +25,20 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_MODULE_DIR = str(Path(__file__).resolve().parent)
+if _MODULE_DIR not in sys.path:
+    sys.path.insert(0, _MODULE_DIR)
+
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 # User lock (gate-hub#2649): round 1 stays full review; follow-up treatment
 # starts at r >= 2 now that gate-hub PR #3013 removed the upstream blockers.
 MIN_FOLLOWUP_ROUND = 2
-# Sibling-aggregator module name for the spec load below. Plain `import
-# aggregate` would trip the entry-import allowlist scan (stdlib + scripts
-# package only); sibling modules are loaded through importlib specs all over
-# this directory (aggregate.py loads convergence.py the same way).
-_AGGREGATE_MODULE_NAME = "gate_followup_aggregate"
 
 
 def _load_aggregate():
-    import importlib.util
+    import aggregate
 
-    existing = sys.modules.get(_AGGREGATE_MODULE_NAME)
-    if existing is not None:
-        return existing
-    spec = importlib.util.spec_from_file_location(
-        _AGGREGATE_MODULE_NAME, Path(__file__).with_name("aggregate.py"),
-    )
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    return aggregate
 
 
 def _prior_canonical_rows(rows: list[dict[str, Any]], run_id: int) -> list[dict[str, Any]]:
