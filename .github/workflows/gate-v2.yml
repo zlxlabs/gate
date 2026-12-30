@@ -2387,10 +2387,11 @@ jobs:
           source_dir="${RUNNER_TEMP:?}/$GATE_CHECKOUT_PATH"
           silo_store="$source_dir/scripts/silo_store.py"
           silo_exec="$source_dir/scripts/silo_exec.sh"
-          if [ "$EARLY_CHECKOUT_OUTCOME" != success ] || [ ! -f "$silo_store" ] || [ ! -f "$silo_exec" ] || [ ! -f "$source_dir/scripts/archive_failure_reason.py" ] || [ ! -f "$source_dir/scripts/scrub_outbound.py" ]; then
+          if [ "$EARLY_CHECKOUT_OUTCOME" != success ] || [ ! -f "$silo_store" ] || [ ! -f "$silo_exec" ] || [ ! -f "$source_dir/scripts/scrub_outbound.py" ]; then
             printf 'SILO_STORE=%s\nSILO_EXEC=%s\n' "$silo_store" "$silo_exec" >> "$GITHUB_ENV"
             (
               set -euo pipefail
+              rm -f -- "${RUNNER_TEMP}/gate_bounded_retry.py"
               rm -rf -- "$source_dir"
               trap 'rm -rf -- "$source_dir"' ERR
               export GITHUB_WORKSPACE="$RUNNER_TEMP"

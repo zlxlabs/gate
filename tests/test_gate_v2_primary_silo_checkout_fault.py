@@ -165,11 +165,19 @@ def test_silo_setup_failure_preserves_verdict_and_reports_deferred_archives(tmp_
     # Persistent failure in the conditional recovery step still preserves the
     # partial-checkout cleanup and leaves the verdict / deferred rows intact.
     early_checkout_outcome = "failure" if fault == "checkout" else "success"
+    saved_stub = (runner_temp / "gate_bounded_retry.py").read_text(encoding="utf-8")
+    recovery_bootstrap = (
+        'test ! -e "${RUNNER_TEMP}/gate_bounded_retry.py"\n'
+        "cat > \"${RUNNER_TEMP}/gate_bounded_retry.py\" <<'PY'\n"
+        f"{saved_stub}"
+        "PY\n"
+    )
     recovered = run(
         steps[recovery],
         {
             **setup_env,
             **silo_env,
+            "GATE_SOURCE_BOOTSTRAP_SCRIPT": recovery_bootstrap if fault == "checkout" else ":",
             "SILO_ENDPOINT": "https://fixture.invalid",
             "EARLY_CHECKOUT_OUTCOME": early_checkout_outcome,
             "EARLY_DNS_OUTCOME": dns_outcome,
@@ -238,7 +246,7 @@ def test_silo_recovery_restores_transient_early_faults_and_skips_happy_path(
         for name in ("silo_store.py", "silo_exec.sh", "archive_failure_reason.py", "scrub_outbound.py"):
             (silo_dir / name).write_text("# present\n", encoding="utf-8")
 
-    (runner_temp / "gate_bounded_retry.py").write_text(
+    stub_retry = (
         "import json, os, sys\nfrom pathlib import Path\n"
         "log = Path(os.environ['RUNNER_TEMP'], 'calls.jsonl')\n"
         "with log.open('a', encoding='utf-8') as f:\n"
@@ -252,9 +260,22 @@ def test_silo_recovery_restores_transient_early_faults_and_skips_happy_path(
         "if sys.argv[1] == 'magicdns':\n"
         "    print('100.64.0.42 silo.recovery.invalid')\n"
         "    sys.exit(0)\n"
-        "sys.exit(99)\n",
-        encoding="utf-8",
+        "sys.exit(99)\n"
     )
+    if expect_checkout:
+        # Leave a corrupt/partial bootstrap script from the failed early checkout;
+        # recovery must delete it before calling GATE_SOURCE_BOOTSTRAP_SCRIPT.
+        (runner_temp / "gate_bounded_retry.py").write_text("CORRUPT PARTIAL SCRIPT\n", encoding="utf-8")
+        bootstrap_script = (
+            'test ! -e "${RUNNER_TEMP}/gate_bounded_retry.py"\n'
+            'echo refreshed > "${RUNNER_TEMP}/bootstrap-refreshed"\n'
+            "cat > \"${RUNNER_TEMP}/gate_bounded_retry.py\" <<'PY'\n"
+            f"{stub_retry}"
+            "PY\n"
+        )
+    else:
+        (runner_temp / "gate_bounded_retry.py").write_text(stub_retry, encoding="utf-8")
+        bootstrap_script = ":"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     # Intercept non-root /etc/hosts writes without mutating the real host file.
@@ -278,7 +299,7 @@ def test_silo_recovery_restores_transient_early_faults_and_skips_happy_path(
         "GITHUB_WORKSPACE": str(workspace),
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_ENV": str(github_env),
-        "GATE_SOURCE_BOOTSTRAP_SCRIPT": ":",
+        "GATE_SOURCE_BOOTSTRAP_SCRIPT": bootstrap_script,
         "GATE_CHECKOUT_PATH": recovery["env"]["GATE_CHECKOUT_PATH"],
         "SILO_ENDPOINT": "https://silo.recovery.invalid:9000",
         "EARLY_CHECKOUT_OUTCOME": source_outcome,
@@ -302,6 +323,8 @@ def test_silo_recovery_restores_transient_early_faults_and_skips_happy_path(
     assert hosts_capture.read_text(encoding="utf-8") == "100.64.0.42 silo.recovery.invalid\n"
     assert not (workspace / "_gate-silo-src").exists()
     if expect_checkout:
+        assert (runner_temp / "bootstrap-refreshed").read_text(encoding="utf-8") == "refreshed\n"
+        assert (runner_temp / "gate_bounded_retry.py").read_text(encoding="utf-8") == stub_retry
         expected_env = (
             f"SILO_STORE={silo_dir}/silo_store.py\nSILO_EXEC={silo_dir}/silo_exec.sh\n"
         ).encode()
@@ -317,7 +340,10 @@ def test_silo_recovery_keeps_recovered_tree_when_magicdns_still_fails(tmp_path):
     workspace.mkdir()
     runner_temp = tmp_path / "runner temp"
     runner_temp.mkdir()
-    (runner_temp / "gate_bounded_retry.py").write_text(
+    (runner_temp / "gate_bounded_retry.py").write_text("CORRUPT PARTIAL SCRIPT\n", encoding="utf-8")
+    bootstrap_script = (
+        'test ! -e "${RUNNER_TEMP}/gate_bounded_retry.py"\n'
+        "cat > \"${RUNNER_TEMP}/gate_bounded_retry.py\" <<'PY'\n"
         "import os, sys\nfrom pathlib import Path\n"
         "if sys.argv[1:] == ['checkout']:\n"
         "    dest = Path(os.environ['GITHUB_WORKSPACE']) / os.environ['GATE_CHECKOUT_PATH'] / 'scripts'\n"
@@ -325,8 +351,8 @@ def test_silo_recovery_keeps_recovered_tree_when_magicdns_still_fails(tmp_path):
         "    for name in ('silo_store.py', 'silo_exec.sh', 'archive_failure_reason.py', 'scrub_outbound.py'):\n"
         "        (dest / name).write_text('# recovered\\n', encoding='utf-8')\n"
         "    sys.exit(0)\n"
-        "sys.exit(20)\n",
-        encoding="utf-8",
+        "sys.exit(20)\n"
+        "PY\n"
     )
     github_env = tmp_path / "github-env"
     env = {
@@ -334,7 +360,7 @@ def test_silo_recovery_keeps_recovered_tree_when_magicdns_still_fails(tmp_path):
         "GITHUB_WORKSPACE": str(workspace),
         "RUNNER_TEMP": str(runner_temp),
         "GITHUB_ENV": str(github_env),
-        "GATE_SOURCE_BOOTSTRAP_SCRIPT": ":",
+        "GATE_SOURCE_BOOTSTRAP_SCRIPT": bootstrap_script,
         "GATE_CHECKOUT_PATH": recovery["env"]["GATE_CHECKOUT_PATH"],
         "SILO_ENDPOINT": "https://fixture.invalid",
         "EARLY_CHECKOUT_OUTCOME": "failure",
