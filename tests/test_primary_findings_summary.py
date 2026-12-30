@@ -240,5 +240,5 @@ def test_workflow_step_publishes_the_summary_without_touching_the_verdict():
     # Reuses the aggregate.py the relation step already fetched (same sparse
     # checkout directory) instead of adding a fetch to the primary job.
     annotate = steps[names.index("Annotate primary findings with cross-round relation")]
-    assert '_gate-silo-src/.github/actions/gate-aggregator/aggregate.py' in run
-    assert '_gate-silo-src/.github/actions/gate-aggregator/aggregate.py' in annotate["run"]
+    assert '"${RUNNER_TEMP}/_gate-silo-src/.github/actions/gate-aggregator/aggregate.py"' in run
+    assert '"${RUNNER_TEMP}/_gate-silo-src/.github/actions/gate-aggregator/aggregate.py"' in annotate["run"]

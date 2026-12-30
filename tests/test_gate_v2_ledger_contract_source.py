@@ -25,7 +25,8 @@ from tests.test_gate_source import CLIENT, CURL_WRAPPER, GIT_ENV, GIT_WRAPPER
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = REPO_ROOT / ".github/workflows/gate-v2.yml"
-CHECKOUT_STEP_NAME = "Checkout review-ledger consumer source at this workflow's own commit"
+CHECKOUT_STEP_NAME = "Checkout gate actions at this workflow's own commit"
+CLEANUP_STEP_NAME = "Remove gate action source before caller checks"
 QUALITY_STEP_NAME = "Run scripts/gate-quality"
 CONSUMER_SUBDIR = "_gate-ledger-consumer-src"
 CONSUMER_FILES = (
@@ -63,19 +64,24 @@ def _assert_contract(steps: list[dict]) -> None:
     names = [step.get("name") for step in steps]
     checkout = _named(steps, CHECKOUT_STEP_NAME)
     entry = _named(steps, QUALITY_STEP_NAME)
-    assert names.index(CHECKOUT_STEP_NAME) < names.index(QUALITY_STEP_NAME)
-    assert checkout["if"] == entry["if"] == "${{ steps.quality-entry.outputs.mode == 'entry' }}"
+    assert names.index(CHECKOUT_STEP_NAME) < names.index(CLEANUP_STEP_NAME) < names.index(QUALITY_STEP_NAME)
+    assert not checkout.get("if") and not checkout.get("continue-on-error")
+    assert entry["if"] == "${{ steps.quality-entry.outputs.mode == 'entry' }}"
     env = checkout["env"]
     assert env["GATE_CHECKOUT_REPOSITORY"] == "${{ job.workflow_repository }}"
     assert env["GATE_CHECKOUT_REF"] == "${{ job.workflow_sha }}"
-    assert env["GATE_CHECKOUT_PATH"] == CONSUMER_SUBDIR
-    assert _sparse_paths(checkout) == list(CONSUMER_FILES)
+    assert env["GATE_CHECKOUT_PATH"] == "_gate-action-src"
+    assert env["QUALITY_ENTRY_MODE"] == "${{ steps.quality-entry.outputs.mode }}"
+    sparse_paths = _sparse_paths(checkout)
+    assert all(
+        any(path == root or path.startswith(root + "/") for root in sparse_paths)
+        for path in CONSUMER_FILES
+    )
     assert env["GATE_GITHUB_TOKEN"] == "${{ github.token }}"
     assert BOOTSTRAP_CALL in checkout["run"]
     assert CHECKOUT_HELPER_RUN in checkout["run"]
-    root_export = 'export GITHUB_WORKSPACE="$RUNNER_TEMP"'
-    assert root_export in checkout["run"]
-    assert checkout["run"].index(root_export) < checkout["run"].index(BOOTSTRAP_CALL)
+    assert 'if [ "$QUALITY_ENTRY_MODE" = entry ]; then' in checkout["run"]
+    assert "export GITHUB_WORKSPACE" not in checkout["run"]
     assert "GITHUB_ENV" not in checkout["run"]
     assert "GITHUB_WORKSPACE" not in checkout["env"]
     assert "${{" not in checkout["run"]
@@ -91,7 +97,7 @@ def test_quality_provisions_the_consumer_before_the_quality_entry():
 
 
 def test_consumer_files_are_published_in_this_repo():
-    """The sparse list stays truthful: a rename here must update the workflow."""
+    """The copied file list stays truthful: a rename here must update the workflow."""
     for relative in CONSUMER_FILES:
         assert (REPO_ROOT / relative).is_file(), relative
 
@@ -116,11 +122,9 @@ def _set_ref(steps: list[dict], expression: str) -> None:
     _named(steps, CHECKOUT_STEP_NAME)["env"]["GATE_CHECKOUT_REF"] = expression
 
 
-def _drop_builder_from_sparse(steps: list[dict]) -> None:
+def _drop_consumer_workflow_from_sparse(steps: list[dict]) -> None:
     env = _named(steps, CHECKOUT_STEP_NAME)["env"]
-    env["GATE_CHECKOUT_SPARSE"] = "\n".join(
-        line for line in env["GATE_CHECKOUT_SPARSE"].splitlines() if "build_ledger" not in line
-    ) + "\n"
+    env["GATE_CHECKOUT_SPARSE"] = env["GATE_CHECKOUT_SPARSE"].replace(".github/workflows/gate-v2.yml\n", "")
 
 
 def _move_after_quality(steps: list[dict]) -> None:
@@ -138,15 +142,13 @@ MUTATIONS = {
     "path-caller-tree": lambda steps: _named(steps, CHECKOUT_STEP_NAME)["env"].__setitem__(
         "GATE_CHECKOUT_PATH", "."
     ),
-    "workspace-export-dropped": lambda steps: _named(steps, CHECKOUT_STEP_NAME).__setitem__(
-        "run", _named(steps, CHECKOUT_STEP_NAME)["run"].replace(
-            'export GITHUB_WORKSPACE="$RUNNER_TEMP"', ""
-        )
+    "workspace-export-added": lambda steps: _named(steps, CHECKOUT_STEP_NAME).__setitem__(
+        "run", 'export GITHUB_WORKSPACE="$RUNNER_TEMP"\n' + _named(steps, CHECKOUT_STEP_NAME)["run"]
     ),
     "env-caller-workspace": lambda steps: _named(steps, QUALITY_STEP_NAME)["env"].__setitem__(
         "GATE_LEDGER_CONSUMER_DIR", f"${{{{ github.workspace }}}}/{CONSUMER_SUBDIR}"
     ),
-    "sparse-missing-file": _drop_builder_from_sparse,
+    "sparse-missing-file": _drop_consumer_workflow_from_sparse,
     "env-dropped": lambda steps: _named(steps, QUALITY_STEP_NAME)["env"].pop("GATE_LEDGER_CONSUMER_DIR"),
     "env-relative-path": lambda steps: _named(steps, QUALITY_STEP_NAME)["env"].__setitem__(
         "GATE_LEDGER_CONSUMER_DIR", CONSUMER_SUBDIR
@@ -179,21 +181,23 @@ def _git_blob(*args: str) -> bytes:
     ).stdout
 
 
-def _service_host(tmp_path: Path, head: str) -> dict:
+def _service_host(tmp_path: Path, head: str, missing_file: str | None) -> dict:
     """Service-mode host carrying the published consumer snapshot.
 
     CI checkouts are shallow (actions/checkout fetch-depth 1), and git refuses
     to push/fetch a shallow closure into a full repository, so the fixture
     builds a parentless snapshot commit from the bytes of `git show HEAD:<file>`
-    for exactly the files this chain consumes (the consumer files plus the
-    two bootstrap tools). Every snapshot file is byte-checked against the
+    for exactly the inputs the test uses, including an action outside the
+    consumer closure. Every snapshot file is byte-checked against the
     published HEAD blob, so the payload IS the released consumer; the snapshot
     SHA differs from `head` only by lineage, which the consumer chain never
     reads.
     """
-    snapshot_files = sorted(set(CONSUMER_FILES) | {
+    snapshot_files = sorted((set(CONSUMER_FILES) | {
         "scripts/gate_source.py", "scripts/gate_bounded_retry.py",
-    })
+        "scripts/install_result_telemetry.py", "scripts/legacy_python_pytest.py", "scripts/quality_reuse.py",
+        ".github/actions/artifact-retention-lint/action.yml",
+    }) - {missing_file})
     work = tmp_path / "consumer-snapshot"
     work.mkdir()
     _git("init", "--quiet", cwd=work)
@@ -232,21 +236,24 @@ def _service_host(tmp_path: Path, head: str) -> dict:
     }
 
 
-def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path):
+@pytest.mark.parametrize("missing_file", [None, ".github/actions/review-ledger/arbiter_release_ledger.py"])
+def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path, missing_file):
     """E2E: the workflow's REAL step body (its own env and run are the producer)
     materializes the consumer files from this repo's actual HEAD through
     the service mirror. The payload is the released consumer — bytes equal
-    `git show HEAD:<file>`, nothing else is tracked, runner.temp residue is
+    `git show HEAD:<file>`, nothing else survives, runner.temp residue is
     cleared, the caller tree is untouched, no credential is persisted, and no
-    network is used.
+    network is used. An incomplete closure fails before the caller can run.
     """
     head = _git("-C", str(REPO_ROOT), "rev-parse", "HEAD")
-    host = _service_host(tmp_path, head)
+    host = _service_host(tmp_path, head, missing_file)
     snapshot_sha = host["snapshot_sha"]
     workspace = tmp_path / "workspace"
     planted = workspace / CONSUMER_SUBDIR
     planted.mkdir(parents=True)
     (planted / "caller-planted.txt").write_text("caller tree\n", encoding="utf-8")
+    (workspace / "scripts").mkdir()
+    (workspace / "scripts/scrub_outbound.py").write_text("# caller file\n", encoding="utf-8")
     caller_before = {
         str(p.relative_to(workspace)): p.read_bytes()
         for p in workspace.rglob("*") if p.is_file()
@@ -278,6 +285,7 @@ def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path
         "GATE_CHECKOUT_REF": snapshot_sha,
         "GATE_CHECKOUT_PATH": step["env"]["GATE_CHECKOUT_PATH"],
         "GATE_CHECKOUT_SPARSE": step["env"]["GATE_CHECKOUT_SPARSE"],
+        "QUALITY_ENTRY_MODE": "entry",
         "GATE_GITHUB_TOKEN": "fixture-token",
         "GATE_SOURCE_BUDGET_SECS": workflow["env"]["GATE_SOURCE_BUDGET_SECS"],
         "GATE_SOURCE_DECIDE_SCRIPT": workflow["env"]["GATE_SOURCE_DECIDE_SCRIPT"],
@@ -295,6 +303,30 @@ def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path
         ["bash", "-euo", "pipefail", "-c", step["run"]],
         cwd=workspace, env=env, capture_output=True, text=True, timeout=300,
     )
+    action_checkout = workspace / step["env"]["GATE_CHECKOUT_PATH"]
+    assert _git("rev-parse", "HEAD", cwd=action_checkout) == snapshot_sha
+    assert (action_checkout / ".github/actions/artifact-retention-lint/action.yml").is_file()
+    extraheader = subprocess.run(
+        ["git", "config", "--local", "--get", "http.https://github.com/.extraheader"],
+        cwd=action_checkout, env={**os.environ, **GIT_ENV}, capture_output=True, text=True,
+    )
+    assert extraheader.returncode != 0 and not extraheader.stdout.strip()
+    assert "fixture-token" not in run.stdout + run.stderr
+    argv = host["argv_log"].read_text(encoding="utf-8").splitlines()
+    mirror = str(host["mirror_root"])
+    assert not any(line.startswith("curl") or (" fetch " in line and mirror not in line) for line in argv)
+    fetches = [line for line in argv if line.startswith("git fetch ")]
+    assert len(fetches) == 1 and mirror in fetches[0], fetches
+
+    # The always() cleanup runs even if the entry closure was incomplete.
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", _named(_quality_steps(), CLEANUP_STEP_NAME)["run"]],
+        cwd=workspace, env=env, check=True, capture_output=True, text=True,
+    )
+    assert not action_checkout.exists()
+    if missing_file:
+        assert run.returncode != 0 and missing_file in run.stderr
+        return
     assert run.returncode == 0, f"{run.stderr}\n{run.stdout}"
 
     assert not (dest / "runner-residue.txt").exists()
@@ -317,29 +349,9 @@ def test_consumer_step_materializes_the_published_files_at_workflow_sha(tmp_path
         check=True, capture_output=True, text=True,
     )
     assert received.stdout.splitlines() == [str(workspace), str(dest)]
-    # The checkout pins the ref it was handed (PIN-mismatch guard ran) and the
-    # materialized bytes are the PUBLISHED consumer, not the fixture's lineage.
-    assert _git("rev-parse", "HEAD", cwd=dest) == snapshot_sha
-    # Sparse checkout keeps the full index (`ls-files` over-reports); the DISK
-    # is what the consumer reads, so the materialized set must be exactly the
-    # published files.
-    materialized = sorted(
-        str(path.relative_to(dest))
-        for path in dest.rglob("*")
-        if path.is_file() and ".git" not in path.relative_to(dest).parts
-    )
+    # The consumer receives just the file closure, not a Git checkout or other actions.
+    materialized = sorted(str(path.relative_to(dest)) for path in dest.rglob("*") if path.is_file())
     assert materialized == sorted(CONSUMER_FILES)
+    assert not (dest / ".git").exists()
     for relative in CONSUMER_FILES:
         assert (dest / relative).read_bytes() == _git_blob("show", f"{head}:{relative}"), relative
-    extraheader = subprocess.run(
-        ["git", "config", "--local", "--get", "http.https://github.com/.extraheader"],
-        cwd=dest, env={**os.environ, **GIT_ENV}, capture_output=True, text=True,
-    )
-    assert extraheader.returncode != 0 and not extraheader.stdout.strip()
-    assert "fixture-token" not in run.stdout + run.stderr
-    argv = host["argv_log"].read_text(encoding="utf-8").splitlines()
-    mirror = str(host["mirror_root"])
-    assert not [
-        line for line in argv
-        if line.startswith("curl") or ("fetch" in line and mirror not in line)
-    ]

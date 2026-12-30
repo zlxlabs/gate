@@ -244,6 +244,7 @@ def source_host(tmp_path):
     # fixture repo has to carry them for the disposition entry point to run.
     shutil.copy(REPO_ROOT / "scripts/silo_store.py", gate_work / "scripts/silo_store.py")
     shutil.copy(REPO_ROOT / "scripts/silo_exec.sh", gate_work / "scripts/silo_exec.sh")
+    shutil.copy(REPO_ROOT / "scripts/archive_failure_reason.py", gate_work / "scripts/archive_failure_reason.py")
     (gate_work / ".github/actions/gate-disposition").mkdir(parents=True)
     (gate_work / ".github/actions/gate-aggregator").mkdir(parents=True)
     shutil.copy(
@@ -490,25 +491,29 @@ def test_aggregator_loads_argv_contract_from_real_sparse_checkout(source_host):
     step = next(
         item
         for item in raw["jobs"]["primary"]["steps"]
-        if item.get("name") == "Inject previous-round findings into primary review context"
+        if item.get("id") == "primary-silo-source"
     )
     workspace = source_host["tmp_path"] / "aggregator-workspace"
     workspace.mkdir()
+    github_env = source_host["tmp_path"] / "github-env"
     env = _env(
         source_host, workspace,
         GATE_CHECKOUT_REPOSITORY=GATE_REPOSITORY,
         GATE_CHECKOUT_REF=source_host["gate_sha"],
-        GATE_CHECKOUT_PATH="_gate-silo-src",
+        GATE_CHECKOUT_PATH=step["env"]["GATE_CHECKOUT_PATH"],
         GATE_CHECKOUT_SPARSE=step["env"]["GATE_CHECKOUT_SPARSE"],
+        GITHUB_ENV=str(github_env),
     )
     _script_env(env)
-    checkout = _run_bash(
-        'bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"\n'
-        'python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout',
-        env,
-    )
+    checkout = _run_bash(step["run"], env)
     assert checkout.returncode == 0, f"{checkout.stderr}\n{checkout.stdout}"
-    sparse_root = workspace / "_gate-silo-src"
+    sparse_root = source_host["runner_temp"] / "_gate-silo-src"
+    assert not (workspace / "_gate-silo-src").exists()
+    assert _git("rev-parse", "HEAD", cwd=sparse_root) == source_host["gate_sha"]
+    assert github_env.read_bytes() == (
+        f"SILO_STORE={sparse_root}/scripts/silo_store.py\n"
+        f"SILO_EXEC={sparse_root}/scripts/silo_exec.sh\n"
+    ).encode()
     aggregate_probe = subprocess.run(
         [sys.executable, str(sparse_root / ".github/actions/gate-aggregator/aggregate.py"), "--help"],
         cwd=workspace, env=env, capture_output=True, text=True, timeout=30,
@@ -1486,8 +1491,10 @@ def test_disposition_shares_the_gate_v2_declaration_scripts(source_host):
 
 
 def test_every_workflow_bootstrap_shares_the_one_script():
-    # gate-v2: 既有调用点 + 实权放行 + 独立 preflight（gate#619 移除 review_clearance）。
-    for path, expected in ((WORKFLOW, 10), (DISPOSITION_WORKFLOW, 1)):
+    # The quality and primary consumers each share one checkout on the happy path;
+    # primary adds one conditional bookkeeping recovery checkout skipped when both
+    # early checkout and MagicDNS succeed.
+    for path, expected in ((WORKFLOW, 9), (DISPOSITION_WORKFLOW, 1)):
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         runs = [
             step["run"] for job in raw["jobs"].values()
