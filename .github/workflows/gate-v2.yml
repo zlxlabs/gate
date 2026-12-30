@@ -2362,6 +2362,61 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # gate-silo-region: bookkeeping
+      - name: Recover silo store and MagicDNS for bookkeeping
+        # Recover from a transient early checkout or MagicDNS failure before
+        # bookkeeping uploads run; skipped completely on the happy path so
+        # normal runs still perform one checkout and one MagicDNS lookup.
+        id: primary-silo-recovery
+        if: ${{ always() && (steps.primary-silo-source.outcome != 'success' || steps.primary-silo-dns.outcome != 'success') }}
+        continue-on-error: true
+        env:
+          GATE_CHECKOUT_REPOSITORY: ${{ job.workflow_repository }}
+          GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
+          GATE_CHECKOUT_PATH: _gate-silo-src
+          GATE_CHECKOUT_SPARSE: |
+            scripts/gate_source.py
+            scripts/silo_store.py
+            scripts/silo_exec.sh
+            scripts/archive_failure_reason.py
+            scripts/scrub_outbound.py
+          GATE_GITHUB_TOKEN: ${{ github.token }}
+          EARLY_CHECKOUT_OUTCOME: ${{ steps.primary-silo-source.outcome }}
+          EARLY_DNS_OUTCOME: ${{ steps.primary-silo-dns.outcome }}
+        run: |
+          set -euo pipefail
+          source_dir="${RUNNER_TEMP:?}/$GATE_CHECKOUT_PATH"
+          silo_store="$source_dir/scripts/silo_store.py"
+          silo_exec="$source_dir/scripts/silo_exec.sh"
+          if [ "$EARLY_CHECKOUT_OUTCOME" != success ] || [ ! -f "$silo_store" ] || [ ! -f "$silo_exec" ] || [ ! -f "$source_dir/scripts/archive_failure_reason.py" ] || [ ! -f "$source_dir/scripts/scrub_outbound.py" ]; then
+            printf 'SILO_STORE=%s\nSILO_EXEC=%s\n' "$silo_store" "$silo_exec" >> "$GITHUB_ENV"
+            (
+              set -euo pipefail
+              rm -rf -- "$source_dir"
+              trap 'rm -rf -- "$source_dir"' ERR
+              export GITHUB_WORKSPACE="$RUNNER_TEMP"
+              bash -euo pipefail -c "$GATE_SOURCE_BOOTSTRAP_SCRIPT"
+              python3 "${RUNNER_TEMP}/gate_bounded_retry.py" checkout
+            )
+          fi
+          export SILO_STORE="$silo_store"
+          export SILO_EXEC="$silo_exec"
+          if [ "$EARLY_DNS_OUTCOME" != success ]; then
+            SILO_RESOLUTION="$(python3 "${RUNNER_TEMP}/gate_bounded_retry.py" magicdns --silo-store "$SILO_STORE" --endpoint "$SILO_ENDPOINT" --nameserver 100.100.100.100)" || {
+              echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+              exit 1
+            }
+            SILO_IP="${SILO_RESOLUTION%% *}"; SILO_HOST="${SILO_RESOLUTION#* }"
+            if [ -z "$SILO_IP" ] || [ -z "$SILO_HOST" ] || [ "$SILO_IP" = "$SILO_RESOLUTION" ]; then
+              echo "::error::Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT=${SILO_ENDPOINT}" >&2
+              exit 1
+            fi
+            if grep -qF "$SILO_HOST" /etc/hosts; then printf 'Silo host %s already in /etc/hosts\n' "$SILO_HOST"
+            elif [ "$(id -u)" -eq 0 ]; then printf '%s %s\n' "$SILO_IP" "$SILO_HOST" >> /etc/hosts
+            else printf '%s %s\n' "$SILO_IP" "$SILO_HOST" | sudo tee -a /etc/hosts >/dev/null
+            fi
+          fi
+
+      # gate-silo-region: bookkeeping
       - name: Upload canonical primary audit
         # Retention copy on Silo (design A.3): bookkeeping only — the verdict
         # now travels via job outputs, so an upload failure must NOT flip the

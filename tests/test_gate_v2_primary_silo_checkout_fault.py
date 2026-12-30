@@ -23,6 +23,7 @@ def test_silo_setup_failure_preserves_verdict_and_reports_deferred_archives(tmp_
     steps = {s["name"]: s for s in jobs["primary"]["steps"] if "name" in s}
     checkout = "Checkout silo store at this workflow's own commit"
     dns = "Resolve Silo hostname via MagicDNS"
+    recovery = "Recover silo store and MagicDNS for bookkeeping"
     inject = "Inject previous-round findings into primary review context"
     publish = "Publish canonical primary audit to job output"
     uploads = {
@@ -34,8 +35,14 @@ def test_silo_setup_failure_preserves_verdict_and_reports_deferred_archives(tmp_
     for name in [checkout, *uploads]:
         assert steps[name]["if"] == "always()"
     assert steps[dns]["if"] == "${{ always() && steps.primary-silo-source.outcome == 'success' }}"
+    assert steps[recovery]["if"] == (
+        "${{ always() && (steps.primary-silo-source.outcome != 'success' "
+        "|| steps.primary-silo-dns.outcome != 'success') }}"
+    )
+    assert steps[recovery]["env"]["EARLY_CHECKOUT_OUTCOME"] == "${{ steps.primary-silo-source.outcome }}"
+    assert steps[recovery]["env"]["EARLY_DNS_OUTCOME"] == "${{ steps.primary-silo-dns.outcome }}"
     assert steps[inject]["env"]["SILO_DNS_OUTCOME"] == "${{ steps.primary-silo-dns.outcome }}"
-    for name in [checkout, dns, inject, *uploads]:
+    for name in [checkout, dns, recovery, inject, *uploads]:
         assert steps[name].get("continue-on-error") is True
         assert f"# gate-silo-region: bookkeeping\n      - name: {name}" in workflow_text
     assert steps[publish]["if"] == "always()"
@@ -92,6 +99,7 @@ def test_silo_setup_failure_preserves_verdict_and_reports_deferred_archives(tmp_
         silo.mkdir()
         for name in ("scrub_outbound.py", "archive_failure_reason.py"):
             shutil.copyfile(ROOT / "scripts" / name, silo / name)
+        (silo / "silo_store.py").write_text("# fixture\n", encoding="utf-8")
         silo_exec = silo / "silo_exec.sh"
         silo_exec.write_text("#!/bin/sh\necho 'fixture: Silo unavailable' >&2\nexit 1\n")
         silo_exec.chmod(0o755)
@@ -154,6 +162,28 @@ def test_silo_setup_failure_preserves_verdict_and_reports_deferred_archives(tmp_
     verdict = json.loads(verdict.split(" ", 1)[1])
     assert (verdict["classification"], verdict["reason_code"]) == ("code_pass", "primary_pass")
 
+    # Persistent failure in the conditional recovery step still preserves the
+    # partial-checkout cleanup and leaves the verdict / deferred rows intact.
+    early_checkout_outcome = "failure" if fault == "checkout" else "success"
+    recovered = run(
+        steps[recovery],
+        {
+            **setup_env,
+            **silo_env,
+            "SILO_ENDPOINT": "https://fixture.invalid",
+            "EARLY_CHECKOUT_OUTCOME": early_checkout_outcome,
+            "EARLY_DNS_OUTCOME": dns_outcome,
+        },
+    )
+    assert recovered.returncode == (19 if fault == "checkout" else 1), recovered.stderr
+    if fault == "checkout":
+        assert not silo.parent.exists(), "a partial recovery checkout must not be reused"
+        assert not (runner_temp / "magicdns-argv.json").exists(), "failed recovery checkout must not run MagicDNS"
+    else:
+        assert (silo / "archive_failure_reason.py").is_file()
+        assert (silo / "scrub_outbound.py").is_file()
+        assert "Silo MagicDNS lookup failed" in recovered.stderr
+
     evidence = tmp_path / "evidence"
     evidence.mkdir()
     (evidence / "raw.txt").write_text("evidence")
@@ -170,3 +200,156 @@ def test_silo_setup_failure_preserves_verdict_and_reports_deferred_archives(tmp_
         failed = run(steps[publish], broken_env)
         assert failed.returncode != 0
         assert "failure" == ("failure" if failed.returncode and not steps[publish].get("continue-on-error") else "success")
+
+
+def _eval_recovery_if(expr: str, source_outcome: str, dns_outcome: str) -> bool:
+    assert expr == (
+        "${{ always() && (steps.primary-silo-source.outcome != 'success' "
+        "|| steps.primary-silo-dns.outcome != 'success') }}"
+    )
+    return source_outcome != "success" or dns_outcome != "success"
+
+
+@pytest.mark.parametrize(
+    "source_outcome,dns_outcome,expect_checkout,expect_dns",
+    [
+        ("failure", "skipped", True, True),
+        ("success", "failure", False, True),
+    ],
+)
+def test_silo_recovery_restores_transient_early_faults_and_skips_happy_path(
+    tmp_path, source_outcome, dns_outcome, expect_checkout, expect_dns
+):
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    recovery = next(s for s in jobs["primary"]["steps"] if s.get("id") == "primary-silo-recovery")
+    assert _eval_recovery_if(recovery["if"], "success", "success") is False
+    assert _eval_recovery_if(recovery["if"], source_outcome, dns_outcome) is True
+
+    workspace = tmp_path / "caller"
+    workspace.mkdir()
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    silo_dir = runner_temp / "_gate-silo-src" / "scripts"
+    calls_log = runner_temp / "calls.jsonl"
+    hosts_capture = runner_temp / "hosts-capture.txt"
+
+    if source_outcome == "success":
+        silo_dir.mkdir(parents=True)
+        for name in ("silo_store.py", "silo_exec.sh", "archive_failure_reason.py", "scrub_outbound.py"):
+            (silo_dir / name).write_text("# present\n", encoding="utf-8")
+
+    (runner_temp / "gate_bounded_retry.py").write_text(
+        "import json, os, sys\nfrom pathlib import Path\n"
+        "log = Path(os.environ['RUNNER_TEMP'], 'calls.jsonl')\n"
+        "with log.open('a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1:] == ['checkout']:\n"
+        "    dest = Path(os.environ['GITHUB_WORKSPACE']) / os.environ['GATE_CHECKOUT_PATH'] / 'scripts'\n"
+        "    dest.mkdir(parents=True, exist_ok=True)\n"
+        "    for name in ('silo_store.py', 'silo_exec.sh', 'archive_failure_reason.py', 'scrub_outbound.py'):\n"
+        "        (dest / name).write_text('# recovered\\n', encoding='utf-8')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[1] == 'magicdns':\n"
+        "    print('100.64.0.42 silo.recovery.invalid')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Intercept non-root /etc/hosts writes without mutating the real host file.
+    (bin_dir / "sudo").write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = tee ] && [ \"$2\" = -a ] && [ \"$3\" = /etc/hosts ]; then\n"
+        "  cat >> \"$HOSTS_CAPTURE\"\n"
+        "  exit 0\n"
+        "fi\n"
+        "exec \"$@\"\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "sudo").chmod(0o755)
+    (bin_dir / "id").write_text("#!/bin/sh\n[ \"$1\" = -u ] && echo 1000 && exit 0\nexec /usr/bin/id \"$@\"\n", encoding="utf-8")
+    (bin_dir / "id").chmod(0o755)
+
+    github_env = tmp_path / "github-env"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_WORKSPACE": str(workspace),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_ENV": str(github_env),
+        "GATE_SOURCE_BOOTSTRAP_SCRIPT": ":",
+        "GATE_CHECKOUT_PATH": recovery["env"]["GATE_CHECKOUT_PATH"],
+        "SILO_ENDPOINT": "https://silo.recovery.invalid:9000",
+        "EARLY_CHECKOUT_OUTCOME": source_outcome,
+        "EARLY_DNS_OUTCOME": dns_outcome,
+        "HOSTS_CAPTURE": str(hosts_capture),
+    }
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", recovery["run"]],
+        cwd=workspace,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+    checkout_calls = [c for c in calls if c == ["checkout"]]
+    dns_calls = [c for c in calls if c[0] == "magicdns"]
+    assert len(checkout_calls) == (1 if expect_checkout else 0), calls
+    assert len(dns_calls) == (1 if expect_dns else 0), calls
+    assert hosts_capture.read_text(encoding="utf-8") == "100.64.0.42 silo.recovery.invalid\n"
+    assert not (workspace / "_gate-silo-src").exists()
+    if expect_checkout:
+        expected_env = (
+            f"SILO_STORE={silo_dir}/silo_store.py\nSILO_EXEC={silo_dir}/silo_exec.sh\n"
+        ).encode()
+        assert github_env.read_bytes() == expected_env
+    else:
+        assert not github_env.exists()
+
+
+def test_silo_recovery_keeps_recovered_tree_when_magicdns_still_fails(tmp_path):
+    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    recovery = next(s for s in jobs["primary"]["steps"] if s.get("id") == "primary-silo-recovery")
+    workspace = tmp_path / "caller"
+    workspace.mkdir()
+    runner_temp = tmp_path / "runner temp"
+    runner_temp.mkdir()
+    (runner_temp / "gate_bounded_retry.py").write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        "if sys.argv[1:] == ['checkout']:\n"
+        "    dest = Path(os.environ['GITHUB_WORKSPACE']) / os.environ['GATE_CHECKOUT_PATH'] / 'scripts'\n"
+        "    dest.mkdir(parents=True, exist_ok=True)\n"
+        "    for name in ('silo_store.py', 'silo_exec.sh', 'archive_failure_reason.py', 'scrub_outbound.py'):\n"
+        "        (dest / name).write_text('# recovered\\n', encoding='utf-8')\n"
+        "    sys.exit(0)\n"
+        "sys.exit(20)\n",
+        encoding="utf-8",
+    )
+    github_env = tmp_path / "github-env"
+    env = {
+        **os.environ,
+        "GITHUB_WORKSPACE": str(workspace),
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_ENV": str(github_env),
+        "GATE_SOURCE_BOOTSTRAP_SCRIPT": ":",
+        "GATE_CHECKOUT_PATH": recovery["env"]["GATE_CHECKOUT_PATH"],
+        "SILO_ENDPOINT": "https://fixture.invalid",
+        "EARLY_CHECKOUT_OUTCOME": "failure",
+        "EARLY_DNS_OUTCOME": "skipped",
+    }
+    proc = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", recovery["run"]],
+        cwd=workspace,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 1
+    assert "Silo MagicDNS lookup failed" in proc.stderr
+    silo_dir = runner_temp / "_gate-silo-src" / "scripts"
+    assert (silo_dir / "archive_failure_reason.py").is_file()
+    assert (silo_dir / "scrub_outbound.py").is_file()

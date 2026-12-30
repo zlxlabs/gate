@@ -166,7 +166,8 @@ def test_workflow_sha_checkouts_use_centralized_bounded_retry():
         "classify_pr_paths": 1,
         "preflight": 1,
         "quality": 2,
-        "primary": 1,
+        # 1 early checkout + 1 conditional recovery skipped on the happy path.
+        "primary": 2,
         "gate": 1,
         "ledger": 1,
         "reply_arbiter_enforce": 1,

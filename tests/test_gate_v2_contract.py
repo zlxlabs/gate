@@ -437,13 +437,16 @@ def test_silo_store_env_aligns_with_job_checkout_path():
 
     primary = raw["jobs"]["primary"]
     checkouts = [s for s in primary["steps"] if CHECKOUT_HELPER_RUN in s.get("run", "")]
-    assert len(checkouts) == 1
-    checkout = checkouts[0]
-    assert checkout["id"] == "primary-silo-source"
-    assert_workflow_sha_checkout(checkout, path="_gate-silo-src")
-    assert 'export GITHUB_WORKSPACE="$RUNNER_TEMP"' in checkout["run"]
-    assert {"scripts/silo_store.py", "scripts/silo_exec.sh", "scripts/archive_failure_reason.py"}.issubset(
-        _sparse_env_paths(checkout)
+    assert [s["id"] for s in checkouts] == ["primary-silo-source", "primary-silo-recovery"]
+    for checkout in checkouts:
+        assert_workflow_sha_checkout(checkout, path="_gate-silo-src")
+        assert 'export GITHUB_WORKSPACE="$RUNNER_TEMP"' in checkout["run"]
+        assert {"scripts/silo_store.py", "scripts/silo_exec.sh", "scripts/archive_failure_reason.py"}.issubset(
+            _sparse_env_paths(checkout)
+        )
+    assert checkouts[1]["if"] == (
+        "${{ always() && (steps.primary-silo-source.outcome != 'success' "
+        "|| steps.primary-silo-dns.outcome != 'success') }}"
     )
     assert {"SILO_EXEC", "SILO_STORE"}.isdisjoint(primary["env"])
 
