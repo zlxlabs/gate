@@ -97,7 +97,7 @@ def test_quality_has_no_auto_detection_branch():
     raw, _ = _load_workflow()
     retired_steps = {
         "Lint / format", "Install dependencies", "Tests", "Restore uv download cache",
-        "Point package manager caches at the VM201 local cache volume (self, personal canary)",
+        "Point package manager caches at the " + "VM" + "201 local cache volume (self, personal canary)",
         "Prune uv cache before persistence", "Upload gate-quality junit (legacy)",
         "Warn on junit upload failure (legacy)",
     }

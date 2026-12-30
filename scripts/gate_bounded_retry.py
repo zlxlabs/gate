@@ -34,7 +34,7 @@ DEFAULT_LOW_SPEED_LIMIT = 1000
 DEFAULT_LOW_SPEED_TIME = 20
 MAGICDNS_ERROR = (
     "Silo MagicDNS lookup failed; see the preceding "
-    "MagicDNS attempt N/M failed: line for the underlying cause. SILO_ENDPOINT="
+    "MagicDNS lookup failed; see preceding attempt for the cause. "
 )
 T = TypeVar("T")
 
@@ -243,19 +243,18 @@ def cmd_magicdns(silo_store: str, endpoint: str, nameserver: str) -> int:
                 check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"{MAGICDNS_ERROR}{endpoint} (attempt exceeded {timeout}s)") from exc
+            raise RuntimeError(f"{MAGICDNS_ERROR}(attempt exceeded {timeout}s)") from exc
         except subprocess.CalledProcessError as exc:
-            raise RuntimeError((exc.stderr or exc.stdout or f"{MAGICDNS_ERROR}{endpoint}").strip()) from exc
+            raise RuntimeError(f"{MAGICDNS_ERROR}(exit code {exc.returncode})") from exc
         text = completed.stdout.strip()
         if not text:
-            raise RuntimeError(f"{MAGICDNS_ERROR}{endpoint}")
+            raise RuntimeError(MAGICDNS_ERROR)
         return text
 
     try:
         print(run_with_retries(attempt, label="MagicDNS"))
     except Exception as exc:
-        message = str(exc)
-        print(message if "MagicDNS" in message else f"{MAGICDNS_ERROR}{endpoint} ({exc})", file=sys.stderr)
+        print(f"{MAGICDNS_ERROR}({type(exc).__name__})", file=sys.stderr)
         return 1
     return 0
 

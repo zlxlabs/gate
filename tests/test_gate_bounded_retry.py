@@ -140,8 +140,8 @@ def test_magicdns_cli_absorbs_then_fail_loud(tmp_path):
     )
     bad = _run(["magicdns", "--silo-store", str(store), "--endpoint", "https://silo.example"], env, tmp_path)
     assert bad.returncode != 0
-    assert "Silo MagicDNS lookup failed; see the preceding MagicDNS attempt N/M failed:" in bad.stderr
-    assert "SILO_ENDPOINT=https://silo.example" in bad.stderr
+    assert "Silo MagicDNS lookup failed" in bad.stderr
+    assert "silo.example" not in bad.stderr
     assert "tailnet" not in bad.stderr
     assert all(f"MagicDNS attempt {attempt}/3 failed:" in bad.stderr for attempt in range(1, 4))
 

@@ -359,7 +359,7 @@ def test_disposition_workflow_resolves_magicdns_before_s3_and_has_no_upload_arti
     raw, _ = _load_disposition_workflow()
     text = DISPOSITION_WORKFLOW.read_text(encoding="utf-8")
     assert text.count("100.100.100.100") >= 1
-    assert raw.get("env", {}).get("SILO_ENDPOINT") == "https://zlx-vm-work-i5-infra.taile9071.ts.net:9000"
+    assert "SILO_ENDPOINT" not in (raw.get("env") or {})
     assert raw.get("env", {}).get("SILO_BUCKET") == "ci-artifacts"
     control = raw["jobs"]["control"]
     assert control["env"]["SILO_STORE"].endswith("scripts/silo_store.py")
@@ -390,6 +390,13 @@ def test_disposition_workflow_resolves_magicdns_before_s3_and_has_no_upload_arti
     assert "gh run download" not in before_fallback
 
 
+_MISSING_SILO_ENDPOINT = "SILO_ENDPOINT is not set in runner environment"
+_MISSING_SILO_ENDPOINT_GUARD = (
+    'if [ -z "${SILO_ENDPOINT:-}" ]; then '
+    'echo "::error::SILO_ENDPOINT is not set in runner environment" >&2; exit 1; fi'
+)
+
+
 def test_magicdns_failure_messages_point_to_underlying_retry_reason():
     for workflow_name, loader in (
         ("gate-v2.yml", _load_workflow),
@@ -401,12 +408,15 @@ def test_magicdns_failure_messages_point_to_underlying_retry_reason():
                 run = str(step.get("run", ""))
                 if MAGICDNS_HELPER_RUN not in run:
                     continue
+                assert _MISSING_SILO_ENDPOINT_GUARD in run, (workflow_name, job_name, step.get("name"))
                 messages = re.findall(r'echo "::error::([^"\n]+)" >&2', run)
-                assert len(messages) == 2, (workflow_name, job_name, step.get("name"))
-                for message in messages:
+                assert _MISSING_SILO_ENDPOINT in messages, (workflow_name, job_name, step.get("name"))
+                lookup_messages = [message for message in messages if message != _MISSING_SILO_ENDPOINT]
+                assert len(lookup_messages) == 2, (workflow_name, job_name, step.get("name"), messages)
+                for message in lookup_messages:
                     assert "Silo MagicDNS lookup failed" in message
                     assert "MagicDNS attempt N/M failed:" in message
-                    assert "SILO_ENDPOINT=" in message
+                    assert "SILO_ENDPOINT" not in message
                     assert "tailnet" not in message
                     assert "100.100.100.100" not in message
 
@@ -437,7 +447,7 @@ def test_gate_v2_has_no_github_artifact_actions():
         ("quality", "upload-quality-junit", "${{ runner.temp }}/gate-quality/junit/"),
         ("quality", "upload-quality-reuse-receipt", "${{ runner.temp }}/gate-quality-reuse/quality-reuse-receipt.json"),
     ], "GitHub artifact uploads are quality junit retention and quality reuse receipt paths"
-    assert raw.get("env", {}).get("SILO_ENDPOINT") == "https://zlx-vm-work-i5-infra.taile9071.ts.net:9000"
+    assert "SILO_ENDPOINT" not in (raw.get("env") or {})
     assert raw.get("env", {}).get("SILO_BUCKET") == "ci-artifacts"
     hold = REPO_ROOT / ".github" / "v2-tag-sync.hold"
     # 冻结已解除；hold 文件回归会静默冻住 v2 tag（gate-hub#860）

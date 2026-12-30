@@ -32,7 +32,7 @@ gate-hub 的 `AGENTS.md`「附属仓库」节。
 
 ## 发布完成与关单
 
-修本仓 issue，关闭前确认远端 `refs/tags/v2` 已包含修复 SHA（`git ls-remote --tags origin v2`，再 `git merge-base --is-ancestor <fix-sha> <v2-commit>`）。未满足不得 CLOSED，改标 `status:waiting`（或仓库惯用的「待发布」），v2 抬升后再关。禁止用本地 tag 副本判断发布。
+本仓工单统一在私有 `zlxlabs/gate-hub` 跟踪。修本仓 issue，关闭前确认远端 `refs/tags/v2` 已包含修复 SHA（`git ls-remote --tags origin v2`，再 `git merge-base --is-ancestor <fix-sha> <v2-commit>`）。未满足不得 CLOSED，改标 `status:waiting`（或仓库惯用的「待发布」），v2 抬升后再关。禁止用本地 tag 副本判断发布。
 
 ## 威胁模型
 

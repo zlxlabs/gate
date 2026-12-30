@@ -89,7 +89,7 @@ caller checkout（quality / primary / ocr / classify / shadow）的 `actions/che
 
 实测 184 次预热里 101 次是 `reason=mirror-repo-missing`：镜像里根本没有这个仓，
 于是 alternates / haves / depth-1 fetch 全部落空，整个闭包从 GitHub 回来
-（boq-gen ≈306 MB、VideoTranscriptAPI ≈88 MB 每 run）。因此 `service` 主机上的
+（example-large-repo ≈306 MB、VideoTranscriptAPI ≈88 MB 每 run）。因此 `service` 主机上的
 `GATE_CHECKOUT_MIRROR_SCRIPT` 在 `mirror_root` 判定之后、取 `consume.lock`
 之前先调客户端准备 `$sha`：
 
