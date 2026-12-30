@@ -35,7 +35,7 @@ REVIEW_EXEMPT_PATHS_ENV = classifier.REVIEW_EXEMPT_PATHS_ENV
 parse_exempt_declaration = classifier.parse_exempt_declaration
 review_expected = classifier.review_expected
 
-# Sanitized copy of the live AiUsageMonitor PR 201 files API payload: patch
+# Sanitized copy of a public example-repo PR files API payload: patch
 # bodies (ledger rows) stripped; GitHub's object shape and `filename` kept.
 PR201_FILES_API = [
     {
@@ -46,15 +46,15 @@ PR201_FILES_API = [
         "deletions": 0,
         "changes": 8,
         "blob_url": (
-            "https://github.com/zlxlabs/AiUsageMonitor/blob/"
+            "https://github.com/zlxlabs/example-repo/blob/"
             "52fa8aa435543c01267c251b9249dae787f4405a/retro%2Facceptance-log.jsonl"
         ),
         "raw_url": (
-            "https://github.com/zlxlabs/AiUsageMonitor/raw/"
+            "https://github.com/zlxlabs/example-repo/raw/"
             "52fa8aa435543c01267c251b9249dae787f4405a/retro%2Facceptance-log.jsonl"
         ),
         "contents_url": (
-            "https://api.github.com/repos/zlxlabs/AiUsageMonitor/contents/"
+            "https://api.github.com/repos/zlxlabs/example-repo/contents/"
             "retro%2Facceptance-log.jsonl"
             "?ref=52fa8aa435543c01267c251b9249dae787f4405a"
         ),
@@ -171,7 +171,7 @@ def _review_expected_from_output(written: str, stdout: str) -> str:
         ),
         (
             "compare_ledger_only",
-            {"url": "https://api.github.com/repos/zlxlabs/AiUsageMonitor/compare/aaa...bbb", "files": PR201_FILES_API, "truncated": False},
+            {"url": "https://api.github.com/repos/zlxlabs/example-repo/compare/aaa...bbb", "files": PR201_FILES_API, "truncated": False},
             (),
             "false",
         ),
