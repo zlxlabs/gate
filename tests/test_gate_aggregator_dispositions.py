@@ -726,8 +726,12 @@ def test_disposition_receipts_come_from_silo_only(monkeypatch, capsys, case):
     monkeypatch.setattr(AGG, "_github_json", unexpected_github_call)
     receipts = AGG._fetch_disposition_receipts(repository_id=_CANARY_REPO_ID, pr_number=42)
     warning = capsys.readouterr().out
-    assert receipts.complete == (case != "silo_fail")
-    if case == "silo_only":
+    assert receipts.complete == (case not in {"no_endpoint", "silo_fail"})
+    if case == "no_endpoint":
+        assert receipts.receipts == ()
+        assert receipts.issues == ("silo:unconfigured",)
+        assert warning == "::warning::Disposition receipt scan incomplete reason=silo:unconfigured\n"
+    elif case == "silo_only":
         assert receipts.receipts == (silo_receipt,)
         assert "silo:list_or_download_failed" not in warning
     elif case == "silo_fail":

@@ -382,14 +382,20 @@ def test_entry_failure_record_keeps_the_job_green(tmp_path):
 def _run_arbiter(tmp_path: Path, *, exit_code: int) -> tuple[dict, list[str]]:
     review = tmp_path / "gate-hub" / "scripts" / "review"
     review.mkdir(parents=True)
-    argv_path = tmp_path / "arbiter-argv.json"
-    arbiter_artifact = json.dumps({"schema": "arbiter-audit/v1", "decisions": []})
-    (review / "review-arbiter").write_text(
+    invocations_path = tmp_path / "review-invocations.jsonl"
+    log_invocation = (
         "import json, pathlib, sys\n"
         "argv = sys.argv[1:]\n"
-        f"pathlib.Path({str(argv_path)!r}).write_text(json.dumps(argv))\n"
-        f"pathlib.Path(argv[argv.index('--out') + 1]).write_text({arbiter_artifact!r})\n"
-        f"sys.exit({exit_code})\n",
+        f"with open({str(invocations_path)!r}, 'a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps(sys.argv) + '\\n')\n"
+    )
+    (review / "review-reply-author").write_text(log_invocation, encoding="utf-8")
+    arbiter_artifact = json.dumps({"schema": "arbiter-audit/v1", "decisions": []})
+    arbiter = review / "review-arbiter"
+    arbiter.write_text(
+        log_invocation
+        + f"pathlib.Path(argv[argv.index('--out') + 1]).write_text({arbiter_artifact!r})\n"
+        + f"sys.exit({exit_code})\n",
         encoding="utf-8",
     )
     audit = tmp_path / "primary-review-audit.json"
@@ -402,7 +408,9 @@ def _run_arbiter(tmp_path: Path, *, exit_code: int) -> tuple[dict, list[str]]:
     }, tmp_path)
     assert result.returncode == 0, result.stderr
     outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
-    return outputs, json.loads(argv_path.read_bytes())
+    invocations = [json.loads(line) for line in invocations_path.read_text(encoding="utf-8").splitlines()]
+    assert [argv[0] for argv in invocations] == [str(arbiter)]
+    return outputs, invocations[0][1:]
 
 
 def test_arbiter_step_preserves_failed_exit_and_discards_partial_artifact(tmp_path):

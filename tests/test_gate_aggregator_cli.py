@@ -369,6 +369,7 @@ def test_cli_evidence_reaches_the_verdict(tmp_path):
     assert "quality_infra" in summary
     assert "review_unavailable" in summary
 @pytest.mark.parametrize(("case", "primary", "gate", "classification", "reason"), [
+    ("unconfigured", "failure", "unavailable", "review_unavailable", "disposition_scan_incomplete"),
     ("truncated", "failure", "unavailable", "review_unavailable", "disposition_scan_incomplete"),
     ("download-failed", "failure", "unavailable", "review_unavailable", "disposition_scan_incomplete"),
     ("empty", "failure", "fail", "code_fail", "primary_findings"),
@@ -410,7 +411,8 @@ urllib.request.urlopen = urlopen
             quality_result="failure" if case == "quality" else "success",
             caller_checks="failed" if case == "quality" else "passed",
         ),
-    ], env={**scan_env(endpoint), "GITHUB_TOKEN": "" if case == "resolved-no-token" else "fixture",
+    ], env={**scan_env("" if case == "unconfigured" else endpoint),
+            "GITHUB_TOKEN": "" if case == "resolved-no-token" else "fixture",
             "GH_TOKEN": "", "PYTHONPATH": str(tmp_path)},
         capture_output=True, text=True, timeout=10)
     assert proc.returncode == (0 if gate in {"pass", "skipped"} else 1), proc.stderr
@@ -418,7 +420,12 @@ urllib.request.urlopen = urlopen
     assert (terminal["gate_result"], terminal["classification"], terminal["reason_code"]) == (gate, classification, reason)
     consumption = terminal["disposition_receipt_consumption"]
     assert consumption["consumed_count"] == int(case.startswith("resolved"))
-    if case in {"truncated", "download-failed", "clean", "quality"}:
+    if case == "unconfigured":
+        assert consumption["scan_complete"] is False
+        assert consumption["scan_issues"] == ["silo:unconfigured"]
+        assert "::warning::Disposition receipt scan incomplete reason=silo:unconfigured" in proc.stdout
+        assert server.received == []
+    elif case in {"truncated", "download-failed", "clean", "quality"}:
         assert consumption["scan_complete"] is False
         assert consumption["scan_issues"] == ["silo:list_or_download_failed"]
     else:

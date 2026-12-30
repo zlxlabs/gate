@@ -506,7 +506,9 @@ def _fetch_silo_disposition_receipts(*, repository_id: int, pr_number: int) -> D
 
 def _fetch_disposition_receipts(*, repository_id: int, pr_number: int) -> DispositionScan:
     if not _silo_configured():
-        return DispositionScan()
+        issue = "silo:unconfigured"
+        print(f"::warning::Disposition receipt scan incomplete reason={issue}")
+        return DispositionScan(issues=(issue,))
     return _fetch_silo_disposition_receipts(repository_id=repository_id, pr_number=pr_number)
 
 
