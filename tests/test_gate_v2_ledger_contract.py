@@ -222,7 +222,6 @@ def test_ledger_steps_emit_start_progress_markers():
     steps = raw["jobs"]["ledger"]["steps"]
     names = (
         "Checkout ledger action at this workflow's own commit",
-        "Resolve Silo hostname via MagicDNS",
         "Resolve v2 ledger artifacts",
         "Download v2 review ledger inputs",
         "Read canonical primary audit from primary job output for ledger",

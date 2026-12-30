@@ -19,7 +19,6 @@
 
 触点判定（invoke 而非 mere mention）：步骤 run 块中出现
 - `"$SILO_EXEC"`（silo_exec.sh 的调用），或
-- `gate_bounded_retry.py" magicdns --silo-store`（Silo DNS 准备，失败即全部记账失败），或
 - 直接以 python 调 silo_store.py（`python3 "$SILO_STORE" …` / `python3 …/silo_store.py …`；
   G1-verdict P2 补的洞）。按调用形态匹配：env 赋值（`SILO_STORE: …/silo_store.py`）、
   sparse-checkout 列表项、注释提及都不是触点（只取文件/转递路径，不碰 Silo）。
@@ -50,7 +49,7 @@ DEFERRED_LINE = "GATE-ARCHIVE-DEFERRED"
 
 
 def _silo_touchpoint(block: str) -> bool:
-    if "$SILO_EXEC" in block or 'gate_bounded_retry.py" magicdns --silo-store' in block:
+    if "$SILO_EXEC" in block:
         return True
     # The previous-round renderer reads Silo indirectly through the aggregator.
     if "--render-previous-context" in block:
@@ -257,10 +256,9 @@ def test_guard_counts_every_expected_touchpoint():
         "Archive canonical primary audit permanently",
         "Archive gate terminal envelope permanently",
         "Upload live review record/v1 to permanent Silo",
+        "Upload reply arbiter enforce record",
     ):
         assert expected in labels, f"guard no longer sees touchpoint {expected!r}; labels={labels}"
-    # 每个 job 的 MagicDNS 准备步骤也在触点集合内
-    assert sum(1 for label in labels if label == "Resolve Silo hostname via MagicDNS") == 3
 
 
 def test_guard_rejects_bookkeeping_without_step_coe_even_when_job_coe_is_set():

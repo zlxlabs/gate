@@ -42,6 +42,7 @@ jobs:
 调用方须透传组织 secrets `SILO_ACCESS_KEY` 和 `SILO_SECRET_KEY`。
 `SILO_ENDPOINT` 由 self-hosted runner 容器的 OS 环境注入，并由私有
 `gate-hub` 在 job 开始时遮蔽；公开 workflow YAML 不硬编码该地址。
+Silo 主机名由 runner 的系统解析器处理；内网 DNS 由 `gate-hub` 管理。
 
 ## Public Entrypoints
 

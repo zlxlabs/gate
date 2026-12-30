@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bounded retry for workflow_sha git checkout and Silo MagicDNS (gate#190)."""
+"""Bounded retry for workflow_sha git checkout (gate#190)."""
 
 from __future__ import annotations
 
@@ -32,10 +32,6 @@ DEFAULT_RETRY_BACKOFF_SECS = (5, 15)
 DEFAULT_ATTEMPT_TIMEOUT_SECS = 25
 DEFAULT_LOW_SPEED_LIMIT = 1000
 DEFAULT_LOW_SPEED_TIME = 20
-MAGICDNS_ERROR = (
-    "Silo MagicDNS lookup failed; see the preceding "
-    "MagicDNS lookup failed; see preceding attempt for the cause. "
-)
 T = TypeVar("T")
 
 def _env_int(name: str, default: int) -> int:
@@ -231,56 +227,12 @@ def cmd_checkout() -> int:
             pass
     return 0
 
-def cmd_magicdns(silo_store: str, endpoint: str, nameserver: str) -> int:
-    if not silo_store or not endpoint:
-        raise SystemExit("magicdns requires --silo-store and --endpoint")
-    timeout = attempt_timeout_secs()
-
-    def attempt() -> str:
-        try:
-            completed = subprocess.run(
-                [sys.executable, silo_store, "magicdns", "--endpoint", endpoint, "--nameserver", nameserver],
-                check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"{MAGICDNS_ERROR}(attempt exceeded {timeout}s)") from exc
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(f"{MAGICDNS_ERROR}(exit code {exc.returncode})") from exc
-        text = completed.stdout.strip()
-        if not text:
-            raise RuntimeError(MAGICDNS_ERROR)
-        return text
-
-    try:
-        print(run_with_retries(attempt, label="MagicDNS"))
-    except Exception as exc:
-        print(f"{MAGICDNS_ERROR}({type(exc).__name__})", file=sys.stderr)
-        return 1
-    return 0
-
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
-        raise SystemExit("usage: gate_bounded_retry.py checkout|magicdns")
+        raise SystemExit("usage: gate_bounded_retry.py checkout")
     if args[0] == "checkout":
         return cmd_checkout()
-    if args[0] == "magicdns":
-        silo_store = os.environ.get("SILO_STORE", "")
-        endpoint = os.environ.get("SILO_ENDPOINT", "")
-        nameserver: str | None = None
-        rest = args[1:]
-        while rest:
-            if rest[0] == "--silo-store" and len(rest) > 1:
-                silo_store, rest = rest[1], rest[2:]
-            elif rest[0] == "--endpoint" and len(rest) > 1:
-                endpoint, rest = rest[1], rest[2:]
-            elif rest[0] == "--nameserver" and len(rest) > 1:
-                nameserver, rest = rest[1], rest[2:]
-            else:
-                raise SystemExit(f"unknown magicdns arg {rest[0]}")
-        if nameserver is None:
-            nameserver = os.environ["SILO_NAMESERVER"]
-        return cmd_magicdns(silo_store, endpoint, nameserver)
     raise SystemExit(f"unknown command {args[0]}")
 
 if __name__ == "__main__":
