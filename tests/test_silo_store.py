@@ -648,6 +648,8 @@ class _FakeS3Handler(BaseHTTPRequestHandler):
                     "</ListBucketResult>").encode()
             self.server.list_bodies.append(body)
             self._send(200, body)
+        elif self.command == "GET" and key == getattr(self.server, "denied_get_key", None):
+            self._send(403, b"<Error><Code>AccessDenied</Code></Error>")
         elif self.command == "GET" and key == "d1/7/n/boom.json":
             self._send(500, b"<Error><Code>InternalError</Code><Message>boom</Message></Error>")
         elif self.command == "GET" and unquote(key) in self.server.objects:
@@ -2029,7 +2031,8 @@ def test_archive_receipt_rejects_noncanonical_inputs_before_s3(tmp_path, case):
         assert server.requests == []
 
 
-def test_disposition_workflow_runs_two_conditional_writes_and_preserves_receipts(tmp_path):
+@pytest.mark.parametrize("scenario", ["fresh", "repair_archive", "read_denied"])
+def test_disposition_workflow_runs_two_conditional_writes_and_preserves_receipts(tmp_path, scenario):
     workflow = yaml.safe_load((_REPO_ROOT / ".github/workflows/gate-v2-disposition.yml").read_text())
     upload = next(step for step in workflow["jobs"]["control"]["steps"]
                   if step.get("name") == "Upload immutable disposition artifact")
@@ -2048,30 +2051,63 @@ def test_disposition_workflow_runs_two_conditional_writes_and_preserves_receipts
     conflict = _issue_receipt(tmp_path / "third", reason="different evidence")
     name = original.name
     assert name == auth_only.name == conflict.name
-    assert original.read_bytes() != auth_only.read_bytes()
-    tiers = ["d30", "archive"]
-    keys = [f"{tier}/{_RECEIPT_REPO_ID}/{name}/{name}" for tier in tiers]
+    canonical_bytes = original.read_bytes()
+    assert canonical_bytes != auth_only.read_bytes()
+    d30_key, archive_key = (f"{tier}/{_RECEIPT_REPO_ID}/{name}/{name}" for tier in ("d30", "archive"))
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
     with _conditional_s3() as server:
-        for receipt, expected_rc, expected_tiers in [(original, 0, tiers), (auth_only, 0, tiers), (conflict, 1, ["d30"])]:
+        if scenario == "repair_archive":
+            assert _publish(server, original.parent, name).returncode == 0
+            assert server.objects == {d30_key: canonical_bytes}
+            attempts = [(auth_only, 0, "PUT GET GET", "PUT", "")]
+        elif scenario == "read_denied":
+            server.denied_get_key = d30_key
+            attempts = [(original, 1, "PUT GET", "", "Silo get failed (AccessDenied)")]
+        else:
+            attempts = [
+                (original, 0, "PUT GET", "PUT", ""),
+                (auth_only, 0, "PUT GET GET", "PUT GET", ""),
+                (conflict, 1, "PUT GET", "", "immutable artifact conflict"),
+            ]
+        for receipt, expected_rc, d30_requests, archive_requests, error in attempts:
             argv_log.write_text("")
+            server.requests.clear()
             result = subprocess.run(["bash", "-c", run], capture_output=True, text=True, timeout=30, env={
                 **os.environ, "SILO_EXEC": str(silo_exec), "OUTPUT_DIR": str(receipt.parent),
                 "ARTIFACT_NAME": name, "SILO_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
                 "SILO_BUCKET": "ci-artifacts", "AWS_ACCESS_KEY_ID": _ACCESS, "AWS_SECRET_ACCESS_KEY": _SECRET,
+                "RUNNER_TEMP": str(runner_temp),
             })
             assert result.returncode == expected_rc, result.stderr
-            assert [json.loads(line) for line in argv_log.read_text().splitlines()] == [
-                ["put-dir", "--tier", tier, "--repo-id", _RECEIPT_REPO_ID, "--name", name,
-                 "--dir", str(receipt.parent), "--immutable-receipt"] for tier in expected_tiers
+            if error:
+                assert error in result.stderr
+            expected_objects = {d30_key: canonical_bytes}
+            if scenario != "read_denied":
+                expected_objects[archive_key] = canonical_bytes
+            assert server.objects == expected_objects
+
+            argv = [json.loads(line) for line in argv_log.read_text().splitlines()]
+            expected_argv = [
+                ["put-dir", "--tier", "d30", "--repo-id", _RECEIPT_REPO_ID, "--name", name,
+                 "--dir", str(receipt.parent), "--immutable-receipt"]
             ]
-            assert server.objects == dict.fromkeys(keys, original.read_bytes())
-        assert "immutable artifact conflict" in result.stderr
-        assert [(r["method"], r["path"], r["if_none_match"]) for r in server.requests] == [
-            (method, f"/ci-artifacts/{key}", "*" if method == "PUT" else "")
-            for key, methods in [(keys[0], "PUT"), (keys[1], "PUT"), (keys[0], "PUT GET"),
-                                 (keys[1], "PUT GET"), (keys[0], "PUT GET")]
-            for method in methods.split()
-        ]
+            if archive_requests or scenario == "read_denied":
+                canonical_dir = Path(argv[1][-1]).parent
+                assert canonical_dir.parent == runner_temp
+                expected_argv.append(["get", "--key", d30_key, "--dest", str(canonical_dir / name)])
+                if archive_requests:
+                    expected_argv.append([
+                        "put-dir", "--tier", "archive", "--repo-id", _RECEIPT_REPO_ID, "--name", name,
+                        "--dir", str(canonical_dir), "--immutable-receipt",
+                    ])
+            assert argv == expected_argv
+            assert not list(runner_temp.iterdir())
+            assert [(r["method"], r["path"], r["if_none_match"]) for r in server.requests] == [
+                (method, f"/ci-artifacts/{key}", "*" if method == "PUT" else "")
+                for key, methods in [(d30_key, d30_requests), (archive_key, archive_requests)]
+                for method in methods.split()
+            ]
 
 
 def test_immutable_receipt_other_s3_errors_still_fail_loud(tmp_path):

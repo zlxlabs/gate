@@ -961,9 +961,15 @@ jobs:
             --name "$ARTIFACT_NAME" \
             --dir "$OUTPUT_DIR" \
             --immutable-receipt
+          # An idempotent d30 write may have kept a different approver's original receipt.
+          canonical_dir="$(mktemp -d "$RUNNER_TEMP/gate-disposition-archive.XXXXXX")"
+          trap 'rm -rf -- "$canonical_dir"' EXIT
+          "$SILO_EXEC" get \
+            --key "d30/${{ github.repository_id }}/$ARTIFACT_NAME/$ARTIFACT_NAME" \
+            --dest "$canonical_dir/$ARTIFACT_NAME"
           "$SILO_EXEC" put-dir \
             --tier archive \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
-            --dir "$OUTPUT_DIR" \
+            --dir "$canonical_dir" \
             --immutable-receipt
