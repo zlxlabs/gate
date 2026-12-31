@@ -1,5 +1,6 @@
 """Contract and cross-process fixture for gate-v2's mirrored checkout prefetch."""
 
+import fcntl
 import json
 import os
 import random
@@ -197,6 +198,7 @@ def _run_mirror_script(script, fixture, workspace, mirror_root=None, server_url=
         env=env,
         capture_output=True,
         text=True,
+        timeout=30,
     )
 
 
@@ -552,7 +554,10 @@ def test_service_host_prepares_the_sha_and_shrinks_the_origin_bytes(tmp_path, re
     assert result["reason"] == "ok"
     assert result["prepare"] == "cold"
     assert result["prepare_ms"] >= 1
-    assert result["origin_fetch_pack_bytes"] <= 64
+    assert result["origin_fetch_pack_bytes"] == 0
+    assert result["object_type"] == "commit"
+    assert result["consume_lock_wait_ms"] >= 0
+    assert result["consume_lock_hold_ms"] >= 0
     # The host client is what put this repository in the mirror, closure and all.
     demand = fixture["mirror_repo"] / "refs/demand" / fixture["sha"]
     assert demand.read_text().strip() == fixture["sha"]
@@ -564,6 +569,69 @@ def test_service_host_prepares_the_sha_and_shrinks_the_origin_bytes(tmp_path, re
     assert _git("rev-parse", "HEAD", cwd=workspace) == fixture["sha"]
     assert not _git("status", "--porcelain=v1", cwd=workspace)
     assert not (workspace / ".git" / "objects" / "info" / "alternates").exists()
+
+    # The bare source used by the host client stays accessible, but the job
+    # cannot reach origin and may not use any transport other than local Git.
+    offline = tmp_path / "offline"
+    offline_server = (tmp_path / "absent-origin").as_uri()
+    lock_file = shlex.quote(str(fixture["mirror_repo"] / "consume.lock"))
+    real_git = shlex.quote(shutil.which("git"))
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    git_shim = bin_dir / "git"
+    git_shim.write_text(
+        "#!/bin/bash\nset -euo pipefail\n"
+        f'if [[ "$*" = "-C {offline} checkout --force --detach "* ]]; then flock --exclusive --nonblock {lock_file} true; fi\n'
+        f'exec {real_git} "$@"\n'
+    )
+    git_shim.chmod(0o755)
+    run = _run_mirror_script(
+        script, fixture, offline, server_url=offline_server,
+        script_env=_service_env(fixture, tmp_path, GIT_ALLOW_PROTOCOL="file", PATH=f"{bin_dir}:{os.environ['PATH']}"),
+    )
+    assert run.returncode == 0, run.stderr
+    assert (_result_line(run)["prepare"], _result_line(run)["origin_fetch_pack_bytes"]) == ("hit", 0)
+    assert _git("rev-parse", "HEAD", cwd=offline) == fixture["sha"]
+    assert _git("rev-parse", "--is-shallow-repository", cwd=offline) == "true"
+    assert _git("rev-list", "--count", "HEAD", cwd=offline) == "1"
+    assert sum(line.startswith("parent ") for line in _git("cat-file", "-p", "HEAD", cwd=offline).splitlines()) == 2
+    assert _git("config", "--get", "remote.origin.url", cwd=offline) == f"{offline_server}/zlxlabs/repo"
+    assert not (offline / ".git" / "objects" / "info" / "alternates").exists()
+    assert _git("for-each-ref", "--format=%(refname)", cwd=offline) == TEMP_REF
+    counts = dict(line.split(": ") for line in _git("count-objects", "-v", cwd=offline).splitlines())
+    assert (counts["packs"], counts["count"]) == ("1", "0")
+
+
+@pytest.mark.parametrize("failure,marker", [
+    ("missing-mirror", "SOURCE-MIRROR-UNREADABLE"),
+    ("lock-timeout", "SOURCE-LOCK-TIMEOUT"),
+    ("wrong-pin", "SOURCE-PIN-MISMATCH"),
+])
+def test_service_checkout_does_not_soft_miss_after_prepare(tmp_path, request, failure, marker):
+    fixture = _fixture(tmp_path, with_mirror=failure != "missing-mirror", synthetic_merge=True, source_mode="service\n")
+    request.addfinalizer(lambda: _stop_git_daemon(fixture["server"]))
+    _install_fake_client(fixture)
+    client = fixture["mirror_root"] / "git-source-prepare"
+    # A successful producer response alone must not authorize fallback.
+    client.write_text("#!/bin/sh\n" "echo 'GIT-SOURCE-PREPARE-V1 {\"source\":\"hit\"}' >&2\n")
+    mirror = fixture["mirror_repo"]
+    if failure == "lock-timeout":
+        held = (mirror / "consume.lock").open("rb")
+        request.addfinalizer(held.close)
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    elif failure == "wrong-pin":
+        _git(f"--git-dir={mirror}", "update-ref", f"refs/demand/{fixture['sha']}", fixture["base_sha"])
+
+    run = _run_mirror_script(
+        _workflow()["env"]["GATE_CHECKOUT_MIRROR_SCRIPT"], fixture, tmp_path / "work",
+        script_env=_service_env(fixture, tmp_path, GATE_SOURCE_BUDGET_SECS="2"),
+    )
+    assert run.returncode != 0, run.stdout
+    assert f"::error::{marker}:" in run.stderr
+    assert "GATE-CHECKOUT-MIRROR-V1" not in run.stdout
+    if failure == "wrong-pin":
+        with (mirror / "consume.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_service_prepare_failure_is_fatal_and_never_reaches_origin(tmp_path, request):

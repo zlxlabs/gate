@@ -309,30 +309,77 @@ env:
     [[ -n "$mirror_root" ]] || mirror_miss env-missing
     [[ "$repository" =~ ^[[:alnum:]_.-]+/[[:alnum:]_.-]+$ ]] || mirror_miss repository-invalid
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || mirror_miss sha-invalid
-    [[ ! -e "$workspace/.git" ]] || mirror_miss workspace-existing
     [[ -d "$mirror_root" ]] || mirror_miss mirror-dir-missing
     mirror_root=$(realpath -e "$mirror_root") || mirror_miss mirror-dir-unreadable
-    # Host-declared source service (gate-hub W3c).  101 of 184 measured prefetches
-    # asked for a repository the host mirror does not have yet (reason
-    # mirror-repo-missing), so nothing was prepared and the whole closure came
-    # back over the wire.  On a `service` host the commit is therefore prepared
-    # by the host client BEFORE consume.lock is taken: the host writer needs the
-    # exclusive side of that lock, so calling the client under the shared side
-    # would deadlock.  This phase is fatal with a SOURCE-* literal (no fallback
-    # to origin), unlike the soft mirror_miss paths above — hence the result trap
-    # stays off until the client has answered.  An `origin` host, or a host with
-    # no declaration at all, never calls the client and keeps the previous bytes.
     trap - EXIT
     eval "$GATE_SOURCE_DECIDE_SCRIPT"
     if [ "$mode" = service ]; then
+      # The host writer needs the exclusive lock; prepare before taking the shared side.
       export GATE_CHECKOUT_REPOSITORY="$repository" GATE_CHECKOUT_REF="$sha"
       eval "$GATE_SOURCE_PREPARE_SCRIPT"
       prepare_started=$(date +%s%3N)
       gate_source_prepare
+      service_checkout_exit() {
+        local rc=$?
+        if [ "$rc" -ne 0 ]; then
+          if [[ -v mirror_lock_fd ]]; then exec {mirror_lock_fd}<&-; fi
+          echo "::error::$consumer_step: repository=$repository sha=$sha exit=$rc" >&2
+        fi
+      }
+      consumer_step=SOURCE-CHECKOUT-INIT-FAILED
+      trap service_checkout_exit EXIT
       prepare_ms=$(( $(date +%s%3N) - prepare_started ))
       prepare_state=$prepare_source
+      consumer_step=SOURCE-MIRROR-UNREADABLE
+      mirror_repo=$(realpath -e "$source_root/$repository.git")
+      case "$mirror_repo" in "$source_root"/*) ;; *) exit 1 ;; esac
+      [[ -d "$mirror_repo/objects" && -r "$mirror_repo/objects" ]]
+      mirror_bare=$(git --git-dir="$mirror_repo" rev-parse --is-bare-repository)
+      [[ "$mirror_bare" == true ]]
+      consumer_step=SOURCE-CHECKOUT-WORKSPACE-EXISTING
+      [[ ! -e "$workspace/.git" && ! -L "$workspace/.git" ]]
+      consumer_step=SOURCE-CHECKOUT-INIT-FAILED
+      git init --quiet "$workspace"
+      git -C "$workspace" remote add origin "$origin_url"
+      consumer_step=SOURCE-LOCK-UNREADABLE
+      lock_file="$mirror_repo/consume.lock"
+      [[ -f "$lock_file" && -r "$lock_file" ]]
+      exec {mirror_lock_fd}<"$lock_file"
+      consume_lock_wait_started=$(date +%s%3N)
+      consumer_step=SOURCE-DEADLINE-EXCEEDED
+      remaining=$(( deadline - $(date +%s) ))
+      [ "$remaining" -ge 1 ]
+      consumer_step=SOURCE-LOCK-TIMEOUT
+      flock --shared -w "$remaining" "$mirror_lock_fd"
+      consume_lock_acquired=$(date +%s%3N)
+      consume_lock_wait_ms=$(( consume_lock_acquired - consume_lock_wait_started ))
+      consumer_step=SOURCE-DEMAND-REF-MISSING
+      demand_ref="refs/demand/$sha"
+      demand_sha=$(git --git-dir="$mirror_repo" rev-parse --verify --quiet "$demand_ref")
+      consumer_step=SOURCE-PIN-MISMATCH
+      [ "$demand_sha" = "$sha" ]
+      consumer_step=SOURCE-DEADLINE-EXCEEDED
+      remaining=$(( deadline - $(date +%s) ))
+      [ "$remaining" -ge 1 ]
+      consumer_step=SOURCE-FETCH-FAILED
+      timeout "$remaining" git -C "$workspace" -c fetch.unpackLimit=1 fetch --no-tags --no-recurse-submodules --depth=1 "$mirror_repo" "+$demand_ref:refs/internal/gate-checkout-target"
+      consumer_step=SOURCE-LOCK-RELEASE-FAILED
+      flock --unlock "$mirror_lock_fd"
+      exec {mirror_lock_fd}<&-
+      unset mirror_lock_fd
+      consume_lock_hold_ms=$(( $(date +%s%3N) - consume_lock_acquired ))
+      consumer_step=SOURCE-CHECKOUT-OBJECT-INVALID
+      object_type=$(git -C "$workspace" cat-file -t "$sha")
+      [ "$object_type" = commit ]
+      consumer_step=SOURCE-CHECKOUT-FAILED
+      git -C "$workspace" checkout --force --detach "$sha"
+      origin_fetch_ms=0
+      repack_ms=0
+      emit_result 1 ok ',"origin_fetch_pack_bytes":0,"object_type":"commit"'
+      exit 0
     fi
     trap finish_result EXIT
+    [[ ! -e "$workspace/.git" ]] || mirror_miss workspace-existing
     mirror_repo=$(realpath -e "$mirror_root/$repository.git") || mirror_miss mirror-repo-missing
     case "$mirror_repo" in "$mirror_root"/*) ;; *) mirror_miss mirror-outside-root ;; esac
     [[ -d "$mirror_repo/objects" && -r "$mirror_repo/objects" ]] || mirror_miss mirror-objects-unreadable
@@ -532,7 +579,7 @@ env:
         flock --unlock "$tip_lock_fd"
         tip_fail "SOURCE-DEADLINE-EXCEEDED: budget $budget exhausted before mirror fetch"
       fi
-      if timeout "$remaining" git fetch --no-tags --no-recurse-submodules "$mirror_repo" "$demand_ref"; then
+      if timeout "$remaining" git -c fetch.unpackLimit=1 fetch --no-tags --no-recurse-submodules --depth=1 "$mirror_repo" "$demand_ref"; then
         :
       else
         rc=$?
@@ -1692,6 +1739,7 @@ jobs:
       audit_bytes: ${{ steps.publish-audit-output.outputs.audit_bytes }}
       audit_attempt: ${{ steps.publish-audit-output.outputs.audit_attempt }}
       audit_key: ${{ steps.publish-audit-output.outputs.audit_key }}
+      primary_review_invoked: ${{ steps.run-review-primary.outputs.review_invoked || 'false' }}
     steps:
       - name: Record network bytes before checkout (primary-1)
         env:
@@ -1936,6 +1984,7 @@ jobs:
           printf 'REVIEW_EVIDENCE_ROOT=%s\nPRIMARY_RAW_EVIDENCE_DIR=%s\n' "$raw_evidence_dir" "$raw_evidence_dir" >> "$GITHUB_ENV"
 
       - name: Run review-primary
+        id: run-review-primary
         env:
           GATE_TIER: ${{ inputs.tier }}
           MAX_DIFF_LINES: ${{ inputs.max_diff_lines }}
@@ -1987,7 +2036,9 @@ jobs:
         # invocation should not have to gamble on) is the fix; it also makes the
         # `git -C GATE_HUB_DIR` artifact disappear on its own, since python3 correctly
         # treats that text as an inert string literal instead of shell source.
-        run: python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-primary" "${{ github.event.pull_request.number }}"
+        run: |
+          printf 'review_invoked=true\n' >> "$GITHUB_OUTPUT"
+          python3 "${GATE_HUB_DIR:-/opt/gate-hub}/scripts/review/review-primary" "${{ github.event.pull_request.number }}"
 
       - name: Annotate primary findings with cross-round relation
         if: always()
@@ -2592,13 +2643,9 @@ jobs:
       - name: Read canonical primary audit from primary job output
         # Verdict channel consumer (design A.2) — replaces the former
         # "Silo resolve + download" hop (the audit_missing source of gate#312/#348).
-        # Fail-closed contract: every bad shape (missing output / invalid base64 /
-        # corrupt gzip / length-marker mismatch / broken JSON) collapses into the aggregator's
-        # audit_missing or audit_invalid path, so the gate conclusion becomes
-        # unavailable — never a silent pass. This step exits 0 even on those
-        # paths so the terminal envelope is still generated and records the
-        # reason, matching pre-split behavior; the ::error:: lines carry the
-        # human-readable cause.
+        # Only the aggregator classifies missing audit evidence: the primary can
+        # fail before it starts the review. Leave verdict publication reachable
+        # even when decoding fails so it can write the terminal envelope.
         if: ${{ needs.primary.result != 'skipped' }}
         id: read-primary-audit
         env:
@@ -2610,7 +2657,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$AUDIT_DIR"
           if [ -z "$AUDIT_B64" ]; then
-            echo "::error::primary audit output missing (primary result=${{ needs.primary.result }}) — aggregator will fail closed with audit_missing" >&2
+            echo "::error::primary audit output missing (primary result=${{ needs.primary.result }}) — aggregator will fail closed" >&2
             exit 0
           fi
           tmp_in="$AUDIT_DIR/.audit.b64.tmp"
@@ -2645,6 +2692,7 @@ jobs:
           QUALITY_PREFLIGHT_RESULT: ${{ needs.preflight.outputs.preflight_result }}
           PREFLIGHT_JOB_RESULT: ${{ needs.preflight.result }}
           PREFLIGHT_REASON: ${{ needs.preflight.outputs.preflight_reason }}
+          PRIMARY_REVIEW_INVOKED: ${{ needs.primary.outputs.primary_review_invoked }}
           PRIMARY_RESULT_RAW: ${{ needs.primary.result }}
           PRIMARY_RESULT: ${{ needs.primary.result == 'success' && 'success' || needs.primary.result == 'failure' && 'failure' || needs.primary.result == 'cancelled' && 'cancelled' || needs.primary.result == 'skipped' && 'skipped' || 'cancelled' }}
           # Forwarded so the aggregator can strictly validate it itself
@@ -2689,6 +2737,7 @@ jobs:
             --preflight-reason "${PREFLIGHT_REASON:-}" \
             --arbiter-enforce-result "${ARBITER_ENFORCE_RESULT:-}" \
             --primary-result "$PRIMARY_RESULT" \
+            --primary-review-invoked "${PRIMARY_REVIEW_INVOKED-}" \
             --runner "$RUNNER_MODE" \
             --is-draft "$IS_DRAFT" \
             --pr-author-json "$PR_AUTHOR_JSON" \

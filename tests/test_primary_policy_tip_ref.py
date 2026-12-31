@@ -63,6 +63,7 @@ def _fixture(tmp_path):
     seed = tmp_path / "seed"
     seed.mkdir()
     _git("init", "-b", "main", cwd=seed)
+    _git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "history", cwd=seed)
     (seed / "f.txt").write_text("main\n")
     _git("add", "f.txt", cwd=seed)
     _git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "main tip", cwd=seed)
@@ -289,15 +290,18 @@ def test_tip_step_local_object_writes_ref_without_fetch_or_prepare(tmp_path):
 
 
 def test_tip_step_service_mode_prepares_and_fetches_from_local_mirror(tmp_path):
-    origin_url, main_tip, pr_sha, mirror_root, _mirror_repo = _mirror_fixture(tmp_path)
+    origin_url, main_tip, pr_sha, mirror_root, mirror_repo = _mirror_fixture(tmp_path)
     workspace = _shallow_workspace(tmp_path, origin_url, pr_sha)
+    ls_remote = tmp_path / "ls-remote.out"
+    ls_remote.write_bytes(subprocess.check_output(
+        ["git", "ls-remote", "--exit-code", "--refs", "origin", "refs/heads/main"], cwd=workspace,
+    ))
+    _git("remote", "set-url", "origin", (tmp_path / "absent-origin.git").as_uri(), cwd=workspace)
     fetch_log = tmp_path / "fetch.log"
     path = _git_shim(
         tmp_path,
-        f'if [ "$1" = fetch ]; then\n'
-        f'  echo "$*" >> "{fetch_log}"\n'
-        f'  case "$*" in *origin*) exit 99 ;; esac\n'
-        f'fi',
+        f'if [ "$*" = "ls-remote --exit-code --refs origin refs/heads/main" ]; then exec cat "{ls_remote}"; fi\n'
+        f'case " $* " in *" fetch "*) printf "%s\\n" "$@" >> "{fetch_log}" ;; esac',
     )
     env = _mirror_env(mirror_root, tmp_path)
     env["PATH"] = path
@@ -306,9 +310,15 @@ def test_tip_step_service_mode_prepares_and_fetches_from_local_mirror(tmp_path):
     assert _origin_refs(workspace) == ["refs/remotes/origin/main"]
     assert _git_out("rev-parse", "refs/remotes/origin/main", cwd=workspace) == main_tip
     assert _promisor_config(workspace) is None
-    logged = fetch_log.read_text(encoding="utf-8")
-    assert f"refs/demand/{main_tip}" in logged
-    assert "origin" not in logged
+    assert fetch_log.read_text(encoding="utf-8").splitlines() == [
+        "-c", "fetch.unpackLimit=1", "fetch", "--no-tags", "--no-recurse-submodules",
+        "--depth=1", str(mirror_repo), f"refs/demand/{main_tip}",
+    ]
+    assert _git_out("rev-parse", "--is-shallow-repository", cwd=workspace) == "true"
+    assert set(_git_out("rev-list", "--all", cwd=workspace).splitlines()) == {main_tip, pr_sha}
+    assert set((workspace / ".git" / "shallow").read_text().splitlines()) == {main_tip, pr_sha}
+    parent = _git_out(f"--git-dir={mirror_repo}", "rev-parse", f"{main_tip}^", cwd=tmp_path)
+    assert subprocess.run(["git", "cat-file", "-e", parent], cwd=workspace).returncode != 0
 
 
 @pytest.mark.parametrize("bad_stdout", [
@@ -405,7 +415,7 @@ def test_tip_step_service_mode_missing_demand_ref_fails_closed(tmp_path):
 def test_tip_step_service_mode_reports_real_mirror_fetch_exit_code(tmp_path):
     origin_url, main_tip, pr_sha, mirror_root, _mirror_repo = _mirror_fixture(tmp_path)
     workspace = _shallow_workspace(tmp_path, origin_url, pr_sha)
-    path = _git_shim(tmp_path, 'if [ "$1" = fetch ]; then echo "mirror fetch boom" >&2; exit 17; fi')
+    path = _git_shim(tmp_path, 'case " $* " in *" fetch "*) echo "mirror fetch boom" >&2; exit 17 ;; esac')
     env = _mirror_env(mirror_root, tmp_path)
     env["PATH"] = path
     result = _run_script(_tip_script(), workspace, env)
@@ -481,7 +491,7 @@ def test_tip_step_e2e_pr_deletes_large_binary_reads_review_md_offline(tmp_path):
     # Block any origin fetch to prove the large binary / main tip comes from host mirror only.
     path = _git_shim(
         tmp_path,
-        'if [ "$1" = fetch ]; then case "$*" in *origin*) echo "origin fetch forbidden" >&2; exit 99 ;; esac; fi',
+        'case " $* " in *" fetch "*" origin "*) echo "origin fetch forbidden" >&2; exit 99 ;; esac',
     )
     env = _mirror_env(mirror_root, tmp_path)
     env["PATH"] = path

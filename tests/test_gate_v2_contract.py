@@ -901,6 +901,79 @@ def test_gate_round_trips_producer_outputs_and_fails_closed_on_skipped_quality(
             assert {item["finding_id"] for item in envelope["arbiter_release"]["released"]} == set(arbiter_ids)
 
 
+@pytest.mark.parametrize("primary_result,invoked,classification,reason", [
+    ("failure", "false", "review_unavailable", "primary_unavailable"),
+    ("failure", "", "review_unavailable", "primary_unavailable"),
+    ("failure", "true", "integration_error", "audit_missing"),
+    ("success", "false", "integration_error", "audit_missing"),
+    ("success", "true", "integration_error", "audit_missing"),
+])
+def test_primary_review_step_output_controls_missing_audit_classification(
+    tmp_path, primary_result, invoked, classification, reason,
+):
+    from test_gate_aggregator import AGG
+
+    workflow, _ = _load_workflow()
+    jobs = workflow["jobs"]
+    primary = jobs["primary"]
+    review = next(s for s in primary["steps"] if s.get("id") == "run-review-primary")
+    tip = next(s for s in primary["steps"] if s.get("name") == "Fetch default branch tip for review policy source")
+    gate = next(s for s in jobs["gate"]["steps"] if s.get("id") == "aggregate-required-verdict")
+    assert primary["steps"].index(tip) < primary["steps"].index(review)
+    assert "if" not in review  # The Actions success() default skips it on setup failure.
+    assert primary["outputs"]["primary_review_invoked"] == "${{ steps.run-review-primary.outputs.review_invoked || 'false' }}"
+    assert gate["env"]["PRIMARY_REVIEW_INVOKED"] == "${{ needs.primary.outputs.primary_review_invoked }}"
+
+    output = tmp_path / "github-output"
+    summary = tmp_path / "summary"
+    terminal = tmp_path / "gate-terminal.json"
+    (tmp_path / "_gate-aggregator-src").symlink_to(REPO_ROOT, target_is_directory=True)
+    env = {**os.environ, "GH_TOKEN": "", "GITHUB_TOKEN": "", "GITHUB_OUTPUT": str(output),
+           "GITHUB_STEP_SUMMARY": str(summary), "TERMINAL_PATH": str(terminal)}
+
+    def run(body, **extra):
+        output.write_bytes(b"")
+        return subprocess.run(["bash", "-euo", "pipefail", "-c", body], cwd=tmp_path,
+                              env={**env, **extra}, capture_output=True, text=True, timeout=20)
+
+    if invoked == "true":
+        entry = tmp_path / "scripts/review/review-primary"
+        entry.parent.mkdir(parents=True)
+        entry.write_text(f"raise SystemExit({17 if primary_result == 'failure' else 0})\n")
+        producer = run(review["run"].replace("${{ github.event.pull_request.number }}", "7"),
+                       GATE_HUB_DIR=str(tmp_path))
+        assert producer.returncode == (17 if primary_result == "failure" else 0), producer.stderr
+        assert output.read_bytes() == b"review_invoked=true\n"
+        invoked = output.read_text().split("=", 1)[1].strip()
+    elif primary_result == "failure":
+        subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "remote", "add", "origin",
+                        (tmp_path / "unreachable-origin").as_uri()], check=True)
+        failed_tip = run(tip["run"], GATE_POLICY_TIP_FETCH_SCRIPT=workflow["env"]["GATE_POLICY_TIP_FETCH_SCRIPT"],
+                         GATE_POLICY_TIP_BRANCH="main", GATE_NET_RETRY_ATTEMPTS="1")
+        assert failed_tip.returncode != 0
+        assert "GATE-POLICY-TIP-FETCH-FAILED" in failed_tip.stderr
+        assert output.read_bytes() == b""
+
+    result = run(gate["run"].replace("${{ runner.temp }}", str(tmp_path)),
+                 PRIMARY_RESULT_RAW=primary_result, PRIMARY_RESULT=primary_result, PRIMARY_REVIEW_INVOKED=invoked,
+                 QUALITY_RESULT="success", QUALITY_REUSABLE="false", REUSE_CALLER_CHECKS="",
+                 QUALITY_CALLER_CHECKS="passed", QUALITY_CALLER_SIGNAL="", QUALITY_PREFLIGHT_RESULT="success",
+                 PREFLIGHT_JOB_RESULT="success", PREFLIGHT_REASON="none", RUNNER_MODE="self", IS_DRAFT="false",
+                 PR_AUTHOR_JSON='"fixture"', IS_FORK="false", CLASSIFY_REVIEW_EXPECTED="true", REVIEW_EXPECTED="true",
+                 REPOSITORY="zlxlabs/gate", REPOSITORY_ID="42", HEAD_SHA="a" * 40, RUN_ID="12", RUN_ATTEMPT="1",
+                 PR_NUMBER="7", AUDIT_SOURCE_ATTEMPT="", AUDIT_ARTIFACT_NAME="",
+                 ARBITER_RELEASE_B64="", ARBITER_RELEASE_MODE="", ARBITER_RELEASE_SWITCH_STATE="")
+    assert result.returncode == 1, result.stdout + result.stderr
+    envelope = json.loads(terminal.read_bytes())
+    row = AGG._terminal_row(envelope, repository="zlxlabs/gate", repository_id=42, pr_number=7)
+    assert (row["gate_result"], row["classification"], row["reason_code"]) == ("unavailable", classification, reason)
+    assert envelope["audit"] == {"available": False, "source_attempt": None, "artifact_name": None}
+    assert f"`{classification}` / `{reason}`" in AGG.render_status_panel([row])
+    assert '"kind": "synthetic_primary"' in summary.read_text()
+    assert not list(tmp_path.rglob("primary-review-audit.json"))
+
+
 def test_gate_status_panel_publish_happens_after_terminal_upload():
     raw, _ = _load_workflow()
     steps = raw["jobs"]["gate"]["steps"]

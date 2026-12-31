@@ -532,6 +532,10 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
     parser.add_argument("--preflight-reason", default="")
     parser.add_argument("--preflight-result", default="", help="structured PR size preflight result (blocked means the measured PR exceeds the single-review budget; unavailable means measurement failed)")
     parser.add_argument("--primary-result", required=True, help="needs.primary.result")
+    parser.add_argument(
+        "--primary-review-invoked", choices=("true", "false", ""), default=None,
+        help="needs.primary.outputs.primary_review_invoked; omission preserves legacy classification",
+    )
     parser.add_argument("--runner", required=True, help="inputs.runner ('self'/'hosted') — validated strictly")
     parser.add_argument("--is-draft", required=True, help="github.event.pull_request.draft ('true'/'false')")
     parser.add_argument("--pr-author-json", default=None, help="JSON-serialized github.event.pull_request.user.login; no actor fallback")
@@ -717,6 +721,7 @@ def main(argv: Optional[list[str]] = None, *, finish=_finish) -> int:
         preflight_job_result=args.preflight_job_result,
         preflight_reason=args.preflight_reason,
         primary_result=args.primary_result,
+        primary_review_invoked=args.primary_review_invoked,
         runner=args.runner,
         is_draft=is_draft,
         is_fork=is_fork,

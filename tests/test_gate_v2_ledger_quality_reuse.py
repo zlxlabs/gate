@@ -128,6 +128,7 @@ def test_verified_reuse_writes_current_ledger_bytes(ledger_replay, tmp_path, pri
         "github.event.pull_request.head.repo.full_name != github.repository": "false",
         "needs.classify_pr_paths.outputs.review_expected": "true",
         "needs.primary.outputs.audit_attempt": ATTEMPT,
+        "needs.primary.outputs.primary_review_invoked": "true",
         "needs.reply_arbiter_enforce.result": "skipped",
         "needs.reply_arbiter_enforce.outputs.release_b64": "",
         "needs.reply_arbiter_enforce.outputs.release_mode": "",
