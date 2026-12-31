@@ -12,8 +12,10 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -242,6 +244,55 @@ def test_enforce_record_upload_uses_its_own_d30_prefix():
     record = _step(job, "Build reply arbiter enforce record")
     assert "scripts/reply_arbiter_enforce.py" in record["run"]
     assert "scripts/reply_arbiter_shadow.py" not in record["run"]
+
+
+@pytest.mark.parametrize("failed_tier", [None, "d30", "archive"])
+def test_enforce_record_upload_invokes_both_tiers_or_fails_loud(tmp_path, failed_tier):
+    _sparse_scripts(tmp_path)
+    job = _job()
+    record = _step(job, "Build reply arbiter enforce record")
+    record_path = tmp_path / "out" / "reply-arbiter-enforce-record.json"
+    built = _bash(record["run"], {
+        "AUDIT_PATH": str(LIVE_AUDIT_SAMPLE), "AUDIT_ATTEMPT": "1", "PREFLIGHT_STATUS": "ok",
+        "CHECKOUT_HEAD": "c" * 40, "REPOSITORY": "zlxlabs/gate", "PR_NUMBER": "513",
+        "RUN_ID": "38216552886", "RUN_ATTEMPT": "1", "ARBITER_EXIT": "2",
+        "RECORD_PATH": str(record_path), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+    }, tmp_path)
+    assert built.returncode == 0, built.stderr
+    assert json.loads(record_path.read_bytes())["schema"] == "reply-arbiter-enforce/v1"
+    argv_log = tmp_path / "argv.jsonl"
+    silo_exec = tmp_path / "silo-exec"
+    silo_exec.write_text(
+        f"#!{sys.executable}\nimport json, sys\n"
+        "args = sys.argv[1:]\n"
+        f"with open({str(argv_log)!r}, 'a') as log:\n"
+        "    log.write(json.dumps(args) + '\\n')\n"
+        f"sys.exit(1 if args[args.index('--tier') + 1] == {failed_tier!r} else 0)\n"
+    )
+    silo_exec.chmod(0o755)
+    upload = _step(job, "Upload reply arbiter enforce record")
+    env = {key: _substitute(upload["env"][key]) for key in ("ARTIFACT_NAME", "REPOSITORY_ID")}
+    result = _bash(upload["run"], {**env, "SILO_EXEC": str(silo_exec), "RECORD_PATH": str(record_path)}, tmp_path)
+    name = f"reply-arbiter-enforce-v1-1011924119-513-{'c' * 40}-38216552886-1"
+    tiers = ["d30"] if failed_tier == "d30" else ["d30", "archive"]
+    assert [json.loads(line) for line in argv_log.read_text().splitlines()] == [
+        ["put", "--tier", tier, "--repo-id", "1011924119", "--name", name, "--file", str(record_path)]
+        for tier in tiers
+    ]
+    assert result.returncode == (1 if failed_tier else 0), (result.stdout, result.stderr)
+    if failed_tier:
+        suffix = f"1011924119/{name}/{record_path.name}"
+        assert result.stdout.splitlines() == [
+            f"::warning::GATE-ARCHIVE-DEFERRED kind=reply-arbiter-enforce-record key={failed_tier}/{suffix} reason=upload_failed"
+        ]
+        fail = _step(job, "Fail reply arbiter enforce when record upload failed")
+        assert upload["id"] == "enforce_upload" and upload["continue-on-error"] is True
+        assert fail["if"] == "${{ always() && steps.enforce_upload.outcome == 'failure' }}"
+        flagged = _bash(fail["run"], env, tmp_path)
+        assert flagged.returncode == 1
+        assert f"REPLY-ARBITER-ENFORCE-RECORD-UPLOAD-FAILED key=d30/{suffix}" in flagged.stdout
+    else:
+        assert "GATE-ARCHIVE-DEFERRED" not in result.stdout
 
 
 def test_publish_step_emits_the_real_artifact_bytes_or_nothing(tmp_path):

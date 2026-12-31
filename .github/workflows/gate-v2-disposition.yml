@@ -660,14 +660,17 @@ jobs:
           audit_name="primary-audit-v2-${GITHUB_REPOSITORY_ID}-${head_sha}-${PRIMARY_RUN_ID}-${audit_attempt}"
           silo_key="d14/${GITHUB_REPOSITORY_ID}/${audit_name}/primary-review-audit.json"
           dest="$audit_dir/primary-review-audit.json"
-          set +e
-          "$SILO_EXEC" get --key "$silo_key" --dest "$dest"
-          silo_rc=$?
-          set -e
+          silo_rc=0
+          "$SILO_EXEC" get --key "$silo_key" --dest "$dest" || silo_rc=$?
+          if [ "$silo_rc" -eq 2 ]; then
+            silo_key="archive/${GITHUB_REPOSITORY_ID}/${audit_name}/primary-review-audit.json"
+            silo_rc=0
+            "$SILO_EXEC" get --key "$silo_key" --dest "$dest" || silo_rc=$?
+          fi
           if [ "$silo_rc" -eq 2 ]; then
             gh run download -R "$GITHUB_REPOSITORY" "$PRIMARY_RUN_ID" --name "$audit_name" --dir "$audit_dir"
           elif [ "$silo_rc" -ne 0 ]; then
-            echo "::error::Silo get failed for canonical primary audit (exit=${silo_rc})" >&2
+            echo "::error::Silo get failed for canonical primary audit (exit=${silo_rc}) key=${silo_key}" >&2
             exit "$silo_rc"
           fi
           audit_path="$(find "$audit_dir" -type f -name '*.json' -print -quit)"
@@ -954,6 +957,12 @@ jobs:
           [ -n "${AWS_ACCESS_KEY_ID:-}" ] || { echo "::error::SILO_ACCESS_KEY 未传入" >&2; exit 1; }
           "$SILO_EXEC" put-dir \
             --tier d30 \
+            --repo-id "${{ github.repository_id }}" \
+            --name "$ARTIFACT_NAME" \
+            --dir "$OUTPUT_DIR" \
+            --immutable-receipt
+          "$SILO_EXEC" put-dir \
+            --tier archive \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
             --dir "$OUTPUT_DIR" \

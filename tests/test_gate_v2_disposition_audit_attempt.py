@@ -108,10 +108,12 @@ SILO_FAKE = textwrap.dedent(
     key = args[args.index("--key") + 1]
     dest = args[args.index("--dest") + 1]
     with open(os.environ["GATE_FAKE_SILO_LOG"], "a", encoding="utf-8") as log:
-        log.write(key + "\\n")
+        log.write(json.dumps(args) + "\\n")
     store = json.loads(open(os.environ["GATE_FAKE_SILO_STORE"], encoding="utf-8").read())
     if key not in store:
         raise SystemExit(2)
+    if isinstance(store[key], int):
+        raise SystemExit(store[key])
     with open(dest, "w", encoding="utf-8") as fh:
         fh.write(store[key])
     """
@@ -120,10 +122,17 @@ SILO_FAKE = textwrap.dedent(
 GH_FAKE = textwrap.dedent(
     """
     #!/usr/bin/env python3
-    import os, sys
+    import json, os, sys
+    from pathlib import Path
     if sys.argv[1:3] == ["api", "repos/%s/pulls/%d" % (os.environ["GITHUB_REPOSITORY"], int(os.environ["PR_NUMBER"]))]:
         sys.stdout.write(os.environ["GATE_FAKE_PR_JSON"])
         raise SystemExit(0)
+    if sys.argv[1:3] == ["run", "download"]:
+        Path(os.environ["RUNNER_TEMP"], "gh-download-argv").write_text(json.dumps(sys.argv[1:]))
+        if "GATE_FAKE_GH_AUDIT" in os.environ:
+            directory = Path(sys.argv[sys.argv.index("--dir") + 1])
+            (directory / "primary-review-audit.json").write_text(os.environ["GATE_FAKE_GH_AUDIT"])
+            raise SystemExit(0)
     sys.stderr.write("unexpected gh invocation: " + repr(sys.argv) + "\\n")
     raise SystemExit(64)
     """
@@ -161,12 +170,16 @@ def host(tmp_path: Path) -> dict:
     }
 
 
-def _silo_events(host: dict, entries: dict[str, str]) -> None:
+def _silo_events(host: dict, entries: dict[str, str | int]) -> None:
     host["store"].write_text(json.dumps(entries), encoding="utf-8")
 
 
+def _silo_invocations(host: dict) -> list[list[str]]:
+    return [json.loads(line) for line in host["log"].read_text(encoding="utf-8").splitlines()]
+
+
 def _requested_keys(host: dict) -> list[str]:
-    return [line for line in host["log"].read_text(encoding="utf-8").splitlines() if line]
+    return [args[args.index("--key") + 1] for args in _silo_invocations(host)]
 
 
 def _env(host: dict, *, attempt: int) -> dict[str, str]:
@@ -221,6 +234,47 @@ def test_resolved_attempt2_fetches_audit_from_attempt1(host: dict) -> None:
     assert env["AUDIT_SOURCE_ATTEMPT"] == "1"
     assert env["DISPOSITION_REFERENCED_ATTEMPT"] == "2"
     assert env["CURRENT_HEAD_SHA"] == HEAD_SHA
+
+
+@pytest.mark.parametrize("d14,archive,expected_rc", [
+    (2, 0, 0),
+    (2, 2, 0),
+    (1, 0, 1),
+    (2, 1, 1),
+])
+def test_audit_fallback_only_on_missing(host, monkeypatch, d14, archive, expected_rc):
+    d14_key = _audit_key(1)
+    archive_key = "archive/" + d14_key.split("/", 1)[1]
+    payload = json.dumps(_audit(run_attempt=1))
+    _silo_events(host, {
+        _terminal_key(2): json.dumps(_envelope(attempt=2, source_attempt=1)),
+        d14_key: d14,
+        archive_key: payload if archive == 0 else archive,
+    })
+    monkeypatch.setenv("GATE_FAKE_GH_AUDIT", payload)
+    done = _run_step(host, attempt=2)
+    assert done.returncode == expected_rc, (done.stdout, done.stderr)
+    dest = host["runner_temp"] / "current-primary-audit/primary-review-audit.json"
+    terminal_dest = host["runner_temp"] / "current-gate-terminal/gate-terminal.json"
+    assert _silo_invocations(host) == [
+        ["get", "--key", _terminal_key(2), "--dest", str(terminal_dest)],
+        ["get", "--key", d14_key, "--dest", str(dest)],
+    ] + ([["get", "--key", archive_key, "--dest", str(dest)]] if d14 == 2 else [])
+    gh_log = host["runner_temp"] / "gh-download-argv"
+    if archive == d14 == 2:
+        assert json.loads(gh_log.read_text()) == [
+            "run", "download", "-R", REPOSITORY, str(RUN_ID),
+            "--name", d14_key.split("/")[2], "--dir", str(dest.parent),
+        ]
+    else:
+        assert not gh_log.exists()
+    if expected_rc:
+        failed_key = d14_key if d14 == 1 else archive_key
+        assert f"Silo get failed for canonical primary audit (exit=1) key={failed_key}" in done.stderr
+        assert "AUDIT_PATH" not in _github_env(host)
+    else:
+        assert _github_env(host)["AUDIT_PATH"] == str(dest)
+        assert dest.read_text() == payload
 
 
 def test_attempt1_key_identical_to_pre_gate409_behavior(host: dict) -> None:

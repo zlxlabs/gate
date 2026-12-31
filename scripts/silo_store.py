@@ -42,7 +42,8 @@ ATTEMPT_SUFFIX = re.compile(r"[0-9]+$")
 ARCHIVE_MANIFEST_FILENAME = "archive-manifest-v1.json"
 REVIEW_RECORD_REPO_PART = re.compile(r"^[A-Za-z0-9_.-]+$")
 REVIEW_RECORD_HEAD_SHA = re.compile(r"^[0-9a-f]{40}$")
-IMMUTABLE_RECEIPT_TIERS = frozenset({"d30"})
+IMMUTABLE_RECEIPT_TIERS = frozenset({"d30", ARCHIVE_TIER})
+ARCHIVE_DISPOSITION_RECEIPT_NAME = re.compile(r"gate-disposition-receipt-v3-[0-9a-f]{64}-[0-9a-f]{12}-[0-9a-f]{12}")
 PRECONDITION_FAILED = "PreconditionFailed"
 # Kept in lockstep with .github/actions/gate-disposition/issue_receipt.py:_AUTH_FIELDS
 # (enforced by test_silo_store_and_producer_share_one_auth_field_contract).
@@ -68,6 +69,10 @@ def _archive_single_file_name_pattern(repo_id: str) -> tuple[tuple[str, str], ..
         (
             rf"gate-terminal-v1-{re.escape(repo_id)}-[0-9a-f]{{40}}-[0-9]+-[0-9]+",
             "gate-terminal.json",
+        ),
+        (
+            rf"reply-arbiter-enforce-v1-{re.escape(repo_id)}-[0-9]+-[0-9a-f]{{40}}-[0-9]+-[0-9]+",
+            "reply-arbiter-enforce-record.json",
         ),
     )
 
@@ -118,10 +123,11 @@ def build_key(tier: str, repo_id: str, artifact_name: str, relative_path: str) -
             relative_path == allowed_suffix and re.fullmatch(name_pattern, artifact_name)
             for name_pattern, allowed_suffix in _archive_single_file_name_pattern(repo_id)
         )
+        allowed_receipt = relative_path == artifact_name and ARCHIVE_DISPOSITION_RECEIPT_NAME.fullmatch(artifact_name)
         allowed_directory = is_archive_directory_name(repo_id, artifact_name)
-        if not (allowed_single or allowed_directory):
+        if not (allowed_single or allowed_receipt or allowed_directory):
             fail(
-                "archive tier only accepts per-run review ledger, audit, terminal, diagnostics, raw-evidence, advisory, convergence, or status-panel artifacts"
+                "archive tier only accepts per-run review ledger, audit, terminal, diagnostics, raw-evidence, advisory, convergence, status-panel, disposition receipt, or reply arbiter enforce artifacts"
             )
     return f"{tier}/{repo_id}/{artifact_name}/{rel}"
 
@@ -709,6 +715,8 @@ def cmd_put(args: argparse.Namespace) -> int:
                 _put_monotonic_ledger_latest(client, bucket, key, payload, args.repo_id, getattr(args, "terminal_path", ""), artifact_name=args.name)
             elif args.tier in IMMUTABLE_RECEIPT_TIERS and args.name.startswith("gate-disposition-receipt-v"):
                 _put_immutable_receipt(client, bucket, key, payload)
+            elif args.tier == ARCHIVE_TIER and args.name.startswith("reply-arbiter-enforce-v1-"):
+                _put_archive_bytes_and_verify(client, bucket, key, payload)
             else:
                 client.put_object(Bucket=bucket, Key=key, Body=payload)
                 print(key)
@@ -866,8 +874,12 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
         fail("put-dir cannot write the latest ledger namespace")
     if args.immutable_receipt and args.tier not in IMMUTABLE_RECEIPT_TIERS:
         fail(f"--immutable-receipt only publishes {sorted(IMMUTABLE_RECEIPT_TIERS)} receipts; got tier {args.tier!r}")
-    if args.tier == ARCHIVE_TIER and not is_archive_directory_name(args.repo_id, args.name):
-        fail("archive tier put-dir only accepts per-run primary diagnostics, raw evidence, advisory, or convergence directories")
+    archive_receipt = args.tier == ARCHIVE_TIER and ARCHIVE_DISPOSITION_RECEIPT_NAME.fullmatch(args.name)
+    if args.tier == ARCHIVE_TIER and not archive_receipt:
+        if args.immutable_receipt:
+            fail("archive tier --immutable-receipt requires a disposition receipt name")
+        if not is_archive_directory_name(args.repo_id, args.name):
+            fail("archive tier put-dir only accepts per-run primary diagnostics, raw evidence, advisory, convergence, or disposition receipt directories")
     directory = Path(args.dir)
     files = list(iter_dir_files(directory))
     if not files:
@@ -880,6 +892,9 @@ def cmd_put_dir(args: argparse.Namespace) -> int:
     if args.tier == ARCHIVE_TIER:
         if any(path.is_symlink() for path, _ in files):
             fail("archive put-dir does not accept symlink files")
+        if archive_receipt and (len(files) != 1 or files[0][1] != args.name):
+            fail("archive receipt directory must contain exactly the file matching its artifact name")
+    if args.tier == ARCHIVE_TIER and not archive_receipt:
         archived_files = [(path, relative, path.read_bytes()) for path, relative in files]
         keyed_files = {
             build_key(args.tier, args.repo_id, args.name, relative): payload
@@ -1118,7 +1133,7 @@ def build_parser() -> argparse.ArgumentParser:
     put_dir.add_argument(
         "--immutable-receipt",
         action="store_true",
-        help="d30 disposition receipts only: atomic create-if-absent, never overwrite",
+        help="d30 or archive disposition receipts: atomic create-if-absent, never overwrite",
     )
     put_dir.set_defaults(func=cmd_put_dir)
 
