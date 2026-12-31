@@ -513,8 +513,9 @@ def test_run_review_primary_invokes_python3_not_bash():
     steps = raw["jobs"]["primary"]["steps"]
     run_step = next(s for s in steps if s.get("name") == "Run review-primary")
     run = run_step["run"].strip()
-    assert run.startswith("python3 "), f"expected an explicit python3 invocation, got: {run!r}"
-    assert not run.startswith("bash ")
+    invocation = run.splitlines()[-1]
+    assert invocation.startswith("python3 "), f"expected an explicit python3 invocation, got: {run!r}"
+    assert not any(line.startswith("bash ") for line in run.splitlines())
 def test_quality_and_primary_use_decoupled_timeout_inputs():
     # Tightened (2026-07-26): quality and primary must NOT share one timeout
     # input — primary needs a smaller, independently-tunable budget that

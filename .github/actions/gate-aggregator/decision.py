@@ -230,6 +230,7 @@ def evaluate(
     audit_error: Optional[str],
     identity: Identity,
     pr_author: Any,
+    primary_review_invoked: Optional[str] = None,
     is_fork: bool = False,
     classify_review_expected: str = "",
     audit_source_attempt: Optional[int] = None,
@@ -365,9 +366,16 @@ def evaluate(
         problems.append("primary job was cancelled before completion — fail-closed, synthetic audit generated")
         primary_classification, primary_reason = "review_unavailable", "primary_cancelled"
     elif audit is None:
-        synthetic = build_synthetic_audit(identity=identity, status=SYNTHETIC_STATUS_ARTIFACT_MISSING, reason=audit_error or "primary audit artifact was not found")
-        problems.append(f"primary audit artifact missing ({audit_error or 'not found'}) — fail-closed")
-        primary_classification, primary_reason = "integration_error", "audit_missing"
+        if primary_result == "failure" and primary_review_invoked in ("false", ""):
+            reason = "primary job failed before the review step started; check the primary job setup logs"
+            problem = reason
+            primary_classification, primary_reason = "review_unavailable", "primary_unavailable"
+        else:
+            reason = audit_error or "primary audit artifact was not found"
+            problem = f"primary audit artifact missing ({audit_error or 'not found'})"
+            primary_classification, primary_reason = "integration_error", "audit_missing"
+        synthetic = build_synthetic_audit(identity=identity, status=SYNTHETIC_STATUS_ARTIFACT_MISSING, reason=reason)
+        problems.append(f"{problem} — fail-closed")
     else:
         errors = validate_audit_identity(audit, identity)
         if errors:
