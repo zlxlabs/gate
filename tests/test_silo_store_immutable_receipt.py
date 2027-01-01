@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import hmac
 from io import BytesIO
+from unittest.mock import Mock
 
 import pytest
 
@@ -45,6 +46,37 @@ def test_receipt_name_forces_conditional_write_without_flag(tmp_path, monkeypatc
     assert "immutable artifact conflict" in capsys.readouterr().err
     assert client.calls == [{"IfNoneMatch": "*"}, {"IfNoneMatch": "*"}]
     assert client.objects[key] == original
+
+
+@pytest.mark.parametrize("command", ["put", "put-dir"])
+def test_archive_receipt_without_flag_is_still_conditional(tmp_path, monkeypatch, capsys, command):
+    client = MemoryS3()
+    put = Mock(wraps=client.put_object)
+    monkeypatch.setattr(client, "put_object", put)
+    monkeypatch.setattr(silo, "connect", lambda: client)
+    monkeypatch.setattr(silo, "bucket_name", lambda: "bucket")
+    name = f"gate-disposition-receipt-v3-{'a' * 64}-{'b' * 12}-{'c' * 12}"
+    path = tmp_path / name
+    payload = b'{"reason":"original"}'
+    path.write_bytes(payload)
+    source = ["--file", str(path)] if command == "put" else ["--dir", str(tmp_path)]
+    args = [command, "--tier", "archive", "--repo-id", "123", "--name", name, *source]
+    if command == "put":
+        with pytest.raises(SystemExit) as rejected:
+            silo.main([*args, "--object-name", "receipt.json"])
+        assert rejected.value.code == silo.EXIT_ERROR
+        put.assert_not_called()
+    assert silo.main(args) == silo.EXIT_OK
+    key = f"archive/123/{name}/{name}"
+    put.assert_called_once_with(Bucket="bucket", Key=key, Body=payload, IfNoneMatch="*")
+    changed = b'{"reason":"conflict"}'
+    path.write_bytes(changed)
+    with pytest.raises(SystemExit) as conflict:
+        silo.main(args)
+    assert conflict.value.code == silo.EXIT_ERROR
+    assert f"immutable artifact conflict: {key}" in capsys.readouterr().err
+    put.assert_called_with(Bucket="bucket", Key=key, Body=changed, IfNoneMatch="*")
+    assert client.objects == {key: payload}
 
 
 @pytest.mark.parametrize("payload", [b'not json', b'[]', b'null', b'\xff'])

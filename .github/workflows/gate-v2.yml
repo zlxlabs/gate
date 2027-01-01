@@ -3710,8 +3710,11 @@ jobs:
           SILO_STORE: ${{ github.workspace }}/_gate-silo-src/scripts/silo_store.py
         run: |
           set -euo pipefail
-          trap 'status=$?; if [ "$status" -ne 0 ]; then echo "::warning::GATE-ARCHIVE-DEFERRED kind=reply-arbiter-enforce-record key=d30/$REPOSITORY_ID/$ARTIFACT_NAME/reply-arbiter-enforce-record.json reason=upload_failed"; fi' EXIT
+          upload_key="d30/$REPOSITORY_ID/$ARTIFACT_NAME/reply-arbiter-enforce-record.json"
+          trap 'status=$?; if [ "$status" -ne 0 ]; then echo "::warning::GATE-ARCHIVE-DEFERRED kind=reply-arbiter-enforce-record key=$upload_key reason=upload_failed"; fi' EXIT
           "$SILO_EXEC" put --tier d30 --repo-id "$REPOSITORY_ID" --name "$ARTIFACT_NAME" --file "$RECORD_PATH"
+          upload_key="archive/$REPOSITORY_ID/$ARTIFACT_NAME/reply-arbiter-enforce-record.json"
+          "$SILO_EXEC" put --tier archive --repo-id "$REPOSITORY_ID" --name "$ARTIFACT_NAME" --file "$RECORD_PATH"
 
       - name: Fail reply arbiter enforce when record upload failed
         # 影子观测本身丢失（记录没落盘）必须可见：显式把 job 打红。

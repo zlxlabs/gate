@@ -573,7 +573,7 @@ def test_disposition_upload_step_publishes_through_the_atomic_conditional_write(
     assert "--tier d30" in upload["run"]
     # The flag belongs to the put-dir invocation itself, not to some other token.
     invocation = upload["run"][upload["run"].index('"$SILO_EXEC" put-dir'):]
-    assert invocation.count("--immutable-receipt") == 1
+    assert invocation.count("--immutable-receipt") == 2
     # It is the only Silo write in this job: every other Silo call is a read.
     writes = [
         step for step in control["steps"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -92,6 +93,7 @@ def test_archive_key_allows_only_per_run_review_evidence_pairs():
         (f"primary-review-diagnostics-v2-{repo_id}-{head_sha}-{run_id}-1", "manifest.json"),
         (f"primary-review-raw-evidence-v1-{repo_id}-{head_sha}-{run_id}-1", "invocation.json"),
         ("advisory-event-claude-glm-5-3-32446501755-1", "nested/advisory-event.json"),
+        (f"reply-arbiter-enforce-v1-{repo_id}-42-{head_sha}-{run_id}-1", "reply-arbiter-enforce-record.json"),
     )
     for artifact_name, relative_path in allowed:
         assert store.build_key("archive", repo_id, artifact_name, relative_path) == (
@@ -107,6 +109,9 @@ def test_archive_key_allows_only_per_run_review_evidence_pairs():
         (f"gate-convergence-receipt-v1-{repo_id}-{head_sha}-{run_id}-1", "convergence-receipt.json"),
         (f"gate-status-panel-delivery-v1-{repo_id}-{head_sha}-{run_id}-1", "gate-status-panel-delivery.json"),
         ("advisory-event-__none__-32446501755-1", "advisory/event.json"),
+        (allowed[-1][0], "nested/reply-arbiter-enforce-record.json"),
+        (f"reply-arbiter-enforce-v1-999-42-{head_sha}-{run_id}-1", "reply-arbiter-enforce-record.json"),
+        ("gate-disposition-receipt-v3-example", "gate-disposition-receipt-v3-example"),
     )
     for artifact_name, relative_path in rejected:
         with pytest.raises(SystemExit) as caught:
@@ -145,6 +150,29 @@ def test_archive_tier_rejects_unknown_directory_and_multi_file_writes(tmp_path, 
     assert direct_directory_file.value.code == store.EXIT_ERROR
     assert "does not accept files from directory artifacts" in capsys.readouterr().err
     assert fake.puts == []
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_archive_reply_record_verifies_exact_s3_payload(tmp_path, monkeypatch, capsys, corrupt):
+    name = f"reply-arbiter-enforce-v1-123-42-{'a' * 40}-7-1"
+    record = tmp_path / "reply-arbiter-enforce-record.json"
+    record.write_bytes(b'{"schema":"reply-arbiter-enforce/v1"}')
+    key = f"archive/123/{name}/{record.name}"
+    fake = FakeS3(get_transform=lambda _, body: b"X" + body[1:] if corrupt else body)
+    put, get = Mock(wraps=fake.put_object), Mock(wraps=fake.get_object)
+    monkeypatch.setattr(fake, "put_object", put)
+    monkeypatch.setattr(fake, "get_object", get)
+    _use(monkeypatch, fake)
+    args = ["put", "--tier", "archive", "--repo-id", "123", "--name", name, "--file", str(record)]
+    if corrupt:
+        with pytest.raises(SystemExit) as failed:
+            store.main(args)
+        assert failed.value.code == store.EXIT_ERROR
+        assert f"readback hash mismatch for {key}" in capsys.readouterr().err
+    else:
+        assert store.main(args) == store.EXIT_OK
+    put.assert_called_once_with(Bucket="ci-artifacts", Key=key, Body=record.read_bytes())
+    get.assert_called_once_with(Bucket="ci-artifacts", Key=key)
 
 
 def test_archive_directory_rejects_manifest_collision_and_existing_destination_before_put(
@@ -620,6 +648,8 @@ class _FakeS3Handler(BaseHTTPRequestHandler):
                     "</ListBucketResult>").encode()
             self.server.list_bodies.append(body)
             self._send(200, body)
+        elif self.command == "GET" and key == getattr(self.server, "denied_get_key", None):
+            self._send(403, b"<Error><Code>AccessDenied</Code></Error>")
         elif self.command == "GET" and key == "d1/7/n/boom.json":
             self._send(500, b"<Error><Code>InternalError</Code><Message>boom</Message></Error>")
         elif self.command == "GET" and unquote(key) in self.server.objects:
@@ -1969,14 +1999,115 @@ def test_immutable_receipt_semantic_conflict_and_corrupt_existing_fail_without_o
         assert server.objects[key] == original
 
 
-@pytest.mark.parametrize("tier", ["d1", "d3", "d14", "archive"])
-def test_immutable_receipt_flag_rejected_outside_d30(tmp_path, tier):
+@pytest.mark.parametrize("tier", ["d1", "d3", "d14"])
+def test_immutable_receipt_flag_rejected_outside_d30_and_archive(tmp_path, tier):
     with _conditional_s3() as server:
         receipt = _issue_receipt(tmp_path / "first")
         result = _publish(server, receipt.parent, receipt.name, tier=tier)
         assert result.returncode == store.EXIT_ERROR
         assert "--immutable-receipt only publishes" in result.stderr
         assert server.requests == []
+
+
+@pytest.mark.parametrize("case", ["malformed_name", "wrong_file", "extra_file", "flag_on_other_namespace"])
+def test_archive_receipt_rejects_noncanonical_inputs_before_s3(tmp_path, case):
+    receipt = _issue_receipt(tmp_path / "first")
+    name = receipt.name
+    immutable = True
+    if case == "malformed_name":
+        name += "-extra"
+        receipt.rename(receipt.with_name(name))
+        immutable = False
+    elif case == "wrong_file":
+        receipt.rename(receipt.with_name("receipt.json"))
+    elif case == "extra_file":
+        (receipt.parent / store.ARCHIVE_MANIFEST_FILENAME).write_bytes(b"{}")
+    else:
+        name = "advisory-event-ocr-7-1"
+    with _conditional_s3() as server:
+        result = _publish(server, receipt.parent, name, tier="archive", immutable=immutable)
+        assert result.returncode == store.EXIT_ERROR
+        assert "archive" in result.stderr
+        assert server.requests == []
+
+
+@pytest.mark.parametrize("scenario", ["fresh", "repair_archive", "read_denied"])
+def test_disposition_workflow_runs_two_conditional_writes_and_preserves_receipts(tmp_path, scenario):
+    workflow = yaml.safe_load((_REPO_ROOT / ".github/workflows/gate-v2-disposition.yml").read_text())
+    upload = next(step for step in workflow["jobs"]["control"]["steps"]
+                  if step.get("name") == "Upload immutable disposition artifact")
+    run = upload["run"].replace("${{ github.repository_id }}", _RECEIPT_REPO_ID)
+    argv_log = tmp_path / "argv.jsonl"
+    silo_exec = tmp_path / "silo-exec"
+    silo_exec.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        f"with open({str(argv_log)!r}, 'a') as log:\n"
+        "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"os.execv(sys.executable, [sys.executable, {str(_STORE_PY)!r}, *sys.argv[1:]])\n"
+    )
+    silo_exec.chmod(0o755)
+    original = _issue_receipt(tmp_path / "first")
+    auth_only = _issue_receipt(tmp_path / "second", approver="another-owner", approved_at="2026-09-25T10:00:00Z")
+    conflict = _issue_receipt(tmp_path / "third", reason="different evidence")
+    name = original.name
+    assert name == auth_only.name == conflict.name
+    canonical_bytes = original.read_bytes()
+    assert canonical_bytes != auth_only.read_bytes()
+    d30_key, archive_key = (f"{tier}/{_RECEIPT_REPO_ID}/{name}/{name}" for tier in ("d30", "archive"))
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    with _conditional_s3() as server:
+        if scenario == "repair_archive":
+            assert _publish(server, original.parent, name).returncode == 0
+            assert server.objects == {d30_key: canonical_bytes}
+            attempts = [(auth_only, 0, "PUT GET GET", "PUT", "")]
+        elif scenario == "read_denied":
+            server.denied_get_key = d30_key
+            attempts = [(original, 1, "PUT GET", "", "Silo get failed (AccessDenied)")]
+        else:
+            attempts = [
+                (original, 0, "PUT GET", "PUT", ""),
+                (auth_only, 0, "PUT GET GET", "PUT GET", ""),
+                (conflict, 1, "PUT GET", "", "immutable artifact conflict"),
+            ]
+        for receipt, expected_rc, d30_requests, archive_requests, error in attempts:
+            argv_log.write_text("")
+            server.requests.clear()
+            result = subprocess.run(["bash", "-c", run], capture_output=True, text=True, timeout=30, env={
+                **os.environ, "SILO_EXEC": str(silo_exec), "OUTPUT_DIR": str(receipt.parent),
+                "ARTIFACT_NAME": name, "SILO_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
+                "SILO_BUCKET": "ci-artifacts", "AWS_ACCESS_KEY_ID": _ACCESS, "AWS_SECRET_ACCESS_KEY": _SECRET,
+                "RUNNER_TEMP": str(runner_temp),
+            })
+            assert result.returncode == expected_rc, result.stderr
+            if error:
+                assert error in result.stderr
+            expected_objects = {d30_key: canonical_bytes}
+            if scenario != "read_denied":
+                expected_objects[archive_key] = canonical_bytes
+            assert server.objects == expected_objects
+
+            argv = [json.loads(line) for line in argv_log.read_text().splitlines()]
+            expected_argv = [
+                ["put-dir", "--tier", "d30", "--repo-id", _RECEIPT_REPO_ID, "--name", name,
+                 "--dir", str(receipt.parent), "--immutable-receipt"]
+            ]
+            if archive_requests or scenario == "read_denied":
+                canonical_dir = Path(argv[1][-1]).parent
+                assert canonical_dir.parent == runner_temp
+                expected_argv.append(["get", "--key", d30_key, "--dest", str(canonical_dir / name)])
+                if archive_requests:
+                    expected_argv.append([
+                        "put-dir", "--tier", "archive", "--repo-id", _RECEIPT_REPO_ID, "--name", name,
+                        "--dir", str(canonical_dir), "--immutable-receipt",
+                    ])
+            assert argv == expected_argv
+            assert not list(runner_temp.iterdir())
+            assert [(r["method"], r["path"], r["if_none_match"]) for r in server.requests] == [
+                (method, f"/ci-artifacts/{key}", "*" if method == "PUT" else "")
+                for key, methods in [(d30_key, d30_requests), (archive_key, archive_requests)]
+                for method in methods.split()
+            ]
 
 
 def test_immutable_receipt_other_s3_errors_still_fail_loud(tmp_path):
