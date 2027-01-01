@@ -91,9 +91,13 @@ def verify_readback(staged: Path, readback: Path) -> None:
                 # Tar iteration stops at the end marker. Check the padding and read
                 # through the gzip trailer so truncation/CRC failures cannot pass.
                 compressed.seek(archive.offset)
-                padding = compressed.read(tarfile.RECORDSIZE + 1)
-                if (not 1024 <= len(padding) <= tarfile.RECORDSIZE
-                        or len(padding) % tarfile.BLOCKSIZE or any(padding)):
+                end_marker_size = 2 * tarfile.BLOCKSIZE
+                max_padding = end_marker_size + tarfile.RECORDSIZE - tarfile.BLOCKSIZE
+                padding = compressed.read(max_padding + 1)
+                if (
+                    not end_marker_size <= len(padding) <= max_padding
+                    or len(padding) % tarfile.BLOCKSIZE or any(padding)
+                ):
                     raise ValueError("invalid tar end padding")
     if pending:
         raise ValueError(f"archive is missing {len(pending)} staged file(s)")

@@ -54,6 +54,17 @@ def test_pack_is_sorted_and_identical_after_metadata_changes(tmp_path):
     assert verified.returncode == 0, verified.stderr
 
 
+def test_archive_end_marker_can_cross_a_tar_record_boundary(tmp_path):
+    src, dest = tmp_path / "scrubbed", tmp_path / "readback"
+    src.mkdir()
+    # Header plus 18 data blocks leave only one block in the first tar record.
+    (src / "file.txt").write_bytes(b"x" * (18 * tarfile.BLOCKSIZE))
+    packed = cli("pack", "--src", src, "--dest", dest)
+    assert packed.returncode == 0, packed.stderr
+    verified = cli("verify-readback", "--staged", src, "--readback", dest)
+    assert verified.returncode == 0, verified.stderr
+
+
 @pytest.mark.parametrize("fault", [None, "missing gzip", "truncated gzip", "extra object", "missing sidecar"])
 def test_readback_object_inventory_and_gzip_trailer(tmp_path, fault):
     src = tmp_path / "scrubbed"
