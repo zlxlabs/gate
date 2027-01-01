@@ -238,6 +238,7 @@ def source_host(tmp_path):
     shutil.copy(REPO_ROOT / "scripts/gate_source.py", gate_work / "scripts/gate_source.py")
     shutil.copy(REPO_ROOT / "scripts/gate_bounded_retry.py", gate_work / "scripts/gate_bounded_retry.py")
     shutil.copy(REPO_ROOT / "scripts/scrub_outbound.py", gate_work / "scripts/scrub_outbound.py")
+    shutil.copy(REPO_ROOT / "scripts/pack_raw_evidence.py", gate_work / "scripts/pack_raw_evidence.py")
     (gate_work / "scripts/unrelated.py").write_text("# not fetched\n")
     # The disposition sparse list names five more files; checkout_from_environment
     # fails the step when a declared sparse path is absent after checkout, so the
@@ -519,6 +520,8 @@ def test_aggregator_loads_argv_contract_from_real_sparse_checkout(source_host):
         cwd=workspace, env=env, capture_output=True, text=True, timeout=30,
     )
     assert aggregate_probe.returncode == 0, aggregate_probe.stderr
+    packed_script = sparse_root / "scripts/pack_raw_evidence.py"
+    assert packed_script.read_bytes() == (REPO_ROOT / "scripts/pack_raw_evidence.py").read_bytes()
     assert _network_argv(source_host) == []
 
 

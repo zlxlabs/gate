@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import tarfile
 from pathlib import Path
 
 import yaml
@@ -45,12 +46,12 @@ def _run_script():
 
 
 def _install_silo_src(cwd: Path, *, broken: bool = False):
-    target = cwd / "_gate-silo-src" / "scripts" / "scrub_outbound.py"
-    target.parent.mkdir(parents=True, exist_ok=True)
+    scripts = cwd / "_gate-silo-src" / "scripts"
+    scripts.mkdir(parents=True)
+    for name in ("scrub_outbound.py", "pack_raw_evidence.py"):
+        (scripts / name).write_bytes((REPO_ROOT / "scripts" / name).read_bytes())
     if broken:
-        target.write_bytes(b"this is not valid python !!!\n", )
-    else:
-        target.write_bytes((REPO_ROOT / "scripts" / "scrub_outbound.py").read_bytes())
+        (scripts / "scrub_outbound.py").write_bytes(b"this is not valid python !!!\n")
 
 
 def _install_fake_silo_exec(cwd: Path):
@@ -130,10 +131,9 @@ def _run_archive(tmp_path: Path, files: dict[str, bytes], *, broken_scrub: bool 
     )
     uploaded = {}
     if dest.exists():
-        uploaded = {
-            p.relative_to(dest).as_posix(): p.read_bytes()
-            for p in dest.rglob("*") if p.is_file()
-        }
+        assert {p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()} == {"raw-evidence.tar.gz"}
+        with tarfile.open(dest / "raw-evidence.tar.gz", "r:gz") as archive:
+            uploaded = {member.name: archive.extractfile(member).read() for member in archive}
     called = args_log.exists() and args_log.read_text(encoding="utf-8").strip() != ""
     after = {
         p.relative_to(evidence_dir).as_posix(): p.read_bytes()
@@ -218,8 +218,9 @@ def test_sol_scratch_clones_are_not_staged(tmp_path):
     assert not evidence_dir_after_success(tmp_path), "verified archive removes the host copy"
     args = args_log.read_text(encoding="utf-8").splitlines()
     staged = Path(args[args.index("--dir") + 1])
-    assert staged.parent == tmp_path and staged.name.startswith("primary-raw-evidence.")
-    assert not staged.exists(), "the shell must clean up the staging directory"
+    assert staged.name == "packed" and staged.parent.parent == tmp_path
+    assert staged.parent.name.startswith("primary-raw-evidence.")
+    assert not staged.parent.exists(), "the shell must clean up the staging directory"
     for relative in clone_paths:
         assert original[f"{relative}/.git/index"].startswith(b"DIRC")
         assert original[f"{relative}/checkout.txt"] == b"temporary working tree\n"

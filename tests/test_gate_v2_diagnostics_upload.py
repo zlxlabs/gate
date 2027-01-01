@@ -5,8 +5,10 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -68,7 +70,15 @@ def _run_manifest(program, diagnostics_dir, attempt):
     return json.loads((diagnostics_dir / "manifest.json").read_text(encoding="utf-8"))
 
 
-@pytest.mark.parametrize("mode", ["success", "metadata-only", "token", "put-failure", "occupied", "local-collision"])
+# Consumer contract: gate-hub/patrol/review_effectiveness_sources.py strips archive/ before matching.
+RAW_KEY = re.compile(
+    r"(?P<repo_id>\d+)/primary-review-raw-evidence-v1-(?P<key_repo_id>\d+)-"
+    r"(?P<head>[0-9a-f]{40})-(?P<run>\d+)-(?P<attempt>\d+)/[^/]+/"
+    r"attempts/attempt-(?P<reviewer>[A-Za-z0-9._-]+)/final-result\.json$"
+)
+
+
+@pytest.mark.parametrize("mode", ["success", "metadata-only", "token", "tampered", "put-failure", "occupied", "local-collision"])
 def test_primary_raw_evidence_archive_preserves_one_invocation_and_source(tmp_path, mode):
     repo_id, head, run_id, attempt = "1326603956", "a" * 40, "32446501755", "1"
     artifact_name = f"primary-review-raw-evidence-v1-{repo_id}-{head}-{run_id}-{attempt}"
@@ -139,6 +149,16 @@ def test_primary_raw_evidence_archive_preserves_one_invocation_and_source(tmp_pa
         else:
             raw_payload = b"producer bytes\n"
         (output_dir / "provider-raw.bin").write_bytes(raw_payload)
+    sidecars = {}
+    if mode in {"success", "tampered"}:
+        for i in range(32):
+            (output_dir / f"trace-{i:02}.txt").write_text(f"sample {i}\n", encoding="utf-8")
+        for reviewer in ("codex", "sol-4.6_test"):
+            path = f"review-primary-{reviewer}/attempts/attempt-{reviewer}/final-result.json"
+            sidecars[path] = json.dumps({"reviewer": reviewer}).encode()
+            target = evidence_root / path
+            target.parent.mkdir(parents=True)
+            target.write_bytes(sidecars[path])
     original_files = {
         path.relative_to(evidence_root).as_posix(): path.read_bytes()
         for path in evidence_root.rglob("*") if path.is_file()
@@ -161,7 +181,11 @@ class Client:
   state["objects"][Key] = base64.b64encode(Body).decode()
  def get_object(self, Bucket, Key):
   state["calls"].append(["GET", Key])
-  return {"Body": io.BytesIO(base64.b64decode(state["objects"][Key]))}
+  payload = base64.b64decode(state["objects"][Key])
+  if os.environ["FAKE_SILO_MODE"] == "tampered" and Key.endswith("/attempt-codex/final-result.json"):
+   if sum(method == "LIST" for method, _ in state["calls"]) == 2:
+    payload = b"X" + payload[1:]
+  return {"Body": io.BytesIO(payload)}
 store.connect = Client
 try: rc = store.main()
 except SystemExit as err: rc = int(err.code or 0)
@@ -170,7 +194,8 @@ sys.exit(rc)
 ''', encoding="utf-8")
     source_checkout = tmp_path / "_gate-silo-src" / "scripts"
     source_checkout.mkdir(parents=True)
-    (source_checkout / "scrub_outbound.py").write_bytes((REPO_ROOT / "scripts/scrub_outbound.py").read_bytes())
+    for name in ("scrub_outbound.py", "pack_raw_evidence.py"):
+        (source_checkout / name).write_bytes((REPO_ROOT / "scripts" / name).read_bytes())
     prefix = f"archive/{repo_id}/{artifact_name}/"
     initial_objects = {}
     if mode == "occupied":
@@ -194,6 +219,7 @@ sys.exit(rc)
         "SILO_STORE": str(wrapper),
         "REPO_ROOT": str(REPO_ROOT),
         "FAKE_SILO_STATE": str(state),
+        "FAKE_SILO_MODE": mode,
         "FAKE_SILO_FAIL_PUT": "1" if mode == "put-failure" else "0",
         "AWS_ACCESS_KEY_ID": "test",
     })
@@ -215,7 +241,7 @@ sys.exit(rc)
     puts = {key for method, key in saved["calls"] if method == "PUT"}
     gets = {key for method, key in saved["calls"] if method == "GET"}
     objects = {key: base64.b64decode(value) for key, value in saved["objects"].items()}
-    if mode in {"success", "metadata-only", "token"}:
+    if mode in {"success", "metadata-only", "token", "tampered"}:
         import importlib.util as _ilu
         _spec = _ilu.spec_from_file_location("_diag_scrub", REPO_ROOT / "scripts" / "scrub_outbound.py")
         _mod = _ilu.module_from_spec(_spec)
@@ -224,15 +250,26 @@ sys.exit(rc)
             relative: _mod.scrub_outbound_text(payload.decode("utf-8"), runtime_values={})[0].encode("utf-8")
             for relative, payload in original_files.items()
         }
-        expected_paths = set(original_files)
-        expected_keys = {prefix + relative for relative in expected_paths} | {prefix + "archive-manifest-v1.json"}
+        archive_bytes = objects[prefix + "raw-evidence.tar.gz"]
+        expected_objects = {"raw-evidence.tar.gz": archive_bytes, **sidecars}
+        expected_keys = {prefix + relative for relative in expected_objects} | {prefix + "archive-manifest-v1.json"}
         assert set(objects) == expected_keys
         assert puts == gets == expected_keys
-        assert all(objects[prefix + relative] == payload for relative, payload in expected_uploads.items())
+        assert all(objects[prefix + relative] == payload for relative, payload in sidecars.items())
+        patrol_keys = {key for key in objects if RAW_KEY.fullmatch(key.removeprefix("archive/"))}
+        assert patrol_keys == {prefix + relative for relative in sidecars}
+        if mode in {"success", "tampered"}:
+            assert len(original_files) > 30 and len(objects) == 4 and len(patrol_keys) == 2
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
+            archived = {member.name: archive.extractfile(member).read() for member in archive}
+        assert archived == expected_uploads
+        if mode == "tampered":
+            assert "::error::REVIEW-EVIDENCE-SELF-CLEAN-MISMATCH" in result.stderr
+            assert "sidecar bytes differ" in result.stderr
         if mode == "token":
             assert "raw-evidence-scrubbed categories=TOKEN" in result.stdout
-            assert b"[REDACTED:TOKEN]" in objects[prefix + "review-primary-fixture/provider-raw.bin"]
-            assert b"synthetic-owner-token" not in objects[prefix + "review-primary-fixture/provider-raw.bin"]
+            assert b"[REDACTED:TOKEN]" in archived["review-primary-fixture/provider-raw.bin"]
+            assert b"synthetic-owner-token" not in archived["review-primary-fixture/provider-raw.bin"]
         else:
             assert "raw-evidence-scrubbed categories=none" in result.stdout
         manifest = json.loads(objects[prefix + "archive-manifest-v1.json"])
@@ -242,7 +279,7 @@ sys.exit(rc)
             "artifact_name": artifact_name,
             "files": [
                 {"path": relative, "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
-                for relative, payload in sorted(expected_uploads.items())
+                for relative, payload in sorted(expected_objects.items())
             ],
         }
         assert not any("sentinel.bin" in key for key in objects)

@@ -1875,6 +1875,7 @@ jobs:
             scripts/silo_exec.sh
             scripts/archive_failure_reason.py
             scripts/scrub_outbound.py
+            scripts/pack_raw_evidence.py
             .github/actions/gate-aggregator/aggregate.py
             .github/actions/gate-aggregator/convergence.py
             .github/actions/gate-aggregator/gate_action.py
@@ -2201,6 +2202,7 @@ jobs:
             scripts/silo_exec.sh
             scripts/archive_failure_reason.py
             scripts/scrub_outbound.py
+            scripts/pack_raw_evidence.py
           GATE_GITHUB_TOKEN: ${{ github.token }}
           EARLY_CHECKOUT_OUTCOME: ${{ steps.primary-silo-source.outcome }}
         run: |
@@ -2317,11 +2319,13 @@ jobs:
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-raw-evidence key=archive/${{ github.repository_id }}/$ARTIFACT_NAME/ reason=source_dir_missing"
             exit 1
           fi
-          if ! scrubbed_dir=$(mktemp -d -p "${RUNNER_TEMP:?RUNNER_TEMP is required}" primary-raw-evidence.XXXXXX); then
+          if ! scratch_dir=$(mktemp -d -p "${RUNNER_TEMP:?RUNNER_TEMP is required}" primary-raw-evidence.XXXXXX); then
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-raw-evidence key=archive/${{ github.repository_id }}/$ARTIFACT_NAME/ reason=scrub_failed"
             exit 1
           fi
-          chmod 700 "$scrubbed_dir"
+          trap 'rm -rf -- "$scratch_dir"' EXIT
+          scrubbed_dir="$scratch_dir/scrubbed"
+          mkdir "$scrubbed_dir"
           if python3 - "$evidence_dir" "$scrubbed_dir" "${RUNNER_TEMP}/_gate-silo-src/scripts/scrub_outbound.py" <<'PY'
           import importlib.util
           import re
@@ -2393,7 +2397,6 @@ jobs:
             : scrub ok
           else
             rc=$?
-            rm -rf "$scrubbed_dir"
             case "$rc" in
               11) reason=non_utf8_file ;;
               *) reason=scrub_failed ;;
@@ -2404,64 +2407,37 @@ jobs:
           if [ -z "${AWS_ACCESS_KEY_ID:-}" ]; then
             echo "SILO_ACCESS_KEY 未传入 — 记账降级为补传登记" >&2
             echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-raw-evidence key=archive/${{ github.repository_id }}/$ARTIFACT_NAME/ reason=missing_credentials"
-            rm -rf "$scrubbed_dir"
+            exit 1
+          fi
+          archive_prefix="archive/${{ github.repository_id }}/$ARTIFACT_NAME/"
+          packer="${RUNNER_TEMP}/_gate-silo-src/scripts/pack_raw_evidence.py"
+          packed_dir="$scratch_dir/packed"
+          if ! python3 "$packer" pack --src "$scrubbed_dir" --dest "$packed_dir"; then
+            echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-raw-evidence key=$archive_prefix reason=pack_failed"
             exit 1
           fi
           if ! out="$("$SILO_EXEC" put-dir \
             --tier archive \
             --repo-id "${{ github.repository_id }}" \
             --name "$ARTIFACT_NAME" \
-            --dir "$scrubbed_dir" 2>&1)"; then
+            --dir "$packed_dir" 2>&1)"; then
             reason=$(printf '%s' "$out" | python3 "${SILO_STORE%/*}/archive_failure_reason.py" || true)
-            echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-raw-evidence key=archive/${{ github.repository_id }}/$ARTIFACT_NAME/ reason=${reason:-unclassified}"
+            echo "::warning::GATE-ARCHIVE-DEFERRED kind=primary-raw-evidence key=$archive_prefix reason=${reason:-unclassified}"
             printf '%s\n' "$out" >&2
-            rm -rf "$scrubbed_dir"
             exit 1
           fi
-          # 生产者自清（gate-hub#2780）：只在回读逐文件一致后删本次独占目录。
-          # put-dir 会多写一个清单对象，本地没有，比对时排除。
-          archive_prefix="archive/${{ github.repository_id }}/$ARTIFACT_NAME/"
-          readback_dir=$(mktemp -d -p "${RUNNER_TEMP:?RUNNER_TEMP is required}" primary-raw-evidence-readback.XXXXXX)
-          chmod 700 "$readback_dir"
+          # Delete the host copy only after verifying the archive and its patrol sidecars.
+          readback_dir="$scratch_dir/readback"
+          mkdir "$readback_dir"
           if ! "$SILO_EXEC" get --prefix "$archive_prefix" --dest "$readback_dir" >&2; then
             echo "::error::REVIEW-EVIDENCE-SELF-CLEAN-READBACK-FAILED prefix=$archive_prefix" >&2
-            rm -rf "$readback_dir" "$scrubbed_dir"
             exit 1
           fi
-          # pipefail 下 `if ! cmd <<EOF` 会把成功也判进失败分支（bash 5.2 实测），
-          # 所以先记下退出码，再按退出码分支。
-          compare_rc=0
-          python3 - "$scrubbed_dir" "$readback_dir" <<'PY' || compare_rc=$?
-          import sys
-          from pathlib import Path
-
-          staged = Path(sys.argv[1])
-          readback = Path(sys.argv[2])
-          manifest = "archive-manifest-v1.json"
-
-          def files_under(root):
-              found = {}
-              for path in root.rglob("*"):
-                  if not path.is_file() or path.is_symlink():
-                      continue
-                  found[path.relative_to(root).as_posix()] = path.stat().st_size
-              return found
-
-          uploaded = files_under(staged)
-          archived = files_under(readback)
-          archived.pop(manifest, None)
-          if set(uploaded) != set(archived) or any(
-              uploaded[name] != archived[name] for name in uploaded
-          ):
-              raise SystemExit(1)
-          PY
-          if [ "$compare_rc" -eq 0 ]; then
-            rm -rf "$readback_dir" "$scrubbed_dir" "$evidence_dir"
-          else
+          if ! python3 "$packer" verify-readback --staged "$scrubbed_dir" --readback "$readback_dir"; then
             echo "::error::REVIEW-EVIDENCE-SELF-CLEAN-MISMATCH prefix=$archive_prefix" >&2
-            rm -rf "$readback_dir" "$scrubbed_dir"
             exit 1
           fi
+          rm -rf -- "$evidence_dir"
 
       - name: Diagnose silo network after job failure
         if: failure()
