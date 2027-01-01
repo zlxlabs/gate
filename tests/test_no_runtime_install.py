@@ -99,6 +99,7 @@ ENTRY_FILES = {
     "scripts/gate_bounded_retry.py": "各槽 workflow checkout",
     # 被多个入口导入的发布脱敏。
     "scripts/scrub_outbound.py": "被入口导入的脱敏库",
+    "scripts/pack_raw_evidence.py": "primary slot: raw evidence packing and readback verification (stdlib only; no runtime installs)",
     "scripts/reply_arbiter_enforce.py": "reply_arbiter_enforce 实权放行作业 preflight/记录入口（review 槽，仅标准库+scrub_outbound）",
     ".github/actions/gate-aggregator/arbiter_release.py": "gate 槽裁决放行消费校验（仅标准库，由 aggregate.py 加载）",
     ".github/actions/review-ledger/arbiter_release_ledger.py": "ledger 槽 arbiter_release 校验（仅标准库，由 build_ledger.py 加载）",

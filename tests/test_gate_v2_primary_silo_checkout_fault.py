@@ -90,7 +90,7 @@ def test_silo_setup_failure_preserves_verdict_and_reports_deferred_archives(tmp_
     else:
         assert (silo.parent / "checkout-started").exists()
         silo.mkdir()
-        for name in ("scrub_outbound.py", "archive_failure_reason.py"):
+        for name in ("scrub_outbound.py", "archive_failure_reason.py", "pack_raw_evidence.py"):
             shutil.copyfile(ROOT / "scripts" / name, silo / name)
         (silo / "silo_store.py").write_text("# fixture\n", encoding="utf-8")
         silo_exec = silo / "silo_exec.sh"
@@ -199,7 +199,8 @@ def test_silo_recovery_restores_transient_checkout_failure(tmp_path):
     runner_temp.mkdir()
     silo_dir = runner_temp / "_gate-silo-src" / "scripts"
     calls_log = runner_temp / "calls.jsonl"
-    names = ("silo_store.py", "silo_exec.sh", "archive_failure_reason.py", "scrub_outbound.py")
+    names = ("silo_store.py", "silo_exec.sh", "archive_failure_reason.py", "scrub_outbound.py", "pack_raw_evidence.py")
+    assert "scripts/pack_raw_evidence.py" in recovery["env"]["GATE_CHECKOUT_SPARSE"].splitlines()
 
     stub_retry = (
         "import json, os, sys\nfrom pathlib import Path\n"

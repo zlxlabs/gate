@@ -1,13 +1,7 @@
-"""生产者自清：gate-hub#2780）。
+"""Run the workflow shell against controlled archive readback outcomes.
 
-归档步骤把脱敏目录 put-dir 成功后，必须用现有 SILO_EXEC 回读该前缀，
-与本次上传的脱敏目录逐文件比对（相对路径集合相等、每个对象大小相等），
-全部一致才删除本次独占的 PRIMARY_RAW_EVIDENCE_DIR。任一不一致或回读失败
-都保留本地目录、打可 grep 的错误码并非零退出。
-
-跨进程边界：测试抽取 workflow 里该步骤的真实 run 脚本，用替身 SILO_EXEC
-记录真实 argv，并按场景模拟 put-dir 与回读。断言的是替身记下的 argv
-与本地目录的最终状态，不是脚本源文里有没有某个字符串。
+The Silo double records actual argv. Archive bytes and object counts at the S3
+boundary are covered by test_gate_v2_diagnostics_upload.py.
 """
 
 from __future__ import annotations
@@ -125,9 +119,10 @@ def _run_script() -> str:
 
 
 def _install_scrubber(cwd: Path) -> None:
-    target = cwd / "_gate-silo-src" / "scripts" / "scrub_outbound.py"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes((REPO_ROOT / "scripts" / "scrub_outbound.py").read_bytes())
+    target = cwd / "_gate-silo-src" / "scripts"
+    target.mkdir(parents=True)
+    for name in ("scrub_outbound.py", "pack_raw_evidence.py"):
+        (target / name).write_bytes((REPO_ROOT / "scripts" / name).read_bytes())
 
 
 def _install_fake_silo(cwd: Path) -> tuple[Path, Path]:
@@ -194,8 +189,10 @@ def _assert_upload_then_readback(argv_log: Path, staged_parent: Path) -> None:
     assert upload[upload.index("--repo-id") + 1] == REPO_ID
     assert upload[upload.index("--name") + 1] == ARTIFACT_NAME
     staged = Path(upload[upload.index("--dir") + 1])
-    assert staged.parent == staged_parent
-    assert staged.name.startswith("primary-raw-evidence.")
+    assert staged.name == "packed" and staged.parent.parent == staged_parent
+    assert staged.parent.name.startswith("primary-raw-evidence.")
+    assert Path(readback[readback.index("--dest") + 1]) == staged.parent / "readback"
+    assert not staged.parent.exists(), "staging and readback must be removed even on failure"
     assert readback[readback.index("--prefix") + 1] == PREFIX
     assert "--key" not in readback
 
