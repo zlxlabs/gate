@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import json
 import os
 import subprocess
@@ -200,7 +201,7 @@ def test_plain_rename_preserves_baseline(tmp_path: Path):
 
 
 def test_compat_shim_split_marked_as_likely_move(tmp_path: Path):
-    """WechatChatRoomSummary#174 shape: old 1550-line file shrunk to 8-line shim + 1545-line new file."""
+    """LegacyReportSummary#174 shape: old 1550-line file shrunk to 8-line shim + 1545-line new file."""
     repo = _init_repo(tmp_path / "repo")
     moved_body = _code_lines(1545, "summary_impl")
     old_full = _code_lines(5, "header") + moved_body
@@ -468,6 +469,7 @@ def test_gate_v2_preflight_wires_non_blocking_advisory(tmp_path: Path):
     assert size_idx < advisory_idx
     advisory_step = steps[advisory_idx]
     assert advisory_step["continue-on-error"] is True
+    assert advisory_step["timeout-minutes"] == 2
     assert advisory_step["uses"] == "./_gate-action-src/.github/actions/file-size-advisory"
     assert advisory_step["with"] == {
         "head-sha": "${{ github.event.pull_request.head.sha }}",
@@ -488,6 +490,7 @@ def test_gate_v2_preflight_wires_non_blocking_advisory(tmp_path: Path):
         ("missing", None, "unavailable"),
         ("corrupt", "{not-json", "unavailable"),
         ("wrong_schema", {"schema": "other/v9", "status": "ok"}, "unavailable"),
+        ("lone_surrogate", '{"schema":"file-size-advisory/v1","status":"alert","alerts":[{"path":"bad\\udc80.py"}]}', "unavailable"),
     ]
     for label, advisory_value, expected_status in cases:
         run_dir = tmp_path / label
@@ -560,3 +563,240 @@ def test_gate_v2_preflight_wires_non_blocking_advisory(tmp_path: Path):
     outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
     assert outputs["preflight_result"] == "blocked"
     assert outputs["preflight_reason"] == "size_blocked"
+
+
+def _load_measure_module():
+    spec = importlib.util.spec_from_file_location("measure_file_size_test", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_newline_filename_does_not_desync_batch_protocol(tmp_path: Path):
+    repo = _init_repo(tmp_path / "repo")
+    base = _commit_files(repo, {"init.py": "x = 0\n"}, "base")
+    nl_path = "src/first\nsecond.py"
+    head = _commit_files(
+        repo,
+        {
+            nl_path: _code_lines(1205, "nl_file"),
+            "src/after_newline.py": _code_lines(1210, "after_nl"),
+        },
+        "files including newline path",
+    )
+
+    proc, payload = _run_advisory(repo, base, head, tmp_path)
+    assert proc.returncode == 0
+    assert payload["status"] == "alert"
+    assert payload["alert_count"] == 2
+    by_path = {a["path"]: a for a in payload["alerts"]}
+    assert by_path[nl_path]["new_lines"] == 1205
+    assert by_path["src/after_newline.py"]["new_lines"] == 1210
+
+
+def test_non_utf8_filename_produces_valid_utf8_for_ledger_publish(tmp_path: Path):
+    repo = _init_repo(tmp_path / "repo")
+    base = _commit_files(repo, {"init.py": "x = 0\n"}, "base")
+
+    blob_bytes = _code_lines(1205, "nonutf").encode("ascii")
+    blob_oid = subprocess.check_output(
+        ["git", "hash-object", "-w", "--stdin"],
+        cwd=repo,
+        input=blob_bytes,
+    ).decode("ascii").strip()
+    raw_name = b"src/bad_\x80\xff.py"
+    index_entry = f"100644 blob {blob_oid}\t".encode("ascii") + raw_name + b"\0"
+    subprocess.run(
+        ["git", "update-index", "--add", "-z", "--index-info"],
+        cwd=repo,
+        input=index_entry,
+        check=True,
+    )
+    tree_oid = _git(repo, "write-tree")
+    head = _git(repo, "commit-tree", tree_oid, "-p", base, "-m", "non-utf8 path")
+
+    proc, payload = _run_advisory(repo, base, head, tmp_path)
+    assert proc.returncode == 0
+    assert payload["status"] == "alert"
+    assert payload["alert_count"] == 1
+    reported_path = payload["alerts"][0]["path"]
+    assert "\ufffd" in reported_path
+    # Must round-trip cleanly with ensure_ascii=False + UTF-8 (matching gate-v2.yml).
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert "\ufffd".encode("utf-8") in encoded
+    assert not any(0xD800 <= ord(ch) <= 0xDFFF for ch in reported_path)
+
+    # Also verify Publish preflight result accepts this real producer output.
+    workflow = yaml.safe_load(WORKFLOW_YML.read_text(encoding="utf-8"))
+    result_step = next(s for s in workflow["jobs"]["preflight"]["steps"] if s.get("id") == "result")
+    run_dir = tmp_path / "publish_non_utf8"
+    run_dir.mkdir()
+    (run_dir / "pr-size-preflight.json").write_text(json.dumps({"preflight_result": "success"}), encoding="utf-8")
+    (run_dir / "file-size-advisory.json").write_text((tmp_path / "advisory.json").read_text(encoding="utf-8"), encoding="utf-8")
+    gh_out = run_dir / "gh_output"
+    gh_out.write_text("", encoding="utf-8")
+    pub = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", result_step["run"]],
+        env={
+            **os.environ,
+            "RUNNER_TEMP": str(run_dir),
+            "GITHUB_OUTPUT": str(gh_out),
+            "SECRET_OUTCOME": "success",
+            "SECRET_STATUS": "success",
+            "SIZE_OUTCOME": "success",
+            "SIZE_STATUS": "success",
+            "SECURITY_OUTCOME": "success",
+            "SECURITY_STATUS": "success",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert pub.returncode == 0, pub.stderr
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+    assert outputs["preflight_result"] == "success"
+    ledger = json.loads(base64.b64decode(outputs["preflight_json_b64"]).decode("utf-8"))
+    assert ledger["file_size_advisory"]["status"] == "alert"
+
+
+def test_single_donor_consumed_once_for_duplicate_copies(tmp_path: Path):
+    # Case A: compat-shim shrink keeps both copies as A entries so the consumable
+    # donor pool itself is exercised (first copy consumes budget, second is flagged).
+    repo = _init_repo(tmp_path / "repo_shim")
+    body = _code_lines(1500, "dup_donor")
+    base = _commit_files(repo, {"src/donor.py": body}, "base")
+    head = _commit_files(
+        repo,
+        {
+            "src/donor.py": "# re-export shim\n",
+            "src/copy_a.py": body,
+            "src/copy_b.py": body,
+        },
+        "shrink one and add two identical copies",
+    )
+
+    proc, payload = _run_advisory(repo, base, head, tmp_path)
+    assert proc.returncode == 0
+    assert payload["alert_count"] == 2
+    assert payload["likely_move_count"] == 1
+    assert payload["non_move_alert_count"] == 1
+    by_path = {a["path"]: a for a in payload["alerts"]}
+    assert by_path["src/copy_a.py"]["likely_move"] is True
+    assert by_path["src/copy_a.py"]["moved_from"] == "src/donor.py"
+    assert by_path["src/copy_b.py"]["likely_move"] is False
+    assert by_path["src/copy_b.py"]["moved_from"] is None
+
+    # Case B: deleting one donor and adding two identical copies pairs one via
+    # git -M (no alert) and reports the duplicate as a non-move alert.
+    repo2 = _init_repo(tmp_path / "repo_del")
+    base2 = _commit_files(repo2, {"src/donor.py": body}, "base")
+    (repo2 / "src/donor.py").unlink()
+    head2 = _commit_files(
+        repo2,
+        {"src/copy_a.py": body, "src/copy_b.py": body},
+        "delete one and add two identical copies",
+    )
+    proc2, payload2 = _run_advisory(repo2, base2, head2, tmp_path)
+    assert proc2.returncode == 0
+    assert payload2["alert_count"] == 1
+    assert payload2["likely_move_count"] == 0
+    assert payload2["non_move_alert_count"] == 1
+    assert payload2["alerts"][0]["path"] == "src/copy_b.py"
+    assert payload2["alerts"][0]["likely_move"] is False
+
+
+def test_single_donor_disjoint_one_to_two_split_both_likely_move(tmp_path: Path):
+    repo = _init_repo(tmp_path / "repo")
+    part_a = _code_lines(1250, "part_a_line")
+    part_b = _code_lines(1250, "part_b_line")
+    base = _commit_files(repo, {"src/monolith.py": part_a + part_b}, "base")
+    head = _commit_files(
+        repo,
+        {
+            "src/monolith.py": "# re-export shim\n",
+            "src/part_a.py": part_a,
+            "src/part_b.py": part_b,
+        },
+        "split one monolith into two disjoint modules",
+    )
+
+    proc, payload = _run_advisory(repo, base, head, tmp_path)
+    assert proc.returncode == 0
+    assert payload["alert_count"] == 2
+    assert payload["likely_move_count"] == 2
+    assert payload["non_move_alert_count"] == 0
+    for alert in payload["alerts"]:
+        assert alert["likely_move"] is True
+        assert alert["moved_from"] == "src/monolith.py"
+
+
+def test_move_similarity_requires_seventy_percent_overlap(tmp_path: Path):
+    repo = _init_repo(tmp_path / "repo")
+    shared = _code_lines(900, "shared_impl")  # 900 / 1500 = 0.60 < 0.70
+    unique_old = _code_lines(600, "old_only")
+    unique_new = _code_lines(600, "new_only")
+    base = _commit_files(repo, {"src/old_source.py": shared + unique_old}, "base")
+    head = _commit_files(
+        repo,
+        {
+            "src/old_source.py": "# re-export shim\n",
+            "src/new_target.py": shared + unique_new,
+        },
+        "partial overlap",
+    )
+
+    proc, payload = _run_advisory(repo, base, head, tmp_path)
+    assert proc.returncode == 0
+    assert payload["alert_count"] == 1
+    assert payload["likely_move_count"] == 0
+    assert payload["non_move_alert_count"] == 1
+    assert payload["alerts"][0]["likely_move"] is False
+
+
+def test_streaming_metadata_and_similarity_size_cap(tmp_path: Path, monkeypatch):
+    module = _load_measure_module()
+    repo = _init_repo(tmp_path / "repo")
+    # Build > 64 KiB file without trailing newline (spans multiple stream chunks).
+    chunked_content = "".join(f"item_{i:05d} = '{'x' * 50}'\n" for i in range(1250)) + "final_line_no_nl"
+    assert len(chunked_content.encode("utf-8")) > module.STREAM_CHUNK_BYTES
+
+    base = _commit_files(repo, {"src/donor.py": chunked_content}, "base")
+    head = _commit_files(
+        repo,
+        {
+            "src/donor.py": "# re-export shim\n",
+            "src/big_new.py": chunked_content,
+        },
+        "big move",
+    )
+
+    # Force similarity cap below this file's size to verify Pass 2 is skipped while
+    # Pass 1 streaming line count alert is preserved.
+    monkeypatch.setattr(module, "MAX_BLOB_BYTES_FOR_SIMILARITY", 1024)
+    result = module.measure_file_size(repo, base, head)
+    assert result["status"] == "alert"
+    assert result["alert_count"] == 1
+    alert = result["alerts"][0]
+    assert alert["path"] == "src/big_new.py"
+    assert alert["new_lines"] == 1251
+    assert alert["rule"] == "new_over_soft_line"
+    assert alert["likely_move"] is False
+    assert alert["similarity"] is None
+
+
+def test_git_timeout_returns_unavailable(tmp_path: Path, monkeypatch):
+    module = _load_measure_module()
+    repo = _init_repo(tmp_path / "repo")
+    base = _commit_files(repo, {"a.py": "x = 1\n"}, "base")
+
+    def _timeout_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=0.01)
+
+    monkeypatch.setattr(module.subprocess, "run", _timeout_run)
+    result = module.measure_file_size(repo, base, base, timeout=0.01)
+    assert result["schema"] == "file-size-advisory/v1"
+    assert result["status"] == "unavailable"
+    assert result["reason"] == "timeout"
+    assert result["alerts"] == []

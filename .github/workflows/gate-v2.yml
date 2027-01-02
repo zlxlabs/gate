@@ -906,6 +906,7 @@ jobs:
       - name: File size advisory
         id: file-size-advisory
         continue-on-error: true
+        timeout-minutes: 2
         uses: ./_gate-action-src/.github/actions/file-size-advisory
         with:
           head-sha: ${{ github.event.pull_request.head.sha }}
@@ -962,10 +963,11 @@ jobs:
               try:
                   candidate = json.loads(advisory_path.read_text(encoding="utf-8"))
                   if isinstance(candidate, dict) and candidate.get("schema") == "file-size-advisory/v1":
+                      json.dumps(candidate, ensure_ascii=False).encode("utf-8")
                       advisory = candidate
                   else:
                       advisory = {"schema": "file-size-advisory/v1", "status": "unavailable", "reason": "invalid_output"}
-              except (OSError, ValueError, UnicodeDecodeError):
+              except (OSError, ValueError, TypeError, UnicodeError):
                   advisory = {"schema": "file-size-advisory/v1", "status": "unavailable", "reason": "invalid_output"}
           payload["file_size_advisory"] = advisory
           (Path(os.environ["RUNNER_TEMP"]) / "preflight-ledger.json").write_text(
