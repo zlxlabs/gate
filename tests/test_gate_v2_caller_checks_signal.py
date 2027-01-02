@@ -86,7 +86,8 @@ def _run_entry(tmp_path: Path, cwd: Path):
 
 
 def _run_record(tmp_path: Path, *, quality_outcome="success", quality_out=None,
-                entry_outcome="success", lint_retention_outcome="success"):
+                entry_outcome="success", lint_retention_outcome="success",
+                python_acyclicity_outcome="success"):
     tmp_path.mkdir(parents=True, exist_ok=True)
     quality_out = quality_out or {}
     output = tmp_path / "github-output"
@@ -101,6 +102,7 @@ def _run_record(tmp_path: Path, *, quality_outcome="success", quality_out=None,
             "RUN_QUALITY_EXIT_CODE": quality_out.get("exit_code", ""),
             "QUALITY_ENTRY_OUTCOME": entry_outcome,
             "RETENTION_LINT_OUTCOME": lint_retention_outcome,
+            "PYTHON_ACYCLICITY_OUTCOME": python_acyclicity_outcome,
         },
     )
     assert completed.returncode == 0, completed.stderr
@@ -253,7 +255,8 @@ def test_missing_entry_is_a_caller_failure_not_infrastructure(tmp_path):
     assert detect.returncode == 1, detect.stdout + detect.stderr
     assert _step("caller-checks-outcome")["env"]["QUALITY_ENTRY_OUTCOME"] == "${{ steps.quality-entry.outcome }}"
     record = _run_record(
-        tmp_path / "record", entry_outcome="failure", quality_outcome="skipped", lint_retention_outcome="skipped",
+        tmp_path / "record", entry_outcome="failure", quality_outcome="skipped",
+        lint_retention_outcome="skipped", python_acyclicity_outcome="skipped",
     )
     assert record["caller_checks"] == "failed"
     agg, summary, terminal = _aggregate(tmp_path / "agg", record["caller_checks"], "")

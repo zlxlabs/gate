@@ -1,0 +1,40 @@
+name: Python acyclicity lint
+description: Stateless Python runtime import-cycle ratchet using local git objects (opt-in via .gate/python-acyclicity.json).
+inputs:
+  head-sha:
+    description: Pull request head commit
+    required: true
+  merge-base-sha:
+    description: Resolved merge base commit from pr-size-preflight
+    required: false
+    default: ""
+  output-path:
+    description: Destination path for the bounded result JSON payload
+    required: false
+    default: ""
+outputs:
+  status:
+    description: skipped, ok, failed, or unavailable
+    value: ${{ steps.measure.outputs.status }}
+runs:
+  using: composite
+  steps:
+    - id: measure
+      shell: bash
+      env:
+        HEAD_SHA: ${{ inputs.head-sha }}
+        MERGE_BASE_SHA: ${{ inputs.merge-base-sha }}
+        OUTPUT_PATH: ${{ inputs.output-path }}
+      run: |
+        out="${OUTPUT_PATH:-$RUNNER_TEMP/python-acyclicity.json}"
+        args=(--head-sha "$HEAD_SHA" --merge-base-sha "$MERGE_BASE_SHA" --output "$out")
+        set +e
+        python3 "$GITHUB_ACTION_PATH/check_cycles.py" "${args[@]}"
+        rc=$?
+        set -e
+        if [ "$rc" -ne 0 ]; then
+          echo "::notice::python-acyclicity-lint exited with rc=$rc; deferring verdict to quality"
+        fi
+        status=$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1], encoding="utf-8")).get("status", "unavailable"); print(s if s in ("skipped","ok","failed","unavailable") else "unavailable")' "$out" 2>/dev/null || echo unavailable)
+        echo "status=$status" >> "$GITHUB_OUTPUT"
+        exit 0

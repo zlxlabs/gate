@@ -78,6 +78,9 @@ ENTRY_FILES = {
     # preflight 槽：纯标准库非阻断单文件膨胀观测，复用本地 Git 对象，零网络与运行期装包。
     ".github/actions/file-size-advisory/action.yml": "preflight 槽非阻断单文件膨胀观测包装器（仅调同目录脚本，无运行期装包）",
     ".github/actions/file-size-advisory/measure_file_size.py": "preflight 槽非阻断单文件膨胀观测本体（纯标准库，只读本地 Git 对象）",
+    # preflight 槽：纯标准库无状态 Python 运行期循环依赖引擎（仅按 .gate/python-acyclicity.json 显式开启）。
+    ".github/actions/python-acyclicity-lint/action.yml": "preflight 槽 Python 循环依赖引擎包装器（仅调同目录脚本，无运行期装包）",
+    ".github/actions/python-acyclicity-lint/check_cycles.py": "preflight 槽 Python 循环依赖引擎本体（纯标准库，只读本地 Git 对象）",
     # preflight 槽：零运行期装包，仅调用预装 detect-secrets 与纯标准库。
     ".github/actions/preflight-secret-scan/action.yml": "preflight 槽增量密钥扫描包装器（只调同目录 scan_secrets.py，无运行期装包）",
     ".github/actions/preflight-secret-scan/scan_secrets.py": "preflight 槽增量密钥扫描本体（标准库，外部调固定版本 detect-secrets）",

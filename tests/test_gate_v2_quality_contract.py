@@ -56,6 +56,7 @@ def test_quality_preflight_checks_out_the_reusable_workflow_source():
             ".github/actions/file-size-advisory",
             ".github/actions/preflight-secret-scan",
             ".github/actions/pr-size-preflight",
+            ".github/actions/python-acyclicity-lint",
             "scripts/check_security_contract.py",
             "scripts/gate_source.py",
             "scripts/scrub_outbound.py",
@@ -580,6 +581,7 @@ def test_caller_checks_maps_action_payload_to_aggregator_state(tmp_path, outcome
         "PREFLIGHT_STATUS": status,
         "RUN_QUALITY_OUTCOME": "success", "RUN_QUALITY_TERMINATION": "passed",
         "QUALITY_ENTRY_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success",
+        "PYTHON_ACYCLICITY_OUTCOME": "success",
     })
     subprocess.run(["bash", "-c", record["run"]], env=env, check=True)
     lines = dict(line.split("=", 1) for line in output.read_text().splitlines())
@@ -622,6 +624,7 @@ def test_real_preflight_payload_reaches_workflow_and_aggregator_cli(
         "PREFLIGHT_STATUS": producer_lines["preflight-result"], "RUN_QUALITY_OUTCOME": "success",
         "RUN_QUALITY_TERMINATION": "passed",
         "QUALITY_ENTRY_OUTCOME": "success", "RETENTION_LINT_OUTCOME": "success",
+        "PYTHON_ACYCLICITY_OUTCOME": "success",
     })
     subprocess.run(["bash", "-c", record["run"]], env=workflow_env, check=True)
     workflow_lines = dict(line.split("=", 1) for line in workflow_output.read_text().splitlines())

@@ -877,6 +877,7 @@ jobs:
             .github/actions/file-size-advisory
             .github/actions/preflight-secret-scan
             .github/actions/pr-size-preflight
+            .github/actions/python-acyclicity-lint
             scripts/check_security_contract.py
             scripts/gate_source.py
             scripts/scrub_outbound.py
@@ -908,6 +909,14 @@ jobs:
         continue-on-error: true
         timeout-minutes: 2
         uses: ./_gate-action-src/.github/actions/file-size-advisory
+        with:
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          merge-base-sha: ${{ steps.pr-size-preflight.outputs.merge-base-sha }}
+      - name: Python acyclicity lint
+        id: python-acyclicity-lint
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: ./_gate-action-src/.github/actions/python-acyclicity-lint
         with:
           head-sha: ${{ github.event.pull_request.head.sha }}
           merge-base-sha: ${{ steps.pr-size-preflight.outputs.merge-base-sha }}
@@ -970,6 +979,23 @@ jobs:
               except (OSError, ValueError, TypeError, UnicodeError):
                   advisory = {"schema": "file-size-advisory/v1", "status": "unavailable", "reason": "invalid_output"}
           payload["file_size_advisory"] = advisory
+          acyclicity_path = Path(os.environ["RUNNER_TEMP"]) / "python-acyclicity.json"
+          acyclicity = {"schema": "python-acyclicity/v1", "status": "unavailable", "reason": "missing_output"}
+          if acyclicity_path.is_file():
+              try:
+                  candidate = json.loads(acyclicity_path.read_text(encoding="utf-8"))
+                  if (
+                      isinstance(candidate, dict)
+                      and candidate.get("schema") == "python-acyclicity/v1"
+                      and candidate.get("status") in ("skipped", "ok", "failed", "unavailable")
+                  ):
+                      json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+                      acyclicity = candidate
+                  else:
+                      acyclicity = {"schema": "python-acyclicity/v1", "status": "unavailable", "reason": "invalid_output"}
+              except (OSError, ValueError, TypeError, UnicodeError):
+                  acyclicity = {"schema": "python-acyclicity/v1", "status": "unavailable", "reason": "invalid_output"}
+          payload["python_acyclicity"] = acyclicity
           (Path(os.environ["RUNNER_TEMP"]) / "preflight-ledger.json").write_text(
               json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8",
           )
@@ -1180,6 +1206,47 @@ jobs:
         uses: ./_gate-action-src/.github/actions/artifact-retention-lint
         with:
           scan-root: ${{ github.workspace }}
+
+      - name: Python acyclicity lint
+        id: python-acyclicity-lint
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          PREFLIGHT_JSON_B64: ${{ needs.preflight.outputs.preflight_json_b64 }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+
+          raw_b64 = os.environ.get("PREFLIGHT_JSON_B64", "").strip()
+          if not raw_b64:
+              print("::error::PYTHON-ACYCLICITY-FAILED: preflight payload missing")
+              raise SystemExit(1)
+          try:
+              ledger = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
+              result = ledger.get("python_acyclicity") if isinstance(ledger, dict) else None
+          except Exception as exc:
+              print(f"::error::PYTHON-ACYCLICITY-FAILED: invalid preflight payload ({exc})")
+              raise SystemExit(1)
+          if not isinstance(result, dict) or result.get("schema") != "python-acyclicity/v1":
+              print("::error::PYTHON-ACYCLICITY-FAILED: missing or invalid python_acyclicity payload")
+              raise SystemExit(1)
+          status = result.get("status")
+          reason = result.get("reason") or "none"
+          if status in ("skipped", "ok"):
+              print(f"PYTHON-ACYCLICITY status={status} reason={reason}")
+              raise SystemExit(0)
+          violations = result.get("violations") if isinstance(result.get("violations"), list) else []
+          print(f"::error::PYTHON-ACYCLICITY-FAILED: status={status} reason={reason} violations={len(violations)}")
+          for item in violations[:20]:
+              if isinstance(item, dict):
+                  kind = item.get("kind", "violation")
+                  detail = item.get("message") or json.dumps(item, ensure_ascii=True)
+                  safe = str(detail).encode("ascii", "backslashreplace").decode("ascii")
+                  print(f"  - [{kind}] {safe}")
+          raise SystemExit(1)
+          PY
 
       - name: Remove gate action source before caller checks
         if: always()
@@ -1620,6 +1687,7 @@ jobs:
           RUN_QUALITY_EXIT_CODE: ${{ steps.run-quality.outputs.exit_code }}
           QUALITY_ENTRY_OUTCOME: ${{ steps.quality-entry.outcome }}
           RETENTION_LINT_OUTCOME: ${{ steps.artifact-retention-lint.outcome }}
+          PYTHON_ACYCLICITY_OUTCOME: ${{ steps.python-acyclicity-lint.outcome }}
         run: |
           set -euo pipefail
           # The composite action publishes a structured producer result. The
@@ -1633,7 +1701,7 @@ jobs:
             *) preflight_result=unavailable ;;
           esac
           echo "preflight_result=$preflight_result" >> "$GITHUB_OUTPUT"
-          if [ "$QUALITY_ENTRY_OUTCOME" = "failure" ] || [ "$RETENTION_LINT_OUTCOME" = "failure" ]; then
+          if [ "$QUALITY_ENTRY_OUTCOME" = "failure" ] || [ "$RETENTION_LINT_OUTCOME" = "failure" ] || [ "$PYTHON_ACYCLICITY_OUTCOME" = "failure" ]; then
             echo "caller_checks=failed" >> "$GITHUB_OUTPUT"
           elif [ "$RUN_QUALITY_TERMINATION" = "signal_terminated" ]; then
             {
@@ -1643,7 +1711,7 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           elif [ "$RUN_QUALITY_OUTCOME" = "failure" ]; then
             echo "caller_checks=failed" >> "$GITHUB_OUTPUT"
-          elif [ "$RUN_QUALITY_OUTCOME" = "success" ] || [ "$RETENTION_LINT_OUTCOME" = "success" ]; then
+          elif [ "$RUN_QUALITY_OUTCOME" = "success" ] || [ "$RETENTION_LINT_OUTCOME" = "success" ] || [ "$PYTHON_ACYCLICITY_OUTCOME" = "success" ]; then
             echo "caller_checks=passed" >> "$GITHUB_OUTPUT"
           else
             echo "caller_checks=not_started" >> "$GITHUB_OUTPUT"
