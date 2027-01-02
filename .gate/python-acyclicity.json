@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "roots": [
+    {
+      "package_root": ".",
+      "scan_dir": "scripts"
+    },
+    {
+      "package_root": ".github/actions/python-acyclicity-lint",
+      "scan_dir": ".github/actions/python-acyclicity-lint"
+    }
+  ],
+  "exclude_dirs": []
+}
