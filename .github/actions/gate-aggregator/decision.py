@@ -192,6 +192,20 @@ def build_synthetic_audit(*, identity: Identity, status: str, reason: str) -> di
     )
     return payload
 
+def _has_unreleasable_carry_failure(audit: Any) -> bool:
+    """Return True when a treatment follow-up failed with carry_unreadable."""
+    if not isinstance(audit, dict):
+        return False
+    result = audit.get("result")
+    if not isinstance(result, dict) or result.get("followup_mode") != "treatment":
+        return False
+    coverage = result.get("coverage")
+    if not isinstance(coverage, dict):
+        return False
+    reasons = coverage.get("reasons")
+    return isinstance(reasons, list) and "carry_unreadable" in reasons
+
+
 def _applied_arbiter_release(block: Any) -> dict[str, Any] | None:
     """Envelope block for a release that already passed consumer checks.
 
@@ -485,11 +499,18 @@ def evaluate(
                 ),
             )
 
+    unreleasable_carry_failure = (
+        primary_classification == "code_fail" and _has_unreleasable_carry_failure(audit)
+    )
     remaining = disposition_audit is not None and bool(disposition_audit.remaining_p1_ids)
     releasing_receipts = disposition_audit is not None and any(
         r.disposition in ("false-positive", "deferred") for r in disposition_audit.recorded_receipts
     )
-    findings_cleared = not remaining and (releasing_receipts or release_block is not None)
+    findings_cleared = (
+        not unreleasable_carry_failure
+        and not remaining
+        and (releasing_receipts or release_block is not None)
+    )
     would_pass_primary = not remaining and (
         primary_classification == "code_pass" or (primary_classification == "code_fail" and findings_cleared)
     )
@@ -537,6 +558,11 @@ def evaluate(
     elif remaining or (primary_classification == "code_fail" and not findings_cleared):
         problems.append("primary review verdict is 'fail'" if primary_classification == "code_fail"
                         else "primary review still has unresolved blocking findings")
+        if unreleasable_carry_failure:
+            problems.append(
+                "treatment follow-up coverage contains carry_unreadable; "
+                "round-level failure cannot be cleared by per-finding releases"
+            )
         classification, reason_code = "code_fail", "primary_findings"
     elif primary_classification == "code_fail":
         if release_block is not None:
