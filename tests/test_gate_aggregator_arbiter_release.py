@@ -799,3 +799,134 @@ def test_cli_fixture_from_the_real_producer_decodes_when_bound():
     assert produced["decisions"][0]["decision"] == "overturn"
     assert produced["premise_checks"][0]["checks"][0]["status"] == "ok"
     assert produced["premise_checks"][0]["checks"][0]["output_bytes"] > 0
+
+
+def _followup_audit(finding, *, followup_mode="treatment", coverage=None):
+    audit = _audit(finding)
+    if followup_mode is not None:
+        audit["result"]["followup_mode"] = followup_mode
+    audit["result"]["coverage"] = coverage
+    return audit
+
+
+def _cli_shaped_release(audit):
+    produced = json.loads(CLI_AUDIT.read_bytes())
+    produced["decisions"][0].pop("author_reply_digest", None)
+    audit_bytes = json.dumps(audit, ensure_ascii=False).encode("utf-8")
+    produced.update(
+        repository=REPO,
+        pr=IDENTITY.pr,
+        head_sha=IDENTITY.head_sha,
+        primary_audit_digest=hashlib.sha256(audit_bytes).hexdigest(),
+    )
+    return _release(audit, produced, release_mode="independent_verify")
+
+
+def test_treatment_carry_unreadable_blocks_disposition_receipt_and_keeps_audit():
+    audit = _followup_audit(
+        _finding("p1"),
+        coverage={"status": "incomplete", "reasons": ["carry_unreadable"]},
+    )
+    scope = _scope_for(audit)
+    receipt = _false_positive_receipt(scope, audit_digest=_DIGEST_A)
+    outcome = _evaluate_failing_primary(audit, waiver_receipts=(receipt,))
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "code_fail", "primary_findings", "fail",
+    )
+    assert any("carry_unreadable" in problem for problem in outcome.problems)
+    terminal = json.loads(json.dumps(_terminal_for(outcome)))
+    assert terminal["gate_result"] == "fail"
+    assert terminal["reason_code"] == "primary_findings"
+    consumption = terminal["disposition_receipt_consumption"]
+    assert [row["finding_id"] for row in consumption["recorded"]] == ["p1"]
+    assert [row["finding_id"] for row in consumption["resolved"]] == ["p1"]
+
+
+def test_treatment_carry_unreadable_blocks_cli_shaped_arbiter_release_and_keeps_envelope():
+    finding = _finding("correctness.data-loss", file="app.py", line=1)
+    audit = _followup_audit(
+        finding,
+        coverage={"status": "incomplete", "reasons": ["carry_unreadable"]},
+    )
+    release = _cli_shaped_release(audit)
+    assert release is not None and release["released_count"] == 1
+    outcome = _evaluate(audit, release)
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "code_fail", "primary_findings", "fail",
+    )
+    assert any("carry_unreadable" in problem for problem in outcome.problems)
+    terminal = json.loads(json.dumps(_terminal_for(outcome)))
+    assert terminal["gate_result"] == "fail"
+    assert terminal["reason_code"] == "primary_findings"
+    assert terminal["arbiter_release"]["released_count"] == 1
+    assert terminal["arbiter_release"]["released"][0]["finding_id"] == "correctness.data-loss"
+
+
+def test_treatment_carry_unreadable_blocks_combined_receipt_and_arbiter_release():
+    audit = _followup_audit(
+        _finding("p1"),
+        coverage={"status": "incomplete", "reasons": ["carry_unreadable"]},
+    )
+    scope = _scope_for(audit)
+    receipt = _false_positive_receipt(scope, audit_digest=_DIGEST_A)
+    release = _release(audit, _bound_record(audit, _overturn("p1")))
+    outcome = AGG.evaluate(**_base_kwargs(
+        primary_result="failure", audit=audit, scope=scope, audit_digest=_DIGEST_A,
+        repository=REPO, waiver_receipts=(receipt,), arbiter_release=release,
+    ))
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "code_fail", "primary_findings", "fail",
+    )
+    assert any("carry_unreadable" in problem for problem in outcome.problems)
+    terminal = json.loads(json.dumps(_terminal_for(outcome)))
+    assert terminal["gate_result"] == "fail"
+    assert terminal["reason_code"] == "primary_findings"
+    assert [row["finding_id"] for row in terminal["disposition_receipt_consumption"]["recorded"]] == ["p1"]
+    assert terminal["arbiter_release"]["released_count"] == 1
+
+
+@pytest.mark.parametrize("followup_mode,coverage", [
+    pytest.param("treatment", {"status": "incomplete", "reasons": ["inter_round_diff_unavailable"]}, id="other-reason"),
+    pytest.param(None, {"status": "incomplete", "reasons": ["carry_unreadable"]}, id="no-followup-mode"),
+    pytest.param("full_diff_fallback", {"status": "incomplete", "reasons": ["carry_unreadable"]}, id="full-diff-fallback"),
+    pytest.param("treatment", None, id="coverage-none"),
+    pytest.param("treatment", "bad", id="coverage-str"),
+    pytest.param("treatment", {"status": "incomplete", "reasons": None}, id="reasons-none"),
+    pytest.param("treatment", {"status": "incomplete", "reasons": "carry_unreadable"}, id="reasons-str"),
+])
+@pytest.mark.parametrize("channel", ["receipt", "arbiter"])
+def test_non_carry_unreadable_and_malformed_coverage_still_release(followup_mode, coverage, channel):
+    audit = _followup_audit(_finding("p1"), followup_mode=followup_mode, coverage=coverage)
+    scope = _scope_for(audit)
+    if channel == "receipt":
+        receipt = _false_positive_receipt(scope, audit_digest=_DIGEST_A)
+        outcome = _evaluate_failing_primary(audit, waiver_receipts=(receipt,))
+        expected_reason = "disposition_resolved"
+    else:
+        release = _release(audit, _bound_record(audit, _overturn("p1")))
+        outcome = _evaluate(audit, release)
+        expected_reason = "arbiter_release_resolved"
+    assert outcome.ok is True
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "code_pass", expected_reason, "pass",
+    )
+
+
+def test_quality_failure_takes_precedence_over_carry_unreadable():
+    audit = _followup_audit(
+        _finding("p1"),
+        coverage={"status": "incomplete", "reasons": ["carry_unreadable"]},
+    )
+    release = _release(audit, _bound_record(audit, _overturn("p1")))
+    outcome = AGG.evaluate(**_base_kwargs(
+        quality_result="failure", caller_checks="failed", primary_result="failure",
+        audit=audit, scope=_scope_for(audit), audit_digest=_DIGEST_A,
+        repository=REPO, arbiter_release=release,
+    ))
+    assert outcome.ok is False
+    assert (outcome.classification, outcome.reason_code, outcome.gate_result) == (
+        "ci_failure", "quality_failure", "fail",
+    )
