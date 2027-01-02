@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-RECEIPT_SCHEMA_VERSION = 3
+RECEIPT_SCHEMA_VERSION = 4
 RECEIPT_KIND = "gate_quality_reuse"
 RECEIPT_FILENAME = "quality-reuse-receipt.json"
 API_ROOT = "https://api.github.com"

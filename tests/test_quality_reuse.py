@@ -285,10 +285,9 @@ def test_api_fetch_failure_does_not_leak_token(monkeypatch, tmp_path):
     assert "quality_reusable=false" in output and "reuse_reason=api_error" in output
 
 
-@pytest.mark.parametrize("schema_version", [1, 2])
+@pytest.mark.parametrize("schema_version", [1, 2, 3])
 def test_ready_for_review_rejects_older_receipt_schemas_under_either_artifact_name(schema_version):
-    # v2 receipts could have been produced by the retired legacy quality mode; only the
-    # current schema proves the required scripts/gate-quality entry ran.
+    # A pre-v4 receipt cannot prove that the Python acyclicity check ran.
     legacy = {"kind": "gate_quality_reuse", "schema_version": schema_version, **VALUES}
     assert quality_reuse.validate_receipt(legacy, REQUEST) == (False, "receipt_version_invalid")
     packed = _zip(json.dumps(legacy).encode())
@@ -296,7 +295,7 @@ def test_ready_for_review_rejects_older_receipt_schemas_under_either_artifact_na
     assert not decision.reusable and decision.reason == "receipt_version_invalid"
 
     def list_legacy_artifact(url, timeout):
-        assert f"/actions/artifacts?name=gate-quality-reuse-v3-12345-67-{REQUEST.head_sha}&" in url
+        assert f"/actions/artifacts?name=gate-quality-reuse-v4-12345-67-{REQUEST.head_sha}&" in url
         return json.dumps({"artifacts": [{
             "id": 88, "name": f"gate-quality-reuse-v{schema_version}-12345-67-{REQUEST.head_sha}",
             "expired": False, "workflow_run": {"id": VALUES["source_run_id"]},
@@ -307,9 +306,9 @@ def test_ready_for_review_rejects_older_receipt_schemas_under_either_artifact_na
 
 
 def test_artifact_name_and_receipt_validator_contract():
-    assert quality_reuse.RECEIPT_SCHEMA_VERSION == 3
+    assert quality_reuse.RECEIPT_SCHEMA_VERSION == 4
     assert quality_reuse.RECEIPT_KIND == "gate_quality_reuse"
-    assert quality_reuse.artifact_name_for(12345, 67, "a" * 40) == "gate-quality-reuse-v3-12345-67-" + "a" * 40
+    assert quality_reuse.artifact_name_for(12345, 67, "a" * 40) == "gate-quality-reuse-v4-12345-67-" + "a" * 40
     payload = quality_reuse.build_receipt(**VALUES)
-    assert payload["schema_version"] == 3
+    assert payload["schema_version"] == 4
     assert quality_reuse.validate_receipt(payload, REQUEST) == (True, "reusable")
