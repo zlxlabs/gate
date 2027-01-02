@@ -53,6 +53,7 @@ def test_quality_preflight_checks_out_the_reusable_workflow_source():
         checkout,
         path="_gate-action-src",
         sparse=[
+            ".github/actions/file-size-advisory",
             ".github/actions/preflight-secret-scan",
             ".github/actions/pr-size-preflight",
             "scripts/check_security_contract.py",

@@ -874,6 +874,7 @@ jobs:
           GATE_CHECKOUT_REF: ${{ job.workflow_sha }}
           GATE_CHECKOUT_PATH: _gate-action-src
           GATE_CHECKOUT_SPARSE: |
+            .github/actions/file-size-advisory
             .github/actions/preflight-secret-scan
             .github/actions/pr-size-preflight
             scripts/check_security_contract.py
@@ -902,6 +903,13 @@ jobs:
           max-review-shards: ${{ inputs.max_review_shards }}
           warn-lines: ${{ inputs.pr_size_warn_lines }}
           token: ${{ github.token }}
+      - name: File size advisory
+        id: file-size-advisory
+        continue-on-error: true
+        uses: ./_gate-action-src/.github/actions/file-size-advisory
+        with:
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          merge-base-sha: ${{ steps.pr-size-preflight.outputs.merge-base-sha }}
       - name: Centralized secret scan
         id: secret-scan
         continue-on-error: true
@@ -948,6 +956,18 @@ jobs:
           payload["size_preflight_result"] = payload.get("preflight_result", "unavailable")
           payload["preflight_result"] = os.environ["PREFLIGHT_RESULT"]
           payload["preflight_reason"] = os.environ["PREFLIGHT_REASON"]
+          advisory_path = Path(os.environ["RUNNER_TEMP"]) / "file-size-advisory.json"
+          advisory = {"schema": "file-size-advisory/v1", "status": "unavailable", "reason": "missing_output"}
+          if advisory_path.is_file():
+              try:
+                  candidate = json.loads(advisory_path.read_text(encoding="utf-8"))
+                  if isinstance(candidate, dict) and candidate.get("schema") == "file-size-advisory/v1":
+                      advisory = candidate
+                  else:
+                      advisory = {"schema": "file-size-advisory/v1", "status": "unavailable", "reason": "invalid_output"}
+              except (OSError, ValueError, UnicodeDecodeError):
+                  advisory = {"schema": "file-size-advisory/v1", "status": "unavailable", "reason": "invalid_output"}
+          payload["file_size_advisory"] = advisory
           (Path(os.environ["RUNNER_TEMP"]) / "preflight-ledger.json").write_text(
               json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8",
           )
