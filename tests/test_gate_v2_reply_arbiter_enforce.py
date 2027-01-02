@@ -561,3 +561,269 @@ def test_scope_step_makes_candidate_merge_commit_descend_from_head(tmp_path):
     assert result.returncode != 0
     assert "REPLY-ARBITER-ENFORCE-SCOPE-MISSING lineage" in result.stderr
     assert "scope_status=scope_prepare_failed" in output.read_text(encoding="utf-8")
+
+
+ENFORCE_SCRIPT = REPO_ROOT / "scripts" / "reply_arbiter_enforce.py"
+
+
+def _write_enforce_audit(
+    tmp_path: Path, findings: list, *, head: str = "a" * 40,
+    blocking_matrix: object = ...,
+) -> Path:
+    payload: dict = {
+        "head_sha": head,
+        "base_sha": "b" * 40,
+        "merge_base_sha": "b" * 40,
+        "repository": "zlxlabs/VideoTranscriptAPI",
+        "result": {"findings": findings},
+    }
+    if blocking_matrix is not ...:
+        payload["blocking_matrix"] = blocking_matrix
+    audit = tmp_path / "audit.json"
+    audit.write_text(json.dumps(payload), encoding="utf-8")
+    return audit
+
+
+def _run_preflight_cli(tmp_path: Path, audit: Path, *, head: str = "a" * 40) -> tuple[dict[str, str], str]:
+    out = tmp_path / "preflight.env"
+    proc = subprocess.run(
+        [sys.executable, str(ENFORCE_SCRIPT), "preflight",
+         "--audit", str(audit), "--head", head, "--out", str(out)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    kv = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines())
+    return kv, proc.stdout
+
+
+def _run_record_cli(
+    tmp_path: Path, audit: Path, *, status: str = "ok", head: str = "a" * 40,
+    decisions: list[dict] | None = None,
+) -> tuple[dict, str, str]:
+    record_path = tmp_path / "out" / "record.json"
+    summary_path = tmp_path / "summary.md"
+    cmd = [
+        sys.executable, str(ENFORCE_SCRIPT), "record",
+        "--out", str(record_path), "--audit", str(audit), "--audit-attempt", "1",
+        "--head", head, "--repository", "zlxlabs/VideoTranscriptAPI",
+        "--pr", "628", "--run-id", "53250116674", "--run-attempt", "1",
+        "--status", status, "--summary-path", str(summary_path),
+    ]
+    if decisions is not None:
+        arbiter = tmp_path / "arbiter.json"
+        arbiter.write_text(json.dumps({"schema": "arbiter-audit/v1", "decisions": decisions}), encoding="utf-8")
+        cmd += ["--arbiter", str(arbiter), "--arbiter-exit", "0"]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    return record, summary_path.read_text(encoding="utf-8"), proc.stdout
+
+
+def test_preflight_and_record_handle_pure_block_audit(tmp_path):
+    """Reproduce VideoTranscriptAPI#628: single saas/major/correctness/inferred/block finding."""
+    audit = _write_enforce_audit(
+        tmp_path,
+        [{
+            "id": "f-block-1", "tier": "saas", "severity": "major",
+            "category": "correctness", "confidence": "inferred", "gate_action": "block",
+        }],
+        blocking_matrix={"version": 1, "tier": "saas"},
+    )
+    kv, preflight_stdout = _run_preflight_cli(tmp_path, audit)
+    assert (kv["status"], kv["must_respond"], kv["block"]) == ("ok", "0", "1")
+    assert "must_respond=0 block=1" in preflight_stdout
+
+    record, summary, record_stdout = _run_record_cli(
+        tmp_path, audit,
+        decisions=[{
+            "finding_id": "f-block-1", "decision": "overturn",
+            "producer_family": "codex", "arbiter_family": "claude",
+        }],
+    )
+    assert record["counts"]["must_respond"] == 0
+    assert record["counts"]["block"] == 1
+    assert record["counts"]["released"] == 1
+    assert list(record["counts"].keys())[:2] == ["must_respond", "block"]
+    assert record["must_respond_ids"] == []
+    assert record["block_ids"] == ["f-block-1"]
+    assert [(e["finding_id"], e["gate_action"], e["arbiter_decision"]) for e in record["entries"]] == [
+        ("f-block-1", "block", "overturn"),
+    ]
+    assert "must_respond=0 block=1" in summary
+    assert "released=1" in summary
+    assert "REPLY-ARBITER-ENFORCE-RECORD" in record_stdout
+    assert "must_respond=0 block=1" in record_stdout
+
+
+def test_preflight_and_record_preserve_mixed_must_respond_and_block(tmp_path):
+    """Mixed audit keeps original audit order and separates must_respond/block ids and counts."""
+    audit = _write_enforce_audit(
+        tmp_path,
+        [
+            {"id": "f-b1", "gate_action": "block"},
+            {"id": "f-c1", "gate_action": "comment"},
+            {"id": "f-m1", "gate_action": "must_respond"},
+        ],
+        blocking_matrix={"version": 1, "tier": "internal"},
+    )
+    kv, _ = _run_preflight_cli(tmp_path, audit)
+    assert (kv["status"], kv["must_respond"], kv["block"]) == ("ok", "1", "1")
+
+    record, summary, _ = _run_record_cli(
+        tmp_path, audit,
+        decisions=[
+            {"finding_id": "f-b1", "decision": "overturn"},
+            {"finding_id": "f-m1", "decision": "uphold"},
+        ],
+    )
+    assert record["must_respond_ids"] == ["f-m1"]
+    assert record["block_ids"] == ["f-b1"]
+    assert record["counts"]["must_respond"] == 1
+    assert record["counts"]["block"] == 1
+    assert record["counts"]["released"] == 1
+    assert record["counts"]["uphold"] == 1
+    assert [(e["finding_id"], e["gate_action"], e["arbiter_decision"]) for e in record["entries"]] == [
+        ("f-b1", "block", "overturn"),
+        ("f-m1", "must_respond", "uphold"),
+    ]
+    assert "must_respond=1 block=1" in summary
+
+
+@pytest.mark.parametrize("findings", [[], [{"id": "c1", "gate_action": "comment"}]])
+def test_preflight_returns_no_must_respond_without_arbitrable_findings(tmp_path, findings):
+    audit = _write_enforce_audit(tmp_path, findings, blocking_matrix={"version": 1, "tier": "personal"})
+    kv, _ = _run_preflight_cli(tmp_path, audit)
+    assert (kv["status"], kv["must_respond"], kv["block"]) == ("no_must_respond", "0", "0")
+
+
+@pytest.mark.parametrize("bad_matrix", [
+    {"version": 2, "tier": "saas"},
+    {"version": True, "tier": "saas"},
+    {"version": 1, "tier": "unknown"},
+    {"version": 1, "tier": ["saas"]},
+    None,
+    [],
+    "saas",
+])
+def test_preflight_fails_closed_on_invalid_blocking_matrix(tmp_path, bad_matrix):
+    audit = _write_enforce_audit(
+        tmp_path,
+        [{"id": "f-b1", "gate_action": "block"}, {"id": "f-m1", "gate_action": "must_respond"}],
+        blocking_matrix=bad_matrix,
+    )
+    kv, _ = _run_preflight_cli(tmp_path, audit)
+    assert (kv["status"], kv["must_respond"], kv["block"]) == ("no_must_respond", "0", "0")
+
+
+def test_preflight_ignores_malformed_findings_and_keeps_missing_matrix_compat(tmp_path):
+    audit = _write_enforce_audit(
+        tmp_path,
+        [
+            {"id": "", "gate_action": "block"},
+            {"id": None, "gate_action": "must_respond"},
+            {"id": "f-bad-1", "gate_action": ["block"]},
+            {"id": "f-bad-2", "gate_action": {"action": "block"}},
+            {"id": "f-bad-3", "gate_action": None},
+            "not-a-dict",
+            {"id": "f-ok-block", "gate_action": "block"},
+        ],
+    )
+    kv, _ = _run_preflight_cli(tmp_path, audit)
+    assert (kv["status"], kv["must_respond"], kv["block"]) == ("ok", "0", "1")
+
+
+@pytest.mark.parametrize("finding,decision,expected_counter", [
+    ({"id": "sec-1", "category": "security", "severity": "major", "gate_action": "block"}, "uphold", "uphold"),
+    ({"id": "blk-1", "category": "correctness", "severity": "blocker", "gate_action": "block"}, "undetermined", "undetermined"),
+])
+def test_protected_block_findings_still_run_and_record_arbiter_decision(tmp_path, finding, decision, expected_counter):
+    audit = _write_enforce_audit(tmp_path, [finding], blocking_matrix={"version": 1, "tier": "saas"})
+    kv, _ = _run_preflight_cli(tmp_path, audit)
+    assert (kv["status"], kv["must_respond"], kv["block"]) == ("ok", "0", "1")
+
+    record, _, _ = _run_record_cli(
+        tmp_path, audit,
+        decisions=[{"finding_id": finding["id"], "decision": decision, "reason": "protected"}],
+    )
+    assert record["block_ids"] == [finding["id"]]
+    assert record["must_respond_ids"] == []
+    assert record["counts"][expected_counter] == 1
+    assert record["counts"]["released"] == 0
+    assert record["entries"][0]["gate_action"] == "block"
+    assert record["entries"][0]["arbiter_decision"] == decision
+
+
+@pytest.mark.parametrize("status", ["head_mismatch", "scope_prepare_failed"])
+def test_non_ok_record_reports_must_respond_and_block_ids_and_counts(tmp_path, status):
+    audit = _write_enforce_audit(
+        tmp_path,
+        [
+            {"id": "f-m1", "gate_action": "must_respond"},
+            {"id": "f-b1", "gate_action": "block"},
+            {"id": "f-b2", "gate_action": "block"},
+        ],
+        blocking_matrix={"version": 1, "tier": "saas"},
+    )
+    if status == "head_mismatch":
+        kv, _ = _run_preflight_cli(tmp_path, audit, head="d" * 40)
+        assert (kv["status"], kv["must_respond"], kv["block"]) == ("head_mismatch", "1", "2")
+    record, summary, _ = _run_record_cli(
+        tmp_path, audit, status=status, head="d" * 40 if status == "head_mismatch" else "a" * 40,
+    )
+    assert record["reason"] == status
+    assert record["entries"] == []
+    assert record["must_respond_ids"] == ["f-m1"]
+    assert record["block_ids"] == ["f-b1", "f-b2"]
+    assert record["counts"]["must_respond"] == 1
+    assert record["counts"]["block"] == 2
+    assert "must_respond=1 block=2" in summary
+
+
+def test_workflow_preflight_and_record_steps_accept_block_audit(tmp_path):
+    """Cross-step boundary: gate-v2.yml's real preflight/record steps consume block outputs."""
+    _sparse_scripts(tmp_path)
+    audit = _write_enforce_audit(
+        tmp_path,
+        [{"id": "f-block-1", "gate_action": "block"}],
+        blocking_matrix={"version": 1, "tier": "saas"},
+    )
+    payload_gz_b64 = base64.b64encode(gzip.compress(audit.read_bytes())).decode("ascii")
+    gh_out = tmp_path / "github_output"
+    gh_out.write_text("", encoding="utf-8")
+    preflight_step = _step(_job(), "Decode canonical primary audit and preflight")
+    res = _bash(preflight_step["run"], {
+        "AUDIT_PAYLOAD_GZ_B64": payload_gz_b64,
+        "AUDIT_PATH": str(tmp_path / "primary-review-audit.json"),
+        "CHECKOUT_HEAD": "a" * 40,
+        "PREFLIGHT_OUT": str(tmp_path / "preflight.env"),
+        "GITHUB_OUTPUT": str(gh_out),
+    }, tmp_path)
+    assert res.returncode == 0, res.stderr
+    outputs = dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines())
+    assert (outputs["status"], outputs["must_respond"], outputs["block"]) == ("ok", "0", "1")
+
+    record_path = tmp_path / "out" / "reply-arbiter-enforce-record.json"
+    summary_path = tmp_path / "summary.md"
+    record_step = _step(_job(), "Build reply arbiter enforce record")
+    built = _bash(record_step["run"], {
+        "AUDIT_PATH": str(tmp_path / "primary-review-audit.json"),
+        "AUDIT_ATTEMPT": "1",
+        "PREFLIGHT_STATUS": outputs["status"],
+        "CHECKOUT_HEAD": "a" * 40,
+        "REPOSITORY": "zlxlabs/VideoTranscriptAPI",
+        "PR_NUMBER": "628",
+        "RUN_ID": "53250116674",
+        "RUN_ATTEMPT": "1",
+        "ARBITER_EXIT": "",
+        "RECORD_PATH": str(record_path),
+        "GITHUB_STEP_SUMMARY": str(summary_path),
+    }, tmp_path)
+    assert built.returncode == 0, built.stderr
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["schema"] == "reply-arbiter-enforce/v1"
+    assert record["must_respond_ids"] == []
+    assert record["block_ids"] == ["f-block-1"]
+    assert record["counts"]["must_respond"] == 0
+    assert record["counts"]["block"] == 1
+    assert "must_respond=0 block=1" in summary_path.read_text(encoding="utf-8")
+    assert "must_respond=0 block=1" in built.stdout

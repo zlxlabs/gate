@@ -24,6 +24,9 @@ STATUS_NO_MUST_RESPOND = "no_must_respond"
 STATUS_SCOPE_PREPARE_FAILED = "scope_prepare_failed"
 REASON_ENTRY_FAILED = "entry_failed"
 MUST_RESPOND = "must_respond"
+BLOCK = "block"
+ARBITRABLE_GATE_ACTIONS = (MUST_RESPOND, BLOCK)
+VALID_BLOCKING_MATRIX_TIERS = ("personal", "internal", "saas")
 
 ARBITER_RELEASED = "overturn"
 
@@ -31,7 +34,7 @@ STDERR_TAIL_BYTES = 4096
 
 # Preserve the observation schema's counters; there is no author entry to count.
 COUNT_KEYS = (
-    "must_respond", "concede", "rebut", "unavailable",
+    "must_respond", "block", "concede", "rebut", "unavailable",
     "released", "uphold", "undetermined",
 )
 
@@ -45,16 +48,45 @@ def _load_json(path: Path) -> dict | None:
     return payload if isinstance(payload, dict) else None
 
 
-def _must_respond_findings(audit: dict) -> list[dict]:
-    """The audit's ``gate_action=must_respond`` findings, in audit order (reply scope)."""
-    findings = (audit.get("result") or {}).get("findings")
+def _arbitrable_findings(audit: dict) -> list[dict]:
+    """The audit's arbitrable findings (``must_respond`` / ``block``), in audit order."""
+    if "blocking_matrix" in audit:
+        matrix = audit["blocking_matrix"]
+        tier = matrix.get("tier") if isinstance(matrix, dict) else None
+        if (
+            not isinstance(matrix, dict)
+            or type(matrix.get("version")) is not int
+            or matrix.get("version") != 1
+            or not isinstance(tier, str)
+            or tier not in VALID_BLOCKING_MATRIX_TIERS
+        ):
+            return []
+    result = audit.get("result")
+    if not isinstance(result, dict):
+        return []
+    findings = result.get("findings")
     if not isinstance(findings, list):
         return []
-    return [
-        finding for finding in findings
-        if isinstance(finding, dict) and finding.get("gate_action") == MUST_RESPOND
-        and isinstance(finding.get("id"), str)
-    ]
+    selected: list[dict] = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        finding_id = finding.get("id")
+        gate_action = finding.get("gate_action")
+        if (
+            isinstance(finding_id, str)
+            and bool(finding_id)
+            and isinstance(gate_action, str)
+            and gate_action in ARBITRABLE_GATE_ACTIONS
+        ):
+            selected.append(finding)
+    return selected
+
+
+def _count_by_action(findings: list[dict]) -> tuple[int, int]:
+    must_respond = sum(1 for finding in findings if finding["gate_action"] == MUST_RESPOND)
+    block = sum(1 for finding in findings if finding["gate_action"] == BLOCK)
+    return must_respond, block
 
 
 def _audit_bytes_digest(path: Path) -> str:
@@ -74,7 +106,7 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     audit_path = Path(args.audit)
     audit = _load_json(audit_path)
     values: dict[str, str] = {
-        "status": STATUS_MISSING_AUDIT, "must_respond": "0",
+        "status": STATUS_MISSING_AUDIT, "must_respond": "0", "block": "0",
         "audit_sha256": "-", "head": "-", "base": "-", "merge_base": "-",
     }
     head_sha = audit.get("head_sha") if audit else None
@@ -87,11 +119,13 @@ def cmd_preflight(args: argparse.Namespace) -> int:
     if audit is not None and scope_ready and audit.get("repository"):
         values.update(head=head_sha, base=base_sha, merge_base=merge_base,
                       audit_sha256=_audit_bytes_digest(audit_path))
-        must_respond = _must_respond_findings(audit)
-        values["must_respond"] = str(len(must_respond))
+        arbitrable = _arbitrable_findings(audit)
+        must_respond_count, block_count = _count_by_action(arbitrable)
+        values["must_respond"] = str(must_respond_count)
+        values["block"] = str(block_count)
         values["status"] = (
             STATUS_HEAD_MISMATCH if head_sha != args.head
-            else STATUS_NO_MUST_RESPOND if not must_respond
+            else STATUS_NO_MUST_RESPOND if not arbitrable
             else STATUS_OK
         )
     _emit_kv(PREFLIGHT_MARKER, Path(args.out), values)
@@ -122,23 +156,27 @@ def _entry_failure(code: str, exit_code: int, stderr_tail: str | None) -> dict:
     return failure
 
 
-def _build_entries(audit: dict, arbiter: dict | None) -> tuple[list[dict], dict[str, int]]:
-    """Join must_respond findings with the arbiter artifact by finding id."""
+def _build_entries(arbitrable: list[dict], arbiter: dict | None) -> tuple[list[dict], dict[str, int]]:
+    """Join arbitrable findings with the arbiter artifact by finding id."""
     decisions_by_id: dict[str, dict] = {}
     if arbiter:
-        for decision in arbiter.get("decisions") or []:
-            if isinstance(decision, dict) and isinstance(decision.get("finding_id"), str):
-                decisions_by_id[decision["finding_id"]] = decision
+        decisions = arbiter.get("decisions")
+        if isinstance(decisions, list):
+            for decision in decisions:
+                if isinstance(decision, dict) and isinstance(decision.get("finding_id"), str):
+                    decisions_by_id[decision["finding_id"]] = decision
 
     entries: list[dict] = []
     counts = dict.fromkeys(COUNT_KEYS, 0)
-    for finding in _must_respond_findings(audit):
-        counts["must_respond"] += 1
+    for finding in arbitrable:
+        gate_action = finding["gate_action"]
+        counts[gate_action] += 1
         finding_id = finding["id"]
         decision = decisions_by_id.get(finding_id, {})
         arbiter_decision = decision.get("decision")
         entries.append({
             "finding_id": finding_id,
+            "gate_action": gate_action,
             "author_decision": None,
             "author_reply_digest": decision.get("author_reply_digest"),
             "arbiter_decision": arbiter_decision,
@@ -195,21 +233,21 @@ def cmd_record(args: argparse.Namespace) -> int:
         return 2
     # Ignore a half-written artifact from a failed entry, even if it is still on disk.
     arbiter = _load_json(Path(args.arbiter)) if args.arbiter and args.arbiter_exit in ("", "0") else None
+    arbitrable = _arbitrable_findings(audit) if audit is not None else []
     if audit is not None and args.status == STATUS_OK:
-        entries, counts = _build_entries(audit, arbiter)
+        entries, counts = _build_entries(arbitrable, arbiter)
     else:
         entries = []
         counts = dict.fromkeys(COUNT_KEYS, 0)
-        counts["must_respond"] = len(_must_respond_findings(audit)) if audit else 0
+        counts["must_respond"], counts["block"] = _count_by_action(arbitrable)
     failures = _entry_failures(args, arbiter)
     reason = REASON_ENTRY_FAILED if args.status == STATUS_OK and failures else args.status
     arbiter_unavailable = (arbiter or {}).get("unavailable_reason")
     if not isinstance(arbiter_unavailable, str):
         arbiter_unavailable = None
-    must_respond_ids = [entry["finding_id"] for entry in entries]
-    if audit is not None and args.status != STATUS_OK:
-        # entry-free terminal states still report the audit's own must_respond id set.
-        must_respond_ids = [finding["id"] for finding in _must_respond_findings(audit)]
+    # Preserve the audit's own must_respond / block id sets on both ok and entry-free terminal states.
+    must_respond_ids = [finding["id"] for finding in arbitrable if finding["gate_action"] == MUST_RESPOND]
+    block_ids = [finding["id"] for finding in arbitrable if finding["gate_action"] == BLOCK]
     record = {
         "schema": SCHEMA_NAME,
         "repository": args.repository,
@@ -224,6 +262,7 @@ def cmd_record(args: argparse.Namespace) -> int:
             "bytes": audit_path.stat().st_size if audit else None,
         },
         "must_respond_ids": must_respond_ids,
+        "block_ids": block_ids,
         "entries": entries,
         "counts": counts,
         "entry_failures": failures,
