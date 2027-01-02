@@ -147,7 +147,7 @@ def test_skipped_when_config_absent(tmp_path: Path):
             "init_runtime_attr_distinguishes_submodule",
             {
                 "src/__init__.py": "",
-                "src/pkg/__init__.py": "from src.pkg import a\nsub = 123\n",
+                "src/pkg/__init__.py": "sub = 123\nfrom src.pkg import a\n",
                 "src/pkg/a.py": "from src.pkg import sub\n",
                 "src/pkg/sub.py": "",
             },
